@@ -1,0 +1,437 @@
+import { lazy, Suspense } from "react";
+const SqlPage = lazy(() => import("@/pages/SqlPage").then((m) => ({ default: m.SqlPage })));
+const FlowPage = lazy(() => import("@/pages/FlowPage").then((m) => ({ default: m.FlowPage })));
+import { ImportPage } from "@/pages/ImportPage";
+const OpsPage = lazy(() => import("@/pages/OpsPage").then((m) => ({ default: m.OpsPage })));
+import { SettingsPage } from "@/pages/OverviewPage";
+import { Settings, Workflow, SquareTerminal, Clock, ChevronDown } from "lucide-react";
+import { Component, useEffect, useState, type ReactNode } from "react";
+import {
+  Activity,
+  AppWindow,
+  Bot,
+  Database,
+  GitBranch,
+  Layers,
+  LayoutDashboard,
+  Moon,
+  Radio,
+  RotateCcw,
+  Sun,
+  Wrench,
+} from "lucide-react";
+import { useTheme } from "@/lib/theme";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuBadge,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar";
+import { Toaster } from "@/components/ui/sonner";
+import { ChangeRequestsDrawer } from "@/components/change-requests-drawer";
+const PipelineWizard = lazy(() =>
+  import("@/components/pipeline-wizard").then((m) => ({ default: m.PipelineWizard })),
+);
+import { StudioProvider, useStudio } from "@/lib/store";
+const AgentControlPage = lazy(() =>
+  import("@/pages/AgentControlPage").then((m) => ({ default: m.AgentControlPage })),
+);
+const AppsPage = lazy(() => import("@/pages/AppsPage").then((m) => ({ default: m.AppsPage })));
+const AssetsPage = lazy(() => import("@/pages/AssetsPage").then((m) => ({ default: m.AssetsPage })));
+const ConnectionsPage = lazy(() =>
+  import("@/pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })),
+);
+const EndpointsPage = lazy(() => import("@/pages/EndpointsPage").then((m) => ({ default: m.EndpointsPage })));
+const LogsPage = lazy(() => import("@/pages/LogsPage").then((m) => ({ default: m.LogsPage })));
+import { OverviewPage } from "@/pages/OverviewPage";
+const PipelinesPage = lazy(() => import("@/pages/PipelinesPage").then((m) => ({ default: m.PipelinesPage })));
+const ToolsPage = lazy(() => import("@/pages/ToolsPage").then((m) => ({ default: m.ToolsPage })));
+const YamlPage = lazy(() => import("@/pages/YamlPage").then((m) => ({ default: m.YamlPage })));
+import type { NavPageId, PipelineScenario } from "@/types/studio";
+
+interface NavItem {
+  id: NavPageId;
+  title: string;
+  hint?: string;
+  icon: React.ComponentType<{ className?: string }>;
+}
+
+const TOP_ITEM: NavItem = { id: "overview", title: "工作台", icon: LayoutDashboard };
+
+const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
+  {
+    label: "数据管理",
+    items: [
+      { id: "connections", title: "数据源", icon: Database },
+      { id: "assets", title: "数据资产", icon: Layers },
+    ],
+  },
+  {
+    label: "数据开发",
+    items: [
+      { id: "pipelines", title: "数据集成", icon: GitBranch },
+      { id: "sql", title: "SQL 开发", icon: SquareTerminal },
+      { id: "flows", title: "工作流", icon: Workflow },
+    ],
+  },
+  {
+    label: "任务运维",
+    items: [
+      { id: "schedule", title: "调度任务", icon: Clock },
+      { id: "runs", title: "运行实例", icon: Activity },
+    ],
+  },
+  {
+    label: "MCP 服务",
+    items: [
+      { id: "tools", title: "工具开发", icon: Wrench },
+      { id: "apps", title: "交互视图", icon: AppWindow },
+      { id: "endpoints", title: "端点与发布", icon: Radio },
+    ],
+  },
+];
+class PageErrorBoundary extends Component<
+  { resetKey: string; onReset: () => void; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-6 space-y-3">
+          <div className="text-sm font-semibold">页面渲染出错</div>
+          <pre className="overflow-x-auto rounded border bg-background p-3 font-mono text-3xs text-muted-foreground">
+            {this.state.error.message}
+          </pre>
+          <Button size="sm" variant="outline" onClick={this.props.onReset}>
+            重置本地演示数据
+          </Button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function StudioShell() {
+  const { state, workspace, dispatch, pendingCrCount } = useStudio();
+  const { resolvedTheme, setTheme } = useTheme();
+  const [hidden, hide] = useState<string[]>([]);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardScenario, setWizardScenario] = useState<PipelineScenario>("cdc_database");
+
+  const openWizard = (scenario: PipelineScenario = "cdc_database") => {
+    if (scenario === "file_import") {
+      dispatch({ type: "SET_PAGE", page: "import" });
+      return;
+    }
+    setWizardScenario(scenario);
+    setWizardOpen(true);
+  };
+
+  useEffect(() => {
+    if (state.activePage === "pipelines" && state.focus?.startsWith("sync/"))
+      openWizard("single_table_batch");
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, [state.activePage, state.activeWorkspaceId]);
+
+  const renderPage = () => {
+    switch (state.activePage) {
+      case "overview":
+        return <OverviewPage />;
+      case "sql":
+        return <SqlPage />;
+      case "flows":
+        return <FlowPage />;
+      case "runs":
+      case "schedule":
+        return <OpsPage />;
+      case "settings":
+        return <SettingsPage />;
+      case "import":
+        return <ImportPage />;
+      case "connections":
+        return <ConnectionsPage />;
+      case "pipelines":
+        return <PipelinesPage onOpenWizard={openWizard} />;
+      case "assets":
+        return <AssetsPage />;
+      case "tools":
+        return <ToolsPage />;
+      case "apps":
+        return <AppsPage />;
+      case "endpoints":
+        return <EndpointsPage />;
+      case "yaml":
+        return <YamlPage />;
+      case "agent":
+        return <AgentControlPage />;
+      case "logs":
+        return <LogsPage />;
+    }
+  };
+
+  return (
+    <SidebarProvider>
+      <Sidebar collapsible="icon">
+        <SidebarHeader className="border-b px-3 py-3">
+          <div className="flex items-center gap-2.5 group-data-[collapsible=icon]:justify-center">
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
+              <Database className="h-3.5 w-3.5" />
+            </div>
+            <div className="min-w-0 group-data-[collapsible=icon]:hidden">
+              <div className="truncate text-xs font-semibold tracking-tight">Agent Data Studio</div>
+              <div className="text-3xs text-muted-foreground">数据与 MCP 工作台</div>
+            </div>
+          </div>
+
+          <div className="mt-3 group-data-[collapsible=icon]:hidden">
+            <Select
+              value={workspace.id}
+              onValueChange={(id) => {
+                dispatch({ type: "SET_WORKSPACE", workspaceId: id });
+                toast.info("已切换工作空间");
+              }}
+            >
+              <SelectTrigger className="h-8 text-2xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {state.workspaces.map((ws) => (
+                  <SelectItem key={ws.id} value={ws.id} className="text-2xs">
+                    {ws.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </SidebarHeader>
+
+        <SidebarContent className="gap-1 pt-2">
+          <SidebarGroup className="py-1">
+            <SidebarGroupContent>
+              <SidebarMenu>
+                <SidebarMenuItem>
+                  <SidebarMenuButton
+                    isActive={state.activePage === TOP_ITEM.id}
+                    tooltip={TOP_ITEM.title}
+                    onClick={() => dispatch({ type: "SET_PAGE", page: TOP_ITEM.id })}
+                  >
+                    <TOP_ITEM.icon className="h-4 w-4" />
+                    <span>{TOP_ITEM.title}</span>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+
+          {NAV_GROUPS.map((group) => (
+            <SidebarGroup key={group.label} className="py-0">
+              <SidebarGroupLabel className="text-3xs font-medium text-muted-foreground/80">
+                <button
+                  className="flex w-full justify-between items-center"
+                  onClick={() =>
+                    hide(
+                      hidden.includes(group.label)
+                        ? hidden.filter((x) => x !== group.label)
+                        : [...hidden, group.label],
+                    )
+                  }
+                >
+                  {group.label}
+                  <ChevronDown size={12} className={hidden.includes(group.label) ? "-rotate-90" : ""} />
+                </button>
+              </SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {!hidden.includes(group.label) &&
+                    group.items.map((item) => {
+                      const Icon = item.icon;
+                      const active =
+                        state.activePage === item.id ||
+                        (state.activePage === "import" && item.id === "pipelines");
+                      const dlqTotal = workspace.dlqRecords.length;
+                      return (
+                        <SidebarMenuItem key={item.id}>
+                          <SidebarMenuButton
+                            isActive={active}
+                            tooltip={item.hint ? `${item.title} · ${item.hint}` : item.title}
+                            onClick={() => dispatch({ type: "SET_PAGE", page: item.id })}
+                          >
+                            <Icon className="h-4 w-4" />
+                            <span>{item.title}</span>
+                          </SidebarMenuButton>
+                          {item.id === "pipelines" && dlqTotal > 0 && (
+                            <SidebarMenuBadge
+                              title={`${dlqTotal} 条死信记录待处理`}
+                              className="h-4.5 min-w-4.5 rounded-full bg-amber-500/15 px-1.5 text-3xs font-medium text-amber-700 dark:text-amber-300 tabular-nums"
+                            >
+                              {dlqTotal}
+                            </SidebarMenuBadge>
+                          )}
+                          {item.id === "agent" && pendingCrCount > 0 && (
+                            <SidebarMenuBadge
+                              title={`${pendingCrCount} 条待审变更`}
+                              className="h-4.5 min-w-4.5 rounded-full bg-muted px-1.5 text-3xs font-medium text-foreground tabular-nums"
+                            >
+                              {pendingCrCount}
+                            </SidebarMenuBadge>
+                          )}
+                        </SidebarMenuItem>
+                      );
+                    })}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ))}
+        </SidebarContent>
+
+        <SidebarFooter className="border-t p-2">
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                isActive={state.activePage === "agent"}
+                onClick={() => dispatch({ type: "SET_PAGE", page: "agent" })}
+              >
+                <Bot />
+                <span>AI 协同</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                isActive={["settings", "logs", "yaml"].includes(state.activePage)}
+                onClick={() => dispatch({ type: "SET_PAGE", page: "settings" })}
+              >
+                <Settings />
+                <span>工作空间设置</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarFooter>
+      </Sidebar>
+
+      <SidebarInset>
+        <header className="sticky top-0 z-20 flex h-12 items-center justify-between gap-3 border-b bg-background/95 px-4 backdrop-blur supports-[backdrop-filter]:bg-background/80">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <SidebarTrigger />
+            <span className="text-xs text-muted-foreground truncate">{workspace.slug} · 本地原型</span>
+            <Badge variant="outline" className="hidden sm:inline-flex font-mono text-3xs">
+              {workspace.autonomyPolicy === "review_required"
+                ? "草稿待审"
+                : workspace.autonomyPolicy === "safe_auto_apply"
+                  ? "受控自动应用"
+                  : "沙箱全托管"}
+            </Badge>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant={pendingCrCount > 0 ? "default" : "outline"}
+              size="sm"
+              className="h-7 gap-1.5 text-2xs"
+              onClick={() => dispatch({ type: "SET_CHANGE_DRAWER", open: true })}
+            >
+              <Bot className="h-3.5 w-3.5" />
+              变更队列
+              {pendingCrCount > 0 && (
+                <span className="rounded bg-background/20 px-1 font-mono text-3xs tabular-nums">
+                  {pendingCrCount}
+                </span>
+              )}
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              title="切换亮/暗主题"
+              onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
+            >
+              {resolvedTheme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            </Button>
+
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              title="重置原型演示数据"
+              onClick={() => {
+                if (!confirm("清除全部本地原型数据，包括导入文件和工作流？")) return;
+                localStorage.removeItem("agent-data-studio:prototype:v1");
+                localStorage.removeItem("agent-data-studio:prototype:v2");
+                localStorage.removeItem("agent-data-studio:prototype:v3");
+                localStorage.removeItem("agent-data-studio:prototype:v4");
+                localStorage.removeItem("agent-data-studio:prototype:v5");
+                dispatch({ type: "RESET_DEMO" });
+                toast.success("已重置演示数据");
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-5 lg:p-6">
+          <div className="mx-auto max-w-[1380px]">
+            <PageErrorBoundary
+              resetKey={`${workspace.id}:${state.activePage}`}
+              onReset={() => {
+                localStorage.removeItem("agent-data-studio:prototype:v1");
+                localStorage.removeItem("agent-data-studio:prototype:v2");
+                localStorage.removeItem("agent-data-studio:prototype:v3");
+                localStorage.removeItem("agent-data-studio:prototype:v4");
+                localStorage.removeItem("agent-data-studio:prototype:v5");
+                dispatch({ type: "RESET_DEMO" });
+              }}
+            >
+              <div key={workspace.id + state.activePage + (state.focus ?? "")}>
+                <Suspense fallback={<div className="sub">正在打开…</div>}>{renderPage()}</Suspense>
+              </div>
+            </PageErrorBoundary>
+          </div>
+        </main>
+      </SidebarInset>
+
+      <ChangeRequestsDrawer />
+      {wizardOpen && (
+        <Suspense fallback={null}>
+          <PipelineWizard open initialScenario={wizardScenario} onOpenChange={setWizardOpen} />
+        </Suspense>
+      )}
+      <Toaster position="bottom-right" theme={resolvedTheme} />
+    </SidebarProvider>
+  );
+}
+
+export default function App() {
+  return (
+    <StudioProvider>
+      <StudioShell />
+    </StudioProvider>
+  );
+}

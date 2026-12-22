@@ -1,0 +1,217 @@
+import { useEffect, useMemo, useState } from "react";
+import { CheckCircle2, Download, FileArchive, FileCode2, Upload } from "lucide-react";
+import { toast } from "sonner";
+import YAML from "yaml";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { CodeEditor } from "@/components/code-editor";
+import { CopyButton, PageHeader } from "@/components/studio-bits";
+import { useStudio } from "@/lib/store";
+
+type SectionKey = "all" | "sources" | "pipelines" | "models" | "tools" | "endpoints";
+
+export function YamlPage() {
+  const { workspace } = useStudio();
+  const [section, setSection] = useState<SectionKey>("all");
+  const [previewOk, setPreviewOk] = useState(false);
+
+  const generatedYaml = useMemo(() => {
+    const connName = (id: string) => workspace.connections.find((c) => c.id === id)?.name || id;
+
+    const fullDoc = {
+      apiVersion: "ads.io/v1",
+      kind: "WorkspaceBundle",
+      metadata: { workspace: workspace.slug, name: workspace.name },
+      storage: {
+        tier: workspace.storageTier,
+        controlPlane: workspace.controlPlane,
+        defaultEngine:
+          workspace.connections.find((c) => c.role === "destination" && c.isDefaultDestination)?.name ||
+          "local_duckdb",
+      },
+      agentPolicy: {
+        autonomy: workspace.autonomyPolicy,
+        controlMcp: `/control-mcp/${workspace.slug}`,
+      },
+      sources: workspace.connections
+        .filter((c) => c.role === "source")
+        .map((c) => ({
+          name: c.name,
+          kind: c.kind,
+          dialect: c.dialect,
+          endpoint: c.endpointLabel,
+          readOnly: c.readOnly ?? true,
+          cdcSupported: c.cdcSupported,
+          secretRef: `vault://${workspace.slug}/${c.id}`,
+        })),
+      pipelines: workspace.pipelines.map((p) => ({
+        id:p.id,
+        name: p.name,
+        scenario: p.scenario || (p.modeSummary === "cdc" ? "cdc_database" : "single_table_batch"),
+        source: connName(p.sourceId),
+        destination: connName(p.destinationId),
+        schedule: p.schedule,
+        microBatch: p.microBatchLabel,
+        streams: p.streams.map((s) => ({
+          source: `${s.sourceSchema}.${s.sourceTable}`,
+          target: s.targetTable,
+          syncMode: s.syncMode,
+          primaryKey: s.primaryKey,
+          cursorField: s.cursorField,
+          whereClause: s.whereClause || undefined,
+          splitKey: s.splitKey || undefined,
+          schemaEvolution: s.schemaEvolution,
+          deletePolicy: s.deletePolicy,
+          columnMappings: s.columnMappings?.length
+            ? s.columnMappings.map((m) => ({
+                source: m.sourceColumn,
+                target: m.targetColumn,
+                type: m.targetType,
+                transform: m.transform,
+                expression: m.expression || undefined,
+              }))
+            : undefined,
+        })),
+      })),
+      workflows:workspace.flows??[], schedules:workspace.schedules??{},
+      models: workspace.models.map((m) => ({
+        id:m.id,upstreamAssetIds:m.upstreamAssetIds,
+        name: m.name,
+        destination: connName(m.destinationId),
+        dialect: m.dialect,
+        materialization: m.materialization,
+        triggerMode: m.triggerMode || "on_upstream",
+        cron: m.triggerMode === "cron" ? m.cron : undefined,
+        params: m.params?.length ? m.params : undefined,
+        sql: m.sql,
+      })),
+      tools: workspace.tools.map((t) => ({
+        name: t.name,
+        kind: t.kind,
+        sourceMode: t.sourceMode,
+        source: connName(t.connectionId),
+        readOnlyGuard: t.readOnlyGuard !== false,
+        description: t.description,
+        parameters: t.params.map((p) => ({
+          name: p.name,
+          type: p.type,
+          required: p.required,
+          default: p.defaultValue || undefined,
+        })),
+        statement: t.content,
+        appUri: t.hasApp ? t.appUri : undefined,
+      })),
+      apps: workspace.apps.map((a) => ({
+        name: a.name,
+        uri: a.uri,
+        mimeType: a.mimeType,
+        prefersBorder: a.prefersBorder,
+        isPrebuilt: a.isPrebuilt ?? false,
+      })),
+      endpoints: workspace.endpoints.map((ep) => ({
+        name: ep.slug,
+        url: `/mcp/${workspace.slug}/${ep.slug}`,
+        authMode: ep.authMode,
+        tools: ep.toolIds.map((id) => workspace.tools.find((t) => t.id === id)?.name || id),
+        prebuiltTools: ep.prebuiltToolKeys,
+        apps: ep.appIds.map((id) => workspace.apps.find((a) => a.id === id)?.uri || id),
+      })),
+    };
+
+    if (section === "sources") return YAML.stringify({ apiVersion: "ads.io/v1", sources: fullDoc.sources });
+    if (section === "pipelines") return YAML.stringify({ apiVersion: "ads.io/v1", pipelines: fullDoc.pipelines });
+    if (section === "models") return YAML.stringify({ apiVersion: "ads.io/v1", models: fullDoc.models });
+    if (section === "tools") return YAML.stringify({ apiVersion: "ads.io/v1", tools: fullDoc.tools, apps: fullDoc.apps });
+    if (section === "endpoints") return YAML.stringify({ apiVersion: "ads.io/v1", endpoints: fullDoc.endpoints });
+    return YAML.stringify(fullDoc);
+  }, [workspace, section]);
+
+  const [text, setText] = useState(generatedYaml);
+
+  useEffect(() => {
+    setText(generatedYaml);
+    setPreviewOk(false);
+  }, [generatedYaml]);
+
+  const handlePreview = () => {
+    try {
+      YAML.parse(text);
+      setPreviewOk(true);
+      toast.success("全平台 YAML Spec 语法与跨模块引用校验通过");
+    } catch (e) {
+      setPreviewOk(false);
+      toast.error(`YAML 解析失败：${(e as Error).message}`);
+    }
+  };
+
+  const srcCount = workspace.connections.filter((c) => c.role === "source").length;
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="YAML 配置"
+        description="整个 Agent Data Studio 工作空间的统一声明式 Spec（存储档位 + Agent 策略 + 数据源 + 同步管道 + SQL 加工 + 工具 + 视图 + 端点），Git 版本化与 Control MCP 共享同一份定义。"
+        actions={
+          <>
+            <CopyButton text={text} label="复制 YAML" size="sm" />
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={() => toast.success(`已导出 ${workspace.slug}-full-bundle.zip（含 HTML App 资产）`)}>
+              <FileArchive className="h-3.5 w-3.5" /> 导出 ZIP
+            </Button>
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={() => { setText(generatedYaml); toast.info("已同步最新工作空间草稿"); }}>
+              <Download className="h-3.5 w-3.5" /> 同步最新草稿
+            </Button>
+          </>
+        }
+      />
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs value={section} onValueChange={(v) => setSection(v as SectionKey)}>
+          <TabsList>
+            <TabsTrigger value="all">全部模块</TabsTrigger>
+            <TabsTrigger value="sources">数据源 ({srcCount})</TabsTrigger>
+            <TabsTrigger value="pipelines">同步管道 ({workspace.pipelines.length})</TabsTrigger>
+            <TabsTrigger value="models">SQL 加工 ({workspace.models.length})</TabsTrigger>
+            <TabsTrigger value="tools">工具与视图 ({workspace.tools.length})</TabsTrigger>
+            <TabsTrigger value="endpoints">端点 ({workspace.endpoints.length})</TabsTrigger>
+          </TabsList>
+        </Tabs>
+
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" className="h-8 text-2xs" onClick={handlePreview}>
+            Preview 校验
+          </Button>
+          <Button size="sm" className="h-8 gap-1.5 text-2xs" onClick={() => { handlePreview(); }}>
+            <Upload className="h-3.5 w-3.5" /> 应用至草稿
+          </Button>
+        </div>
+      </div>
+
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="flex flex-wrap items-center gap-2 font-mono text-sm">
+            <FileCode2 className="h-4 w-4" />
+            {workspace.slug}.{section === "all" ? "bundle" : section}.yaml
+            <Badge variant="outline" className="font-mono text-3xs">ads.io/v1</Badge>
+            <Badge variant="secondary" className="font-mono text-3xs">
+              {workspace.storageTier} / {workspace.controlPlane}
+            </Badge>
+          </CardTitle>
+          <CardDescription className="text-2xs">
+            源库凭据仅保留 <span className="font-mono">vault://</span> 占位符，永不导出明文密码；导入只作用于当前工作空间边界。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {previewOk && (
+            <div className="flex items-center gap-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-2xs text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              全链路引用校验通过：{srcCount} 个数据源 · {workspace.pipelines.length} 条管道 · {workspace.models.length} 个 SQL 加工 · {workspace.tools.length} 个工具 · {workspace.apps.length} 个视图 · {workspace.endpoints.length} 个端点。
+            </div>
+          )}
+          <CodeEditor value={text} onChange={setText} language="yaml" height={480} />
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

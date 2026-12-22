@@ -1,0 +1,417 @@
+export type StorageTier = "L0" | "L1" | "L2";
+export type ControlPlaneKind = "sqlite" | "postgres";
+export type AutonomyPolicy = "review_required" | "safe_auto_apply" | "sandbox_auto";
+
+export type ConnectorKind =
+  | "mysql"
+  | "postgres"
+  | "sqlserver"
+  | "oracle"
+  | "dm"
+  | "kingbase"
+  | "oceanbase"
+  | "redis"
+  | "http"
+  | "csv"
+  | "duckdb"
+  | "s3_parquet"
+  | "clickhouse";
+
+export type SqlDialect =
+  "duckdb" | "postgres" | "mysql" | "clickhouse" | "sqlserver" | "oracle" | "redis" | "none";
+
+export type SyncMode = "full_overwrite" | "full_append" | "incremental_append" | "incremental_upsert" | "cdc";
+
+export type SchemaEvolutionPolicy = "evolve_columns" | "ignore" | "freeze_alert";
+export type DeletePolicy = "soft_delete" | "hard_delete" | "ignore";
+
+export interface ColumnSchema {
+  name: string;
+  type: string;
+  nullable: boolean;
+  primaryKey?: boolean;
+  comment?: string;
+}
+
+export interface TableSchema {
+  name: string;
+  schema: string;
+  rowCountEstimate: number;
+  sizeMb: number;
+  comment?: string;
+  columns: ColumnSchema[];
+  sampleRows: Record<string, string | number | boolean | null>[];
+}
+
+export interface Connection {
+  id: string;
+  name: string;
+  role: "source" | "destination";
+  kind: ConnectorKind;
+  dialect: SqlDialect;
+  endpointLabel: string;
+  database?: string;
+  schema?: string;
+  status: "connected" | "warning" | "error" | "standby";
+  cdcSupported: boolean;
+  cdcNote?: string;
+  viaBridge?: boolean;
+  readOnly?: boolean;
+  allowDirectQuery?: boolean;
+  allowSync?: boolean;
+  separateCdcAccount?: boolean;
+  sslMode?: string;
+  poolSize?: number;
+  queryTimeoutSec?: number;
+  sshTunnel?: boolean;
+  isDefaultDestination?: boolean;
+  tierLabel?: string;
+  compressionRatio?: string;
+  lastCheckedAt: string;
+  tables: TableSchema[];
+}
+
+export type PipelineScenario = "cdc_database" | "single_table_batch" | "file_import";
+
+export type ColumnTransformKind = "passthrough" | "mask_phone" | "mask_email" | "sha256" | "expr" | "drop";
+
+export interface ColumnMapping {
+  sourceColumn: string;
+  sourceType: string;
+  targetColumn: string;
+  targetType: string;
+  enabled: boolean;
+  transform: ColumnTransformKind;
+  expression?: string;
+}
+
+export interface StreamMaskRule {
+  column: string;
+  strategy: "sha256" | "mask_phone" | "mask_email" | "drop";
+}
+
+export interface StreamConfig {
+  id: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetTable: string;
+  enabled: boolean;
+  syncMode: SyncMode;
+  cursorField?: string;
+  primaryKey?: string;
+  whereClause?: string;
+  splitKey?: string;
+  columnMappings?: ColumnMapping[];
+  schemaEvolution: SchemaEvolutionPolicy;
+  deletePolicy: DeletePolicy;
+  maskRules: StreamMaskRule[];
+  checkpointLabel: string;
+  lastSyncedAt: string;
+  sourceRowCount: number;
+  targetRowCount: number;
+  lagSeconds: number;
+}
+
+export interface PipelineMetricPoint {
+  time: string;
+  rowsPerSec: number;
+  lagMs: number;
+}
+
+export interface DlqRecord {
+  id: string;
+  pipelineId: string;
+  streamName: string;
+  reason: string;
+  rawPayload: string;
+  occurredAt: string;
+  retries: number;
+}
+
+export interface Pipeline {
+  id: string;
+  name: string;
+  description: string;
+  scenario?: PipelineScenario;
+  sourceId: string;
+  destinationId: string;
+  status: "running" | "idle" | "paused" | "warning" | "draft";
+  modeSummary: SyncMode;
+  schedule: string;
+  microBatchLabel: string;
+  revision: number;
+  rowsSynced24h: number;
+  maxLagSeconds: number;
+  dlqCount: number;
+  lastRunAt: string;
+  transformSnippet: string;
+  streams: StreamConfig[];
+  metrics: PipelineMetricPoint[];
+  createdBy: "human" | "agent";
+}
+
+export interface DataAsset {
+  id: string;
+  name: string;
+  schema: string;
+  connectionId: string;
+  storageEngine: ConnectorKind;
+  dialect: SqlDialect;
+  origin: "pipeline" | "sql_model" | "direct" | "file";
+  pipelineId?: string;
+  modelId?: string;
+  rowCount: number;
+  rawSizeMb: number;
+  compressedSizeMb: number;
+  freshnessLabel: string;
+  columns: ColumnSchema[];
+  sampleRows: Record<string, string | number | boolean | null>[];
+  hasMetaColumns: boolean;
+}
+
+export type RunTriggerKind = "schedule" | "manual" | "backfill" | "agent";
+export type RunInstanceStatus = "running" | "success" | "failed" | "canceled";
+
+export interface RunInstance {
+  id: string;
+  targetType: "pipeline" | "sql_model" | "workflow";
+  flow?: Flow;
+  results?: StepResult[];
+  targetId: string;
+  targetName: string;
+  trigger: RunTriggerKind;
+  bizDate: string;
+  status: RunInstanceStatus;
+  startedAt: string;
+  durationMs: number;
+  rowsRead: number;
+  rowsWritten: number;
+  dlqCount: number;
+  logExcerpt: string;
+}
+
+export type SqlTriggerMode = "on_upstream" | "cron" | "manual";
+
+export interface SqlModelParam {
+  name: string;
+  value: string;
+  source: "auto_parsed" | "manual";
+}
+
+export interface SqlModel {
+  id: string;
+  name: string;
+  description: string;
+  destinationId: string;
+  dialect: SqlDialect;
+  materialization: "table" | "view" | "incremental";
+  triggerMode?: SqlTriggerMode;
+  cron?: string;
+  params?: SqlModelParam[];
+  upstreamAssetIds: string[];
+  sql: string;
+  status: "published" | "draft";
+  lastBuiltAt: string;
+  lastDurationMs: number;
+  rowCount: number;
+  revision: number;
+}
+
+export interface ToolParam {
+  name: string;
+  type: "string" | "number" | "boolean" | "date";
+  required: boolean;
+  defaultValue: string;
+  description: string;
+}
+
+export interface ToolDef {
+  id: string;
+  name: string;
+  description: string;
+  sourceMode: "direct" | "warehouse" | "http" | "redis";
+  connectionId: string;
+  dialect: SqlDialect;
+  kind: "sql" | "http" | "redis";
+  content: string;
+  params: ToolParam[];
+  hasApp: boolean;
+  appUri?: string;
+  readOnlyGuard?: boolean;
+  status: "published" | "draft" | "modified";
+  revision: number;
+  callsToday: number;
+  avgLatencyMs: number;
+  createdBy: "human" | "agent";
+}
+
+export interface McpAppAsset {
+  id: string;
+  name: string;
+  uri: string;
+  description: string;
+  mimeType: string;
+  csp: string;
+  permissions: string;
+  prefersBorder: boolean;
+  isPrebuilt?: boolean;
+  html: string;
+  updatedAt: string;
+}
+
+export interface PrebuiltToolOption {
+  key: string;
+  sourceKind: ConnectorKind;
+  name: string;
+  description: string;
+  readOnly: boolean;
+}
+
+export interface EndpointToken {
+  id: string;
+  label: string;
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string;
+  revoked: boolean;
+}
+
+export interface EndpointDef {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  authMode: "token" | "none";
+  toolIds: string[];
+  prebuiltToolKeys: string[];
+  appIds: string[];
+  tokens: EndpointToken[];
+  callsToday: number;
+  avgLatencyMs: number;
+  publishedVersion: string;
+}
+
+export interface ReleaseDef {
+  snapshot?: { tools: ToolDef[]; endpoints: EndpointDef[]; apps: McpAppAsset[] };
+  id: string;
+  version: string;
+  summary: string;
+  author: string;
+  createdAt: string;
+  toolCount: number;
+  endpointCount: number;
+  isCurrent: boolean;
+}
+
+export interface ChangeRequest {
+  id: string;
+  title: string;
+  summary: string;
+  agentName: string;
+  targetType: "pipeline" | "tool" | "model" | "endpoint";
+  action: "create" | "update";
+  risk: "low" | "medium" | "high";
+  status: "pending" | "approved" | "rejected";
+  createdAt: string;
+  validationPassed: boolean;
+  validationNotes: string[];
+  dryRunReport: {
+    label: string;
+    value: string;
+  }[];
+  yamlBefore: string;
+  yamlAfter: string;
+  applyKind?: "add_refund_stream" | "add_ch_tool" | "add_simulated_tool";
+}
+
+export interface AuditEvent {
+  id: string;
+  category: "sync" | "cdc" | "mcp" | "admin";
+  level: "info" | "warn" | "error";
+  actor: string;
+  action: string;
+  target: string;
+  durationMs?: number;
+  detail: string;
+  timestamp: string;
+}
+
+export interface WorkspaceApiKey {
+  id: string;
+  label: string;
+  prefix: string;
+  scopes: string[];
+  createdAt: string;
+  lastUsedAt: string;
+  revoked: boolean;
+}
+
+export type StepKind = "sync" | "ready" | "model" | "check" | "query";
+export interface Step {
+  id: string;
+  kind: StepKind;
+  ref: string;
+  label: string;
+  parents: string[];
+  x: number;
+  y: number;
+  min?: number;
+  sql?: string;
+}
+export interface Flow {
+  id: string;
+  name: string;
+  steps: Step[];
+  time: string;
+  revision: number;
+  enabled: boolean;
+}
+export interface StepResult {
+  id: string;
+  status: "success" | "failed" | "waiting" | "reused";
+  detail: string;
+  ms: number;
+}
+export interface Workspace {
+  flows?: Flow[];
+  queries?: { name: string; sql: string; connectionId: string }[];
+  schedules?: Record<string, { time: string; enabled: boolean }>;
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  storageTier: StorageTier;
+  controlPlane: ControlPlaneKind;
+  autonomyPolicy: AutonomyPolicy;
+  connections: Connection[];
+  pipelines: Pipeline[];
+  runInstances: RunInstance[];
+  dlqRecords: DlqRecord[];
+  assets: DataAsset[];
+  models: SqlModel[];
+  tools: ToolDef[];
+  apps: McpAppAsset[];
+  endpoints: EndpointDef[];
+  releases: ReleaseDef[];
+  changeRequests: ChangeRequest[];
+  auditEvents: AuditEvent[];
+  apiKeys: WorkspaceApiKey[];
+}
+
+export type NavPageId =
+  | "sql"
+  | "flows"
+  | "runs"
+  | "schedule"
+  | "settings"
+  | "import"
+  | "overview"
+  | "connections"
+  | "pipelines"
+  | "assets"
+  | "tools"
+  | "apps"
+  | "endpoints"
+  | "yaml"
+  | "agent"
+  | "logs";

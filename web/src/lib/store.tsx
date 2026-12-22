@@ -1,0 +1,1108 @@
+import { toast } from "sonner";
+import React, { createContext, useContext, useEffect, useReducer } from "react";
+import { SEED_WORKSPACES } from "@/data/seed";
+import type {
+  AutonomyPolicy,
+  ChangeRequest,
+  Connection,
+  ControlPlaneKind,
+  EndpointDef,
+  McpAppAsset,
+  NavPageId,
+  Pipeline,
+  RunInstance,
+  SqlModel,
+  StorageTier,
+  ToolDef,
+  Workspace,
+} from "@/types/studio";
+
+const STORAGE_KEY = "agent-data-studio:prototype:v5";
+
+export interface StudioState {
+  focus?: string;
+  workspaces: Workspace[];
+  activeWorkspaceId: string;
+  activePage: NavPageId;
+  selectedPipelineId: string | null;
+  selectedToolId: string | null;
+  toolFilterConnectionId: string;
+  changeDrawerOpen: boolean;
+}
+
+type Action =
+  | { type: "SET_PAGE"; page: NavPageId; focus?: string }
+  | { type: "PATCH"; workspaceId: string; changes: Partial<Workspace> }
+  | { type: "SET_WORKSPACE"; workspaceId: string }
+  | { type: "SET_CHANGE_DRAWER"; open: boolean }
+  | { type: "SELECT_PIPELINE"; id: string | null }
+  | { type: "SELECT_TOOL"; id: string | null }
+  | { type: "SET_TOOL_FILTER_CONN"; connectionId: string }
+  | { type: "JUMP_TO_TOOLS_FOR_CONN"; connectionId: string }
+  | { type: "CREATE_TOOL_AND_OPEN"; tool: ToolDef }
+  | { type: "SET_STORAGE_TIER"; tier: StorageTier; controlPlane: ControlPlaneKind }
+  | { type: "SET_AUTONOMY_POLICY"; policy: AutonomyPolicy }
+  | { type: "ADD_CONNECTION"; connection: Connection }
+  | { type: "DELETE_CONNECTION"; id: string }
+  | { type: "SET_DEFAULT_DESTINATION"; id: string }
+  | { type: "ADD_PIPELINE"; pipeline: Pipeline }
+  | { type: "UPDATE_PIPELINE"; pipeline: Pipeline }
+  | { type: "TOGGLE_PIPELINE_STATUS"; id: string }
+  | { type: "RUN_PIPELINE_SYNC"; id: string }
+  | {
+      type: "TRIGGER_BACKFILL";
+      pipelineId: string;
+      streams: string[];
+      startDate: string;
+      endDate: string;
+      concurrency: number;
+    }
+  | { type: "RERUN_INSTANCE"; instanceId: string }
+  | { type: "RESET_STREAM_STATE"; pipelineId: string; streamId: string }
+  | { type: "HANDLE_DLQ"; dlqId: string; action: "replay" | "discard" }
+  | { type: "SAVE_MODEL"; model: SqlModel; asset: Workspace["assets"][number]; workspaceId: string }
+  | { type: "ADD_MODEL"; model: SqlModel }
+  | { type: "DELETE_MODEL"; id: string }
+  | { type: "UPSERT_TOOL"; tool: ToolDef }
+  | { type: "DELETE_TOOL"; id: string }
+  | { type: "UPSERT_APP"; app: McpAppAsset }
+  | { type: "DELETE_APP"; id: string }
+  | { type: "SET_ENDPOINT_AUTH"; endpointId: string; authMode: "token" | "none" }
+  | { type: "TOGGLE_ENDPOINT_TOOL"; endpointId: string; toolId: string }
+  | { type: "TOGGLE_ENDPOINT_PREBUILT"; endpointId: string; key: string }
+  | { type: "TOGGLE_ENDPOINT_APP"; endpointId: string; appId: string }
+  | { type: "ISSUE_ENDPOINT_TOKEN"; endpointId: string; label: string }
+  | { type: "REVOKE_ENDPOINT_TOKEN"; endpointId: string; tokenId: string }
+  | { type: "ISSUE_API_KEY"; label: string; scopes: string[] }
+  | { type: "REVOKE_API_KEY"; keyId: string }
+  | { type: "PUBLISH_RELEASE"; summary: string }
+  | { type: "ROLLBACK_RELEASE"; releaseId: string }
+  | { type: "REVIEW_CHANGE_REQUEST"; id: string; decision: "approved" | "rejected" }
+  | { type: "ADD_CHANGE_REQUEST"; cr: ChangeRequest }
+  | { type: "RESET_DEMO" };
+
+function uniqueName(base: string, tools: ToolDef[]) {
+  let name = base,
+    n = 1;
+  while (tools.some((t) => t.name === name)) name = base + "_" + ++n;
+  return name;
+}
+function nowTime(): string {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function updateActiveWs(state: StudioState, updater: (ws: Workspace) => Workspace): StudioState {
+  return {
+    ...state,
+    workspaces: state.workspaces.map((ws) => (ws.id === state.activeWorkspaceId ? updater(ws) : ws)),
+  };
+}
+
+function reducer(state: StudioState, action: Action): StudioState {
+  switch (action.type) {
+    case "PATCH":
+      if (state.activeWorkspaceId !== action.workspaceId) return state;
+      return updateActiveWs(state, (w) => ({ ...w, ...action.changes }));
+    case "SET_PAGE":
+      return {
+        ...state,
+        activePage: action.page,
+        focus: action.focus,
+        selectedPipelineId: action.page === "pipelines" ? state.selectedPipelineId : null,
+      };
+    case "SET_WORKSPACE":
+      return {
+        ...state,
+        activeWorkspaceId: action.workspaceId,
+        focus: undefined,
+        activePage: "overview",
+        changeDrawerOpen: false,
+        selectedPipelineId: null,
+        selectedToolId: null,
+        toolFilterConnectionId: "all",
+      };
+    case "SET_CHANGE_DRAWER":
+      return { ...state, changeDrawerOpen: action.open };
+    case "SELECT_PIPELINE":
+      return { ...state, selectedPipelineId: action.id };
+    case "SELECT_TOOL":
+      return { ...state, selectedToolId: action.id };
+    case "SET_TOOL_FILTER_CONN":
+      return { ...state, toolFilterConnectionId: action.connectionId };
+    case "JUMP_TO_TOOLS_FOR_CONN": {
+      const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+      const firstTool = ws?.tools.find((t) => t.connectionId === action.connectionId);
+      return {
+        ...state,
+        activePage: "tools",
+        toolFilterConnectionId: action.connectionId,
+        selectedToolId: firstTool?.id || null,
+      };
+    }
+    case "CREATE_TOOL_AND_OPEN":
+      return {
+        ...updateActiveWs(state, (ws) => ({
+          ...ws,
+          tools: [{ ...action.tool, name: uniqueName(action.tool.name, ws.tools) }, ...ws.tools],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "admin",
+              level: "info",
+              actor: "demo-user",
+              action: "create_tool_draft",
+              target: action.tool.name,
+              detail: `快速新建工具草稿 (${action.tool.sourceMode} / ${action.tool.dialect})`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        })),
+        activePage: "tools",
+        toolFilterConnectionId: action.tool.connectionId,
+        selectedToolId: action.tool.id,
+        focus: undefined,
+      };
+    case "SET_STORAGE_TIER":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        storageTier: action.tier,
+        controlPlane: action.controlPlane,
+        auditEvents: [
+          {
+            id: `ev-${Date.now()}`,
+            category: "admin",
+            level: "info",
+            actor: "demo-user",
+            action: "switch_storage_tier",
+            target: `${action.tier} (${action.controlPlane})`,
+            detail: `切换部署档位为 ${action.tier}，控制面 ${action.controlPlane.toUpperCase()}`,
+            timestamp: nowTime(),
+          },
+          ...ws.auditEvents,
+        ],
+      }));
+    case "SET_AUTONOMY_POLICY":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        autonomyPolicy: action.policy,
+        auditEvents: [
+          {
+            id: `ev-${Date.now()}`,
+            category: "admin",
+            level: "info",
+            actor: "demo-user",
+            action: "update_autonomy_policy",
+            target: action.policy,
+            detail: `Agent 自主权策略已切换为 ${action.policy}`,
+            timestamp: nowTime(),
+          },
+          ...ws.auditEvents,
+        ],
+      }));
+    case "ADD_CONNECTION":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        connections: [action.connection, ...ws.connections],
+        auditEvents: [
+          {
+            id: `ev-${Date.now()}`,
+            category: "admin",
+            level: "info",
+            actor: "demo-user",
+            action: "create_connection",
+            target: action.connection.name,
+            detail: `新增${action.connection.role === "source" ? "源端" : "目标端"}连接 (${action.connection.kind})`,
+            timestamp: nowTime(),
+          },
+          ...ws.auditEvents,
+        ],
+      }));
+    case "DELETE_CONNECTION":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        connections: ws.connections.filter((c) => c.id !== action.id),
+      }));
+    case "SET_DEFAULT_DESTINATION":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        connections: ws.connections.map((c) =>
+          c.role === "destination"
+            ? {
+                ...c,
+                isDefaultDestination: c.id === action.id,
+                status: c.id === action.id && c.status === "standby" ? "connected" : c.status,
+              }
+            : c,
+        ),
+      }));
+    case "ADD_PIPELINE":
+      return updateActiveWs(state, (ws) => {
+        const dest = ws.connections.find((c) => c.id === action.pipeline.destinationId);
+        const newAssets = action.pipeline.streams
+          .filter((s) => s.enabled)
+          .map((s) => {
+            const t = ws.connections
+              .find((c) => c.id === action.pipeline.sourceId)
+              ?.tables.find((t) => t.name === s.sourceTable);
+            const maps = (s.columnMappings ?? []).filter((m) => m.enabled && m.transform !== "drop");
+            const columns = maps.map((m) => ({ name: m.targetColumn, type: m.targetType, nullable: true }));
+            const sampleRows = (t?.sampleRows ?? []).map((row) =>
+              Object.fromEntries(
+                maps.map((m) => [
+                  m.targetColumn,
+                  m.transform === "passthrough" ? (row[m.sourceColumn] ?? null) : "***",
+                ]),
+              ),
+            );
+            return {
+              id: action.pipeline.id + "-" + s.targetTable,
+              name: s.targetTable,
+              schema: dest?.schema || "main",
+              connectionId: action.pipeline.destinationId,
+              storageEngine: dest!.kind,
+              dialect: dest!.dialect,
+              origin: "pipeline" as const,
+              pipelineId: action.pipeline.id,
+              rowCount: s.sourceRowCount,
+              rawSizeMb: 0,
+              compressedSizeMb: 0,
+              freshnessLabel: "刚刚",
+              hasMetaColumns: false,
+              columns,
+              sampleRows,
+            };
+          });
+        return {
+          ...ws,
+          pipelines: [action.pipeline, ...ws.pipelines],
+          assets: [...newAssets, ...ws.assets],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "sync",
+              level: "info",
+              actor: action.pipeline.createdBy === "agent" ? "control-mcp" : "demo-user",
+              action: "create_pipeline",
+              target: action.pipeline.name,
+              detail: `创建 ${action.pipeline.modeSummary} 管道，包含 ${action.pipeline.streams.length} 张表`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "UPDATE_PIPELINE":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        pipelines: ws.pipelines.map((p) =>
+          p.id === action.pipeline.id ? { ...action.pipeline, revision: p.revision + 1 } : p,
+        ),
+        auditEvents: [
+          {
+            id: `ev-${Date.now()}`,
+            category: "admin",
+            level: "info",
+            actor: "demo-user",
+            action: "update_pipeline",
+            target: action.pipeline.name,
+            detail: `保存管道配置 rev ${action.pipeline.revision + 1}（${action.pipeline.streams.length} 张表）`,
+            timestamp: nowTime(),
+          },
+          ...ws.auditEvents,
+        ],
+      }));
+    case "TOGGLE_PIPELINE_STATUS":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        pipelines: ws.pipelines.map((p) => {
+          if (p.id !== action.id) return p;
+          const next = p.status === "paused" ? "running" : "paused";
+          return { ...p, status: next };
+        }),
+      }));
+    case "RUN_PIPELINE_SYNC":
+      return updateActiveWs(state, (ws) => {
+        const target = ws.pipelines.find((p) => p.id === action.id);
+        const added = 480 + Math.floor(Math.random() * 640);
+        const runItem: RunInstance = {
+          id: `run-${Date.now().toString().slice(-6)}`,
+          targetType: "pipeline",
+          targetId: action.id,
+          targetName: target?.name || action.id,
+          trigger: "manual",
+          bizDate: "2026-12-22",
+          status: "success",
+          startedAt: nowTime(),
+          durationMs: 420 + Math.floor(Math.random() * 380),
+          rowsRead: added,
+          rowsWritten: added,
+          dlqCount: 0,
+          logExcerpt: `[INFO] ${nowTime()} manual sync triggered\n[INFO] read ${added} rows & committed idempotent micro-batch\n[INFO] source/target reconcile matched`,
+        };
+        return {
+          ...ws,
+          pipelines: ws.pipelines.map((p) => {
+            if (p.id !== action.id) return p;
+            return {
+              ...p,
+              status: p.modeSummary === "cdc" ? "running" : "idle",
+              rowsSynced24h: p.rowsSynced24h + added,
+              lastRunAt: "刚刚",
+              maxLagSeconds: p.modeSummary === "cdc" ? 1.2 : 0,
+              streams: p.streams.map((s) => ({
+                ...s,
+                lastSyncedAt: "刚刚",
+                targetRowCount: s.sourceRowCount,
+                lagSeconds: p.modeSummary === "cdc" ? 1.2 : 0,
+              })),
+              metrics: [
+                ...p.metrics.slice(-5),
+                {
+                  time: nowTime().slice(0, 5),
+                  rowsPerSec: Math.round(added / 2),
+                  lagMs: p.modeSummary === "cdc" ? 1180 : 0,
+                },
+              ],
+            };
+          }),
+          runInstances: [runItem, ...ws.runInstances],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "sync",
+              level: "info",
+              actor: "demo-user",
+              action: "trigger_sync",
+              target: target?.name || action.id,
+              durationMs: runItem.durationMs,
+              detail: "手动触发微批同步完成，源/目标行数已对齐",
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "TRIGGER_BACKFILL":
+      return updateActiveWs(state, (ws) => {
+        const target = ws.pipelines.find((p) => p.id === action.pipelineId);
+        const rows = action.streams.length * 14500 * Math.max(1, action.concurrency);
+        const runItem: RunInstance = {
+          id: `bf-${Date.now().toString().slice(-6)}`,
+          targetType: "pipeline",
+          targetId: action.pipelineId,
+          targetName: target?.name || action.pipelineId,
+          trigger: "backfill",
+          bizDate: `${action.startDate} ~ ${action.endDate}`,
+          status: "success",
+          startedAt: nowTime(),
+          durationMs: 3240 + Math.floor(Math.random() * 1400),
+          rowsRead: rows,
+          rowsWritten: rows,
+          dlqCount: 0,
+          logExcerpt: `[INFO] ${nowTime()} backfill started concurrency=${action.concurrency}\n[INFO] streams: ${action.streams.join(", ")}\n[INFO] window: ${action.startDate}..${action.endDate} -> idempotent upsert ${rows.toLocaleString()} rows`,
+        };
+        return {
+          ...ws,
+          pipelines: ws.pipelines.map((p) =>
+            p.id === action.pipelineId
+              ? { ...p, rowsSynced24h: p.rowsSynced24h + rows, lastRunAt: "刚刚" }
+              : p,
+          ),
+          runInstances: [runItem, ...ws.runInstances],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "sync",
+              level: "info",
+              actor: "demo-user",
+              action: "trigger_backfill",
+              target: target?.name || action.pipelineId,
+              durationMs: runItem.durationMs,
+              detail: `补数据 ${action.startDate} ~ ${action.endDate}（${action.streams.length} 表 / 并发 ${action.concurrency}）`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "RERUN_INSTANCE":
+      return updateActiveWs(state, (ws) => {
+        const orig = ws.runInstances.find((r) => r.id === action.instanceId);
+        if (!orig) return ws;
+        const rerun: RunInstance = {
+          ...orig,
+          id: `rr-${Date.now().toString().slice(-6)}`,
+          trigger: "manual",
+          status: "success",
+          startedAt: nowTime(),
+          durationMs: Math.max(380, Math.round(orig.durationMs * 0.72)),
+          rowsWritten: orig.rowsRead || 1280,
+          rowsRead: orig.rowsRead || 1280,
+          dlqCount: 0,
+          logExcerpt: `[INFO] ${nowTime()} rerun of ${orig.id}\n[INFO] recovered & wrote ${orig.rowsRead || 1280} rows successfully`,
+        };
+        return {
+          ...ws,
+          runInstances: [rerun, ...ws.runInstances],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "sync",
+              level: "info",
+              actor: "demo-user",
+              action: "rerun_instance",
+              target: orig.targetName,
+              durationMs: rerun.durationMs,
+              detail: `重跑实例 ${orig.id} → ${rerun.id} 成功`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "RESET_STREAM_STATE":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        pipelines: ws.pipelines.map((p) => {
+          if (p.id !== action.pipelineId) return p;
+          return {
+            ...p,
+            revision: p.revision + 1,
+            streams: p.streams.map((s) =>
+              s.id === action.streamId
+                ? {
+                    ...s,
+                    checkpointLabel: `snapshot-reset @ ${nowTime()}`,
+                    lastSyncedAt: "待重刷",
+                    targetRowCount: 0,
+                  }
+                : s,
+            ),
+          };
+        }),
+        auditEvents: [
+          {
+            id: `ev-${Date.now()}`,
+            category: "cdc",
+            level: "warn",
+            actor: "demo-user",
+            action: "reset_stream_state",
+            target: action.streamId,
+            detail: "已重置该表 Checkpoint 位点，下次执行将重新触发快照",
+            timestamp: nowTime(),
+          },
+          ...ws.auditEvents,
+        ],
+      }));
+    case "HANDLE_DLQ":
+      return updateActiveWs(state, (ws) => {
+        const target = ws.dlqRecords.find((d) => d.id === action.dlqId);
+        if (!target) return ws;
+        return {
+          ...ws,
+          dlqRecords: ws.dlqRecords.filter((d) => d.id !== action.dlqId),
+          pipelines: ws.pipelines.map((p) =>
+            p.id === target.pipelineId ? { ...p, dlqCount: Math.max(0, p.dlqCount - 1) } : p,
+          ),
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "sync",
+              level: "info",
+              actor: "demo-user",
+              action: action.action === "replay" ? "dlq_replay" : "dlq_discard",
+              target: target.streamName,
+              detail: action.action === "replay" ? "已重放死信记录并写入目标表" : "已人工丢弃死信记录",
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "SAVE_MODEL":
+      if (state.activeWorkspaceId !== action.workspaceId) return state;
+      return updateActiveWs(state, (ws) => {
+        const exists = ws.models.some((m) => m.id === action.model.id);
+        const runItem: RunInstance = {
+          id: `mdl-${Date.now().toString().slice(-6)}`,
+          targetType: "sql_model",
+          targetId: action.model.id,
+          targetName: action.model.name,
+          trigger: "manual",
+          bizDate:
+            action.model.params?.find((p) => p.name === "bizdate")?.value ??
+            new Date().toLocaleDateString("sv-SE"),
+          status: "success",
+          startedAt: nowTime(),
+          durationMs: action.model.lastDurationMs,
+          rowsRead: ws.assets
+            .filter((a) => action.model.upstreamAssetIds.includes(a.id))
+            .reduce((n, a) => n + a.sampleRows.length, 0),
+          rowsWritten: action.model.rowCount,
+          dlqCount: 0,
+          logExcerpt: `[INFO] ${nowTime()} materialized ${action.model.materialization} ${action.model.name} (${action.model.dialect})\n[INFO] duration=${action.model.lastDurationMs}ms`,
+        };
+        return {
+          ...ws,
+          assets: [action.asset, ...ws.assets.filter((a) => a.id !== action.asset.id)],
+          models: exists
+            ? ws.models.map((m) => (m.id === action.model.id ? action.model : m))
+            : [action.model, ...ws.models],
+          runInstances: [runItem, ...ws.runInstances],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "admin",
+              level: "info",
+              actor: "demo-user",
+              action: "save_sql_model",
+              target: action.model.name,
+              durationMs: action.model.lastDurationMs,
+              detail: `保存并物化 SQL Model (${action.model.materialization})`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "ADD_MODEL":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        models: [action.model, ...ws.models],
+      }));
+    case "DELETE_MODEL":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        models: ws.models.filter((m) => m.id !== action.id),
+      }));
+    case "UPSERT_TOOL":
+      return updateActiveWs(state, (ws) => {
+        const exists = ws.tools.some((t) => t.id === action.tool.id);
+        return {
+          ...ws,
+          tools: exists
+            ? ws.tools.map((t) => (t.id === action.tool.id ? action.tool : t))
+            : [action.tool, ...ws.tools],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "admin",
+              level: "info",
+              actor: "demo-user",
+              action: exists ? "update_tool_draft" : "create_tool_draft",
+              target: action.tool.name,
+              detail: `保存工具草稿 (${action.tool.sourceMode} / ${action.tool.dialect})`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "DELETE_TOOL":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        tools: ws.tools.filter((t) => t.id !== action.id),
+        endpoints: ws.endpoints.map((ep) => ({
+          ...ep,
+          toolIds: ep.toolIds.filter((tid) => tid !== action.id),
+        })),
+      }));
+    case "UPSERT_APP":
+      return updateActiveWs(state, (ws) => {
+        const exists = ws.apps.some((a) => a.id === action.app.id);
+        return {
+          ...ws,
+          apps: exists
+            ? ws.apps.map((a) => (a.id === action.app.id ? action.app : a))
+            : [action.app, ...ws.apps],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "admin",
+              level: "info",
+              actor: "demo-user",
+              action: exists ? "update_mcp_app" : "create_mcp_app",
+              target: action.app.uri,
+              detail: `保存 MCP App 资源 ${action.app.name}`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "DELETE_APP":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        apps: ws.apps.filter((a) => a.id !== action.id),
+        endpoints: ws.endpoints.map((ep) => ({
+          ...ep,
+          appIds: ep.appIds.filter((aid) => aid !== action.id),
+        })),
+      }));
+    case "SET_ENDPOINT_AUTH":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        endpoints: ws.endpoints.map((ep) =>
+          ep.id === action.endpointId ? { ...ep, authMode: action.authMode } : ep,
+        ),
+      }));
+    case "TOGGLE_ENDPOINT_PREBUILT":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        endpoints: ws.endpoints.map((ep) => {
+          if (ep.id !== action.endpointId) return ep;
+          const has = ep.prebuiltToolKeys.includes(action.key);
+          return {
+            ...ep,
+            prebuiltToolKeys: has
+              ? ep.prebuiltToolKeys.filter((k) => k !== action.key)
+              : [...ep.prebuiltToolKeys, action.key],
+          };
+        }),
+      }));
+    case "TOGGLE_ENDPOINT_APP":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        endpoints: ws.endpoints.map((ep) => {
+          if (ep.id !== action.endpointId) return ep;
+          const has = ep.appIds.includes(action.appId);
+          return {
+            ...ep,
+            appIds: has ? ep.appIds.filter((id) => id !== action.appId) : [...ep.appIds, action.appId],
+          };
+        }),
+      }));
+    case "TOGGLE_ENDPOINT_TOOL":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        endpoints: ws.endpoints.map((ep) => {
+          if (ep.id !== action.endpointId) return ep;
+          const has = ep.toolIds.includes(action.toolId);
+          return {
+            ...ep,
+            toolIds: has ? ep.toolIds.filter((id) => id !== action.toolId) : [...ep.toolIds, action.toolId],
+          };
+        }),
+      }));
+    case "ISSUE_ENDPOINT_TOKEN":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        endpoints: ws.endpoints.map((ep) =>
+          ep.id === action.endpointId
+            ? {
+                ...ep,
+                tokens: [
+                  {
+                    id: `tk-${Date.now()}`,
+                    label: action.label,
+                    prefix: `ads_live_${Math.random().toString(16).slice(2, 6)}…`,
+                    createdAt: "2026-12-22",
+                    lastUsedAt: "未使用",
+                    revoked: false,
+                  },
+                  ...ep.tokens,
+                ],
+              }
+            : ep,
+        ),
+      }));
+    case "REVOKE_ENDPOINT_TOKEN":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        endpoints: ws.endpoints.map((ep) =>
+          ep.id === action.endpointId
+            ? { ...ep, tokens: ep.tokens.map((t) => (t.id === action.tokenId ? { ...t, revoked: true } : t)) }
+            : ep,
+        ),
+      }));
+    case "ISSUE_API_KEY":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        apiKeys: [
+          {
+            id: `ak-${Date.now()}`,
+            label: action.label,
+            prefix: `ads_ctl_${Math.random().toString(16).slice(2, 6)}…`,
+            scopes: action.scopes,
+            createdAt: "2026-12-22",
+            lastUsedAt: "未使用",
+            revoked: false,
+          },
+          ...ws.apiKeys,
+        ],
+      }));
+    case "REVOKE_API_KEY":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        apiKeys: ws.apiKeys.map((k) => (k.id === action.keyId ? { ...k, revoked: true } : k)),
+      }));
+    case "PUBLISH_RELEASE":
+      return updateActiveWs(state, (ws) => {
+        const nextNum = Math.max(0, ...ws.releases.map((r) => Number(r.version.split(".")[1]) || 0)) + 1;
+        const version = `v1.${nextNum}.0`;
+        const publishedTools = ws.tools.map((t) =>
+          ws.endpoints.some((ep) => ep.toolIds.includes(t.id)) ? { ...t, status: "published" as const } : t,
+        );
+        return {
+          ...ws,
+          tools: publishedTools,
+          endpoints: ws.endpoints.map((ep) => ({ ...ep, publishedVersion: version })),
+          releases: [
+            {
+              id: `rel-${Date.now()}`,
+              snapshot: { tools: publishedTools, endpoints: ws.endpoints, apps: ws.apps },
+              version,
+              summary: action.summary,
+              author: "demo-user",
+              createdAt: `2026-12-22 ${nowTime().slice(0, 5)}`,
+              toolCount: publishedTools.filter((t) => t.status === "published").length,
+              endpointCount: ws.endpoints.length,
+              isCurrent: true,
+            },
+            ...ws.releases.map((r) => ({ ...r, isCurrent: false })),
+          ],
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "admin",
+              level: "info",
+              actor: "demo-user",
+              action: "publish_release",
+              target: version,
+              durationMs: 165,
+              detail: action.summary,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "ROLLBACK_RELEASE":
+      return updateActiveWs(state, (ws) => {
+        const target = ws.releases.find((r) => r.id === action.releaseId);
+        if (!target) return ws;
+        return {
+          ...ws,
+          tools: target.snapshot?.tools ?? ws.tools,
+          apps: target.snapshot?.apps ?? ws.apps,
+          endpoints: (target.snapshot?.endpoints ?? ws.endpoints).map((ep) => ({
+            ...ep,
+            tokens: ws.endpoints.find((e) => e.id === ep.id)?.tokens ?? [],
+            publishedVersion: target.version,
+          })),
+          releases: ws.releases.map((r) => ({ ...r, isCurrent: r.id === action.releaseId })),
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "admin",
+              level: "warn",
+              actor: "demo-user",
+              action: "rollback_release",
+              target: target.version,
+              detail: `回滚端点运行时至历史不可变快照 ${target.version}`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "REVIEW_CHANGE_REQUEST":
+      return updateActiveWs(state, (ws) => {
+        const cr = ws.changeRequests.find((c) => c.id === action.id);
+        if (!cr || cr.status !== "pending") return ws;
+        let nextPipelines = ws.pipelines;
+        let nextTools = ws.tools;
+        let nextAssets = ws.assets;
+
+        if (action.decision === "approved") {
+          if (cr.applyKind === "add_refund_stream") {
+            nextPipelines = ws.pipelines.map((p) => {
+              if (p.id !== "pl-orders-cdc") return p;
+              if (p.streams.some((s) => s.sourceTable === "order_refunds")) return p;
+              return {
+                ...p,
+                revision: p.revision + 1,
+                streams: [
+                  ...p.streams,
+                  {
+                    id: "st-refunds",
+                    sourceSchema: "erp_core",
+                    sourceTable: "order_refunds",
+                    targetTable: "raw_order_refunds",
+                    enabled: true,
+                    syncMode: "cdc",
+                    cursorField: "updated_at",
+                    primaryKey: "refund_id",
+                    schemaEvolution: "evolve_columns",
+                    deletePolicy: "soft_delete",
+                    maskRules: [],
+                    checkpointLabel: "snapshot → binlog ready",
+                    lastSyncedAt: "刚刚",
+                    sourceRowCount: 148920,
+                    targetRowCount: 148920,
+                    lagSeconds: 1.4,
+                  },
+                ],
+              };
+            });
+            if (!ws.assets.some((a) => a.name === "raw_order_refunds")) {
+              nextAssets = [
+                {
+                  id: "asset-raw-refunds",
+                  name: "raw_order_refunds",
+                  schema: "main",
+                  connectionId: "dst-local-duckdb",
+                  storageEngine: "duckdb",
+                  dialect: "duckdb",
+                  origin: "pipeline",
+                  pipelineId: "pl-orders-cdc",
+                  rowCount: 148920,
+                  rawSizeMb: 68,
+                  compressedSizeMb: 11.2,
+                  freshnessLabel: "刚刚",
+                  hasMetaColumns: true,
+                  columns: [
+                    { name: "refund_id", type: "BIGINT", nullable: false, primaryKey: true },
+                    { name: "order_id", type: "BIGINT", nullable: false },
+                    { name: "refund_cents", type: "BIGINT", nullable: false },
+                    { name: "reason_code", type: "VARCHAR", nullable: false },
+                    { name: "_ads_op", type: "VARCHAR", nullable: false },
+                    { name: "_ads_synced_at", type: "TIMESTAMP", nullable: false },
+                  ],
+                  sampleRows: [
+                    {
+                      refund_id: 44102,
+                      order_id: 9018812,
+                      refund_cents: 12900,
+                      reason_code: "size_mismatch",
+                      _ads_op: "I",
+                      _ads_synced_at: "2026-12-22 10:59:10",
+                    },
+                  ],
+                },
+                ...ws.assets,
+              ];
+            }
+          } else if (
+            cr.applyKind === "add_ch_tool" &&
+            !ws.tools.some((t) => t.name === "query_store_refund_rate")
+          ) {
+            nextTools = [
+              {
+                id: `tool-refund-${Date.now()}`,
+                name: "query_store_refund_rate",
+                description: "按门店汇总近 N 天退款单量与退款率（由 Agent 生成并审批入库）。",
+                sourceMode: "warehouse",
+                connectionId: "dst-local-duckdb",
+                dialect: "duckdb",
+                kind: "sql",
+                hasApp: false,
+                status: "draft",
+                revision: 1,
+                callsToday: 0,
+                avgLatencyMs: 0,
+                createdBy: "agent",
+                params: [
+                  {
+                    name: "days",
+                    type: "number",
+                    required: true,
+                    defaultValue: "30",
+                    description: "统计天数",
+                  },
+                ],
+                content: `SELECT\n  store_code,\n  COUNT(*) AS order_cnt,\n  ROUND(AVG(amount_yuan), 2) AS avg_amount\nFROM main.raw_orders\nWHERE _ads_synced_at >= CURRENT_DATE - CAST(:days AS INTEGER)\nGROUP BY 1\nORDER BY order_cnt DESC\nLIMIT 20;`,
+              },
+              ...ws.tools,
+            ];
+          } else if (cr.applyKind === "add_simulated_tool") {
+            const toolName = "query_vip_repurchase_summary";
+            if (!ws.tools.some((t) => t.name === toolName)) {
+              nextTools = [
+                {
+                  id: `tool-sim-${Date.now()}`,
+                  name: toolName,
+                  description: "（Agent 演练生成）统计指定大区高等级会员复购表现。",
+                  sourceMode: "warehouse",
+                  connectionId: "dst-local-duckdb",
+                  dialect: "duckdb",
+                  kind: "sql",
+                  hasApp: false,
+                  status: "draft",
+                  revision: 1,
+                  callsToday: 0,
+                  avgLatencyMs: 0,
+                  createdBy: "agent",
+                  params: [
+                    {
+                      name: "region",
+                      type: "string",
+                      required: true,
+                      defaultValue: "华东",
+                      description: "大区",
+                    },
+                  ],
+                  content: `SELECT\n  c.tier,\n  COUNT(DISTINCT c.customer_id) AS vip_cnt,\n  COUNT(o.order_id) AS order_cnt,\n  ROUND(SUM(o.amount_yuan), 2) AS total_gmv\nFROM main.raw_customers c\nJOIN main.raw_orders o ON c.customer_id = o.customer_id\nWHERE c.region = :region\nGROUP BY 1\nORDER BY total_gmv DESC;`,
+                },
+                ...ws.tools,
+              ];
+            }
+          }
+        }
+
+        return {
+          ...ws,
+          pipelines: nextPipelines,
+          tools: nextTools,
+          assets: nextAssets,
+          changeRequests: ws.changeRequests.map((item) =>
+            item.id === action.id ? { ...item, status: action.decision } : item,
+          ),
+          auditEvents: [
+            {
+              id: `ev-${Date.now()}`,
+              category: "admin",
+              level: "info",
+              actor: "demo-user",
+              action: action.decision === "approved" ? "approve_change_request" : "reject_change_request",
+              target: cr.id,
+              detail: `${action.decision === "approved" ? "批准并应用" : "驳回"} Agent 变更：${cr.title}`,
+              timestamp: nowTime(),
+            },
+            ...ws.auditEvents,
+          ],
+        };
+      });
+    case "ADD_CHANGE_REQUEST":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        changeRequests: [action.cr, ...ws.changeRequests],
+        auditEvents: [
+          {
+            id: `ev-${Date.now()}`,
+            category: "admin",
+            level: "info",
+            actor: action.cr.agentName,
+            action: "submit_change_request",
+            target: action.cr.id,
+            detail: `提交变更申请：${action.cr.title}`,
+            timestamp: nowTime(),
+          },
+          ...ws.auditEvents,
+        ],
+      }));
+    case "RESET_DEMO":
+      return {
+        workspaces: SEED_WORKSPACES,
+        activeWorkspaceId: SEED_WORKSPACES[0].id,
+        activePage: "overview",
+        selectedPipelineId: null,
+        selectedToolId: null,
+        toolFilterConnectionId: "all",
+        changeDrawerOpen: false,
+      };
+    default:
+      return state;
+  }
+}
+
+function normalizeWorkspace(ws: Workspace): Workspace {
+  const seedMatch = SEED_WORKSPACES.find((s) => s.id === ws.id) || SEED_WORKSPACES[0];
+  return {
+    ...seedMatch,
+    ...ws,
+    connections: (ws.connections ?? seedMatch.connections).map((c) => ({
+      ...c,
+      allowDirectQuery: c.allowDirectQuery ?? true,
+      allowSync: c.allowSync ?? (c.role === "destination" || !["http", "redis"].includes(c.kind)),
+    })),
+    pipelines: ws.pipelines ?? seedMatch.pipelines,
+    runInstances: ws.runInstances ?? seedMatch.runInstances ?? [],
+    dlqRecords: ws.dlqRecords ?? seedMatch.dlqRecords,
+    assets: ws.assets ?? seedMatch.assets,
+    models: ws.models ?? seedMatch.models,
+    tools: (ws.tools ?? seedMatch.tools).map((t) => ({
+      ...t,
+      params: t.params ?? [],
+    })),
+    apps: ws.apps ?? seedMatch.apps ?? [],
+    endpoints: (ws.endpoints ?? seedMatch.endpoints).map((ep) => ({
+      ...ep,
+      toolIds: ep.toolIds ?? [],
+      prebuiltToolKeys: ep.prebuiltToolKeys ?? [],
+      appIds: ep.appIds ?? [],
+      tokens: ep.tokens ?? [],
+    })),
+    releases: ws.releases ?? seedMatch.releases,
+    changeRequests: ws.changeRequests ?? seedMatch.changeRequests,
+    auditEvents: ws.auditEvents ?? seedMatch.auditEvents,
+    apiKeys: ws.apiKeys ?? seedMatch.apiKeys,
+  };
+}
+
+function loadInitialState(): StudioState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StudioState;
+      if (parsed?.workspaces?.length) {
+        return {
+          ...parsed,
+          toolFilterConnectionId: parsed.toolFilterConnectionId || "all",
+          workspaces: parsed.workspaces.map(normalizeWorkspace),
+        };
+      }
+    }
+  } catch {
+    // ignore corrupt local state
+  }
+  return {
+    workspaces: SEED_WORKSPACES,
+    activeWorkspaceId: SEED_WORKSPACES[0].id,
+    activePage: "overview",
+    selectedPipelineId: null,
+    selectedToolId: null,
+    toolFilterConnectionId: "all",
+    changeDrawerOpen: false,
+  };
+}
+
+interface StudioContextValue {
+  state: StudioState;
+  workspace: Workspace;
+  dispatch: React.Dispatch<Action>;
+  pendingCrCount: number;
+  getEndpoint: (id: string) => EndpointDef | undefined;
+}
+
+const StudioContext = createContext<StudioContextValue | null>(null);
+
+export function StudioProvider({ children }: { children: React.ReactNode }) {
+  const [state, dispatch] = useReducer(reducer, undefined, loadInitialState);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      toast.error("本地存储空间不足，最近修改无法持久保存");
+    }
+  }, [state]);
+
+  const workspace = state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0];
+  const pendingCrCount = workspace.changeRequests.filter((c) => c.status === "pending").length;
+  const getEndpoint = (id: string) => workspace.endpoints.find((e) => e.id === id);
+
+  return (
+    <StudioContext.Provider value={{ state, workspace, dispatch, pendingCrCount, getEndpoint }}>
+      {children}
+    </StudioContext.Provider>
+  );
+}
+
+export function useStudio() {
+  const ctx = useContext(StudioContext);
+  if (!ctx) throw new Error("useStudio must be used inside StudioProvider");
+  return ctx;
+}

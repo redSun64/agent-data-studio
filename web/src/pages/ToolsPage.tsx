@@ -1,0 +1,992 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Bot,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Play,
+  Plus,
+  Save,
+  Search,
+  ShieldCheck,
+  Table2,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { CodeEditor } from "@/components/code-editor";
+import { DbIcon } from "@/components/db-icon";
+import { CopyButton, DialectBadge, SourceModeBadge, StatusDot } from "@/components/studio-bits";
+import { toToolSpec } from "@/lib/spec";
+import { query } from "@/lib/query";
+import { useStudio } from "@/lib/store";
+import type { ToolDef, ToolParam } from "@/types/studio";
+
+export function ToolsPage() {
+  const { state, workspace, dispatch } = useStudio();
+  const [search, setSearch] = useState("");
+  const [playgroundOpen, setPlaygroundOpen] = useState(false);
+  const [schemaOpen, setSchemaOpen] = useState(false);
+  const [paramJsonMode, setParamJsonMode] = useState(false);
+  const [paramJsonText, setParamJsonText] = useState("{}");
+  const [paramValues, setParamValues] = useState<Record<string, string>>({});
+  const [outputColsOpen, setOutputColsOpen] = useState(false);
+  const [debugResult, setDebugResult] = useState<{
+    latencyMs: number;
+    rows: Record<string, string | number | boolean | null>[];
+    sourceLabel: string;
+  } | null>(null);
+
+  const filterConn = state.toolFilterConnectionId || "all";
+
+  const filteredTools = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return workspace.tools.filter((t) => {
+      if (filterConn !== "all" && t.connectionId !== filterConn) return false;
+      if (!q) return true;
+      return t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q);
+    });
+  }, [workspace.tools, filterConn, search]);
+
+  const activeTool = filteredTools.find((t) => t.id === state.selectedToolId) || filteredTools[0] || null;
+
+  const [draft, setDraft] = useState<ToolDef | null>(activeTool);
+
+  useEffect(() => {
+    setDraft(activeTool);
+    if (activeTool) {
+      const defaults: Record<string, string> = {};
+      for (const p of activeTool.params) defaults[p.name] = p.defaultValue || "";
+      setParamValues(defaults);
+      setParamJsonText(JSON.stringify(defaults, null, 2));
+    }
+    setDebugResult(null);
+  }, [activeTool?.id, workspace.id]);
+
+  const selectedConn = workspace.connections.find((c) => c.id === draft?.connectionId);
+
+  // Linked tables from BOTH source discover catalog AND warehouse landed assets!
+  const linkedTables = useMemo(() => {
+    if (!selectedConn) return [];
+    if (selectedConn.role === "destination") {
+      return workspace.assets
+        .filter((a) => a.connectionId === selectedConn.id)
+        .map((a) => ({
+          label: `${a.schema}.${a.name}`,
+          comment: a.origin === "sql_model" ? "SQL 加工宽表" : "同步落地表",
+          columns: a.columns.map((c) => c.name),
+          rowCount: a.rowCount,
+        }));
+    }
+    return selectedConn.tables.map((t) => ({
+      label: `${t.schema}.${t.name}`,
+      comment: t.comment || "直连源表",
+      columns: t.columns.map((c) => c.name),
+      rowCount: t.rowCountEstimate,
+    }));
+  }, [selectedConn, workspace.assets]);
+
+  const boundApp = workspace.apps.find((a) => a.uri === draft?.appUri);
+
+  const queryableConnections = useMemo(
+    () => workspace.connections.filter((c) => c.role === "destination" || c.allowDirectQuery !== false),
+    [workspace.connections],
+  );
+
+  const handleNewToolFromConnection = (connectionId: string) => {
+    const targetConn = queryableConnections.find((c) => c.id === connectionId);
+    if (!targetConn) return;
+    const isRedis = targetConn.kind === "redis";
+    const isHttp = targetConn.kind === "http";
+    const sourceMode = isHttp
+      ? "http"
+      : isRedis
+        ? "redis"
+        : targetConn.role === "source"
+          ? "direct"
+          : "warehouse";
+    const firstTable =
+      targetConn.role === "destination"
+        ? workspace.assets.find((a) => a.connectionId === targetConn.id)
+        : targetConn.tables[0];
+    const tableRef = firstTable ? `${firstTable.schema}.${firstTable.name}` : "your_table";
+    const newTool: ToolDef = {
+      id: `tool-${Date.now()}`,
+      name: isRedis
+        ? `${targetConn.name}_lookup`
+        : isHttp
+          ? `${targetConn.name}_fetch`
+          : firstTable
+            ? `query_${firstTable.name}`
+            : `query_${targetConn.name}`,
+      description: isRedis
+        ? `直连 ${targetConn.name} 只读查询`
+        : isHttp
+          ? `调用 ${targetConn.name} REST API`
+          : `${sourceMode === "direct" ? "直连只读" : "分析库"}查询 ${tableRef}`,
+      sourceMode,
+      connectionId: targetConn.id,
+      dialect: targetConn.dialect,
+      kind: isHttp ? "http" : isRedis ? "redis" : "sql",
+      readOnlyGuard: true,
+      content: isRedis
+        ? `HGETALL promo:active:{{key}}`
+        : isHttp
+          ? `GET /items/{{id}}\nAccept: application/json`
+          : `SELECT *\nFROM ${tableRef}\nLIMIT :limit;`,
+      params: [
+        isRedis
+          ? { name: "key", type: "string", required: true, defaultValue: "SH-014", description: "键后缀" }
+          : isHttp
+            ? { name: "id", type: "string", required: true, defaultValue: "1001", description: "资源 ID" }
+            : {
+                name: "limit",
+                type: "number",
+                required: false,
+                defaultValue: "20",
+                description: "最大返回条数",
+              },
+      ],
+      hasApp: false,
+      status: "draft",
+      revision: 1,
+      callsToday: 0,
+      avgLatencyMs: 0,
+      createdBy: "human",
+    };
+    setSearch("");
+    dispatch({ type: "SET_TOOL_FILTER_CONN", connectionId });
+    dispatch({ type: "UPSERT_TOOL", tool: newTool });
+    dispatch({ type: "SELECT_TOOL", id: newTool.id });
+    setDraft(newTool);
+    if (!isRedis && !isHttp) setSchemaOpen(true);
+    toast.success(`已基于 ${targetConn.name} 新建工具草稿`);
+  };
+
+  const directSources = queryableConnections.filter((c) => c.role === "source");
+  const storageTargets = queryableConnections.filter((c) => c.role === "destination");
+
+  const handleSave = () => {
+    if (!draft) return false;
+    if (
+      !draft.name.trim() ||
+      !draft.content.trim() ||
+      workspace.tools.some((t) => t.id !== draft.id && t.name === draft.name)
+    ) {
+      toast.error("请填写唯一工具名与查询内容");
+      return false;
+    }
+    const next: ToolDef = {
+      ...draft,
+      status: draft.status === "published" ? "modified" : draft.status,
+      revision: draft.revision + 1,
+    };
+    dispatch({ type: "UPSERT_TOOL", tool: next });
+    setDraft(next);
+    toast.success(`已保存工具草稿：${next.name}`);
+    return true;
+  };
+
+  const handleInsertIntoSql = (snippet: string) => {
+    if (!draft) return;
+    setDraft({
+      ...draft,
+      content:
+        draft.content.endsWith("\n") || draft.content.endsWith(" ")
+          ? draft.content + snippet
+          : `${draft.content} ${snippet}`,
+    });
+    toast.success(`已插入：${snippet}`);
+  };
+
+  const addParam = () => {
+    if (!draft) return;
+    setDraft({
+      ...draft,
+      params: [
+        ...draft.params,
+        {
+          name: `param_${draft.params.length + 1}`,
+          type: "string",
+          required: false,
+          defaultValue: "",
+          description: "",
+        },
+      ],
+    });
+  };
+
+  const updateParam = (idx: number, patch: Partial<ToolParam>) => {
+    if (!draft) return;
+    setDraft({ ...draft, params: draft.params.map((p, i) => (i === idx ? { ...p, ...patch } : p)) });
+  };
+
+  const removeParam = (idx: number) => {
+    if (!draft) return;
+    setDraft({ ...draft, params: draft.params.filter((_, i) => i !== idx) });
+  };
+
+  const runDebug = async () => {
+    if (!draft) return;
+    if (draft.kind === "sql") {
+      setDebugResult(null);
+      try {
+        const values = paramJsonMode ? JSON.parse(paramJsonText) : paramValues;
+        const bindings: Record<string, string | number> = {};
+        for (const p of draft.params) {
+          const v = values[p.name] ?? p.defaultValue;
+          if (p.required && String(v).trim() === "") throw Error("请填写 " + p.name);
+          if (p.type === "number" && !Number.isFinite(Number(v))) throw Error("请填写数字 " + p.name);
+          bindings[p.name] = p.type === "number" ? Number(v) : String(v);
+        }
+        const start = performance.now();
+        const r = await query(workspace, draft.connectionId, draft.content, bindings);
+        setDebugResult({
+          latencyMs: Math.round(performance.now() - start),
+          rows: r.rows,
+          sourceLabel: (selectedConn?.name ?? "") + " · 本地样本",
+        });
+        toast.success("样本查询完成");
+      } catch (e) {
+        toast.error(String(e));
+      }
+      return;
+    }
+    const latency = draft.kind === "http" ? 118 : 3;
+    const rows =
+      draft.kind === "redis"
+        ? [
+            { field: "campaign_id", value: "DEC-2026-VIP" },
+            { field: "discount_pct", value: "15" },
+          ]
+        : draft.kind === "http"
+          ? [
+              { checkpoint: "上海浦东转运中心", status: "in_transit", time: "2026-12-22 09:12:00" },
+              { checkpoint: "北京朝阳网点", status: "arrived", time: "2026-12-22 10:28:40" },
+            ]
+          : [];
+    setDebugResult({ latencyMs: latency, rows, sourceLabel: selectedConn?.name || draft.connectionId });
+    toast.success(`模拟测试完成 (${latency} ms)`);
+  };
+
+  const yamlSnippet = draft ? toToolSpec(draft, selectedConn?.name || "") : "";
+  const resultColumns = debugResult ? Object.keys(debugResult.rows[0] || {}) : [];
+
+  return (
+    <div className="grid min-h-[calc(100vh-5.5rem)] grid-cols-1 gap-4 lg:grid-cols-[248px_minmax(0,1fr)]">
+      {/* Left compact list — mirrors database-mcp-studio */}
+      <aside className="flex flex-col gap-3 rounded-lg border bg-card p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-semibold tabular-nums">工具列表 ({filteredTools.length})</div>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button size="sm" className="h-7 gap-1 px-2.5 text-2xs">
+                <Plus className="h-3 w-3" /> 新建
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-60">
+              {directSources.length > 0 && (
+                <>
+                  <DropdownMenuLabel className="text-3xs font-normal text-muted-foreground">
+                    直连数据源
+                  </DropdownMenuLabel>
+                  {directSources.map((c) => (
+                    <DropdownMenuItem
+                      key={c.id}
+                      onClick={() => handleNewToolFromConnection(c.id)}
+                      className="gap-2 text-xs"
+                    >
+                      <DbIcon kind={c.kind} size="xs" />
+                      <span className="truncate font-mono">{c.name}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+              {storageTargets.length > 0 && (
+                <>
+                  {directSources.length > 0 && <DropdownMenuSeparator />}
+                  <DropdownMenuLabel className="text-3xs font-normal text-muted-foreground">
+                    平台存储引擎
+                  </DropdownMenuLabel>
+                  {storageTargets.map((c) => (
+                    <DropdownMenuItem
+                      key={c.id}
+                      onClick={() => handleNewToolFromConnection(c.id)}
+                      className="gap-2 text-xs"
+                    >
+                      <DbIcon kind={c.kind} size="xs" />
+                      <span className="truncate font-mono">{c.name}</span>
+                      {c.isDefaultDestination && (
+                        <Badge variant="secondary" className="ml-auto text-3xs">
+                          默认
+                        </Badge>
+                      )}
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onClick={() => dispatch({ type: "SET_PAGE", page: "connections" })}
+                className="gap-2 text-xs text-muted-foreground"
+              >
+                <Plus className="h-3.5 w-3.5" /> 添加外部数据源…
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="搜索工具…"
+            className="h-7.5 pl-8 text-2xs"
+          />
+        </div>
+
+        <Select
+          value={filterConn}
+          onValueChange={(v) => dispatch({ type: "SET_TOOL_FILTER_CONN", connectionId: v })}
+        >
+          <SelectTrigger className="h-7.5 text-2xs">
+            <SelectValue placeholder="全部数据源" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all" className="text-2xs">
+              全部数据源 ({workspace.tools.length})
+            </SelectItem>
+            {workspace.connections.map((c) => {
+              const cnt = workspace.tools.filter((t) => t.connectionId === c.id).length;
+              return (
+                <SelectItem key={c.id} value={c.id} className="text-2xs">
+                  {c.name} ({cnt})
+                </SelectItem>
+              );
+            })}
+          </SelectContent>
+        </Select>
+
+        <div className="flex-1 space-y-1 overflow-y-auto pr-0.5">
+          {filteredTools.map((tool) => {
+            const active = draft?.id === tool.id;
+            const conn = workspace.connections.find((c) => c.id === tool.connectionId);
+            return (
+              <button
+                key={tool.id}
+                onClick={() => dispatch({ type: "SELECT_TOOL", id: tool.id })}
+                className={`w-full rounded-md px-2.5 py-2 text-left transition-colors ${
+                  active ? "bg-muted text-foreground" : "hover:bg-muted/50 text-muted-foreground"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span
+                    className={`truncate font-mono text-2xs ${active ? "font-semibold text-foreground" : "font-medium text-foreground/90"}`}
+                  >
+                    {tool.name}
+                  </span>
+                  {tool.createdBy === "agent" && <Bot className="h-3 w-3 shrink-0 text-muted-foreground" />}
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-1.5 text-3xs">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-mono text-muted-foreground">
+                    {conn && <DbIcon kind={conn.kind} size="xs" />}
+                    <span className="truncate">{conn?.name || "—"}</span>
+                  </span>
+                  <StatusDot status={tool.status} label="" />
+                </div>
+              </button>
+            );
+          })}
+          {filteredTools.length === 0 && (
+            <div className="rounded-md border border-dashed p-5 text-center text-2xs text-muted-foreground">
+              该数据源下暂无工具
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Main wide editor — mirrors studio-editor.png */}
+      <section className="flex flex-col rounded-lg border bg-card">
+        {draft ? (
+          <>
+            {/* Top Editor Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-3">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <DialectBadge dialect={draft.dialect} />
+                <Input
+                  value={draft.name}
+                  onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                  className="h-7 w-[220px] border-transparent bg-transparent px-1.5 font-mono text-sm font-semibold hover:border-border focus-visible:border-border"
+                />
+                <SourceModeBadge mode={draft.sourceMode} />
+                {draft.readOnlyGuard !== false && (
+                  <Badge
+                    variant="outline"
+                    className="gap-1 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-3xs"
+                  >
+                    <ShieldCheck className="h-3 w-3" /> 只读保护
+                  </Badge>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {linkedTables.length > 0 && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-8 gap-1.5 text-2xs"
+                    onClick={() => setSchemaOpen((v) => !v)}
+                  >
+                    <Table2 className="h-3.5 w-3.5" />
+                    表结构 ({linkedTables.length})
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 text-2xs"
+                  onClick={() => setPlaygroundOpen(true)}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  实时调试
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                  onClick={() => {
+                    dispatch({ type: "DELETE_TOOL", id: draft.id });
+                    toast.success(`已删除工具 ${draft.name}`);
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+                <Button size="sm" className="h-8 gap-1.5 text-2xs" onClick={handleSave}>
+                  <Save className="h-3.5 w-3.5" />
+                  保存草稿
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    if (handleSave()) dispatch({ type: "SET_PAGE", page: "endpoints", focus: draft.id });
+                  }}
+                >
+                  去发布
+                </Button>
+              </div>
+            </div>
+
+            {/* Editor Body */}
+            <div className="flex-1 space-y-5 p-5">
+              {/* Row 1: Bound Source + MCP App (exact Studio layout!) */}
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-2xs">绑定数据源（Source）</Label>
+                    <button
+                      onClick={() => dispatch({ type: "SET_PAGE", page: "connections" })}
+                      className="inline-flex items-center gap-1 text-3xs text-muted-foreground hover:text-foreground"
+                    >
+                      管理数据源 <ExternalLink className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                  <Select
+                    value={draft.connectionId}
+                    onValueChange={(v) => {
+                      const c = workspace.connections.find((x) => x.id === v);
+                      if (!c) return;
+                      setDraft({
+                        ...draft,
+                        connectionId: c.id,
+                        dialect: c.dialect,
+                        kind: c.kind === "http" ? "http" : c.kind === "redis" ? "redis" : "sql",
+                        sourceMode:
+                          c.kind === "http"
+                            ? "http"
+                            : c.kind === "redis"
+                              ? "redis"
+                              : c.role === "source"
+                                ? "direct"
+                                : "warehouse",
+                      });
+                      setSchemaOpen(true);
+                    }}
+                  >
+                    <SelectTrigger className="h-9 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {queryableConnections.map((c) => (
+                        <SelectItem key={c.id} value={c.id} className="text-xs">
+                          <span className="inline-flex items-center gap-2">
+                            <DbIcon kind={c.kind} size="xs" />
+                            <span className="font-mono">{c.name}</span>
+                            <span className="text-muted-foreground">
+                              ({c.role === "source" ? "直连" : "平台存储"})
+                            </span>
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-2xs">MCP-App 交互视图（ui://）</Label>
+                    <button
+                      onClick={() => dispatch({ type: "SET_PAGE", page: "apps" })}
+                      className="inline-flex items-center gap-1 text-3xs text-muted-foreground hover:text-foreground"
+                    >
+                      管理视图 <ExternalLink className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                  <Select
+                    value={draft.hasApp && draft.appUri ? draft.appUri : "__none__"}
+                    onValueChange={(v) =>
+                      setDraft({
+                        ...draft,
+                        hasApp: v !== "__none__",
+                        appUri: v === "__none__" ? undefined : v,
+                      })
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-xs">
+                      <SelectValue placeholder="未绑定视图" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__" className="text-xs">
+                        未绑定视图（纯数据返回）
+                      </SelectItem>
+                      {workspace.apps.map((a) => (
+                        <SelectItem key={a.id} value={a.uri} className="font-mono text-2xs">
+                          {a.name} ({a.uri})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              {/* Row 2: Description */}
+              <div className="space-y-1.5">
+                <Label className="text-2xs">工具语义描述（description · 决定 Agent 是否正确调用）</Label>
+                <Textarea
+                  value={draft.description}
+                  onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+                  rows={2}
+                  className="text-xs"
+                />
+              </div>
+
+              {/* Collapsible Linked Schema Explorer (click to insert!) */}
+              {schemaOpen && linkedTables.length > 0 && (
+                <div className="rounded-md border bg-muted/25 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-2xs font-medium">
+                      联动表结构 · <span className="font-mono">{selectedConn?.name}</span>
+                      （点击表名或字段直接插入 SQL）
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-6 w-6"
+                      onClick={() => setSchemaOpen(false)}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                  <div className="grid gap-2 md:grid-cols-2">
+                    {linkedTables.map((t) => (
+                      <div key={t.label} className="rounded border bg-background p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            onClick={() => handleInsertIntoSql(t.label)}
+                            className="font-mono text-2xs font-semibold text-foreground hover:underline"
+                          >
+                            {t.label}
+                          </button>
+                          <span className="text-3xs text-muted-foreground tabular-nums">
+                            {t.rowCount.toLocaleString()} 行
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {t.columns.map((col) => (
+                            <button
+                              key={col}
+                              onClick={() => handleInsertIntoSql(col)}
+                              className="rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-3xs text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                            >
+                              {col}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Row 3: Wide SQL / Redis / HTTP Editor */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label className="text-2xs">
+                    {draft.kind === "http"
+                      ? "HTTP 请求模板"
+                      : draft.kind === "redis"
+                        ? "Redis / Valkey 命令模板"
+                        : `参数化 SQL 模板（statement · ${draft.dialect}）`}
+                  </Label>
+                  <span className="font-mono text-3xs text-muted-foreground">
+                    {draft.kind === "sql" ? "使用 :param 命名占位符绑定参数" : "使用 {{param}} 模板变量"}
+                  </span>
+                </div>
+                <CodeEditor
+                  value={draft.content}
+                  onChange={(val) => setDraft({ ...draft, content: val })}
+                  language={draft.kind === "sql" ? "sql" : "plaintext"}
+                  height={250}
+                />
+              </div>
+
+              {/* Row 4: Clean Table Parameter Definition (matching Studio!) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-xs font-medium">入参定义与参数绑定 ({draft.params.length})</div>
+                    <div className="text-3xs text-muted-foreground">
+                      使用 <span className="font-mono">{"{name}"}</span> /{" "}
+                      <span className="font-mono">:name</span> 自动与查询占位符对齐。
+                    </div>
+                  </div>
+                  <Button variant="outline" size="sm" className="h-7 gap-1 text-2xs" onClick={addParam}>
+                    <Plus className="h-3 w-3" /> 添加参数
+                  </Button>
+                </div>
+
+                <div className="overflow-x-auto rounded-md border">
+                  <table className="w-full text-left text-2xs">
+                    <thead className="border-b bg-muted/40 text-3xs text-muted-foreground">
+                      <tr>
+                        <th className="p-2 w-[160px]">参数名</th>
+                        <th className="p-2 w-[110px]">类型</th>
+                        <th className="p-2 w-[60px] text-center">必填</th>
+                        <th className="p-2 w-[140px]">默认值</th>
+                        <th className="p-2">语义说明（给 LLM 看）</th>
+                        <th className="p-2 w-10"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {draft.params.map((p, idx) => (
+                        <tr key={idx}>
+                          <td className="p-1.5">
+                            <Input
+                              value={p.name}
+                              onChange={(e) => updateParam(idx, { name: e.target.value })}
+                              className="h-7 font-mono text-2xs"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <Select
+                              value={p.type}
+                              onValueChange={(v) => updateParam(idx, { type: v as ToolParam["type"] })}
+                            >
+                              <SelectTrigger className="h-7 text-2xs">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="string">string</SelectItem>
+                                <SelectItem value="number">number</SelectItem>
+                                <SelectItem value="boolean">boolean</SelectItem>
+                                <SelectItem value="date">date</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </td>
+                          <td className="p-1.5 text-center">
+                            <Switch
+                              checked={p.required}
+                              onCheckedChange={(v) => updateParam(idx, { required: v })}
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <Input
+                              value={p.defaultValue}
+                              onChange={(e) => updateParam(idx, { defaultValue: e.target.value })}
+                              className="h-7 font-mono text-2xs"
+                              placeholder="可选"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <Input
+                              value={p.description}
+                              onChange={(e) => updateParam(idx, { description: e.target.value })}
+                              className="h-7 text-2xs"
+                              placeholder="如：门店编码、统计天数"
+                            />
+                          </td>
+                          <td className="p-1.5">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                              onClick={() => removeParam(idx)}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                      {draft.params.length === 0 && (
+                        <tr>
+                          <td colSpan={6} className="p-4 text-center text-muted-foreground">
+                            暂无参数
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Collapsible Advanced Options */}
+              <Collapsible>
+                <CollapsibleTrigger asChild>
+                  <Button variant="ghost" size="sm" className="h-7 px-2 text-2xs text-muted-foreground">
+                    <ChevronRight className="mr-1 h-3.5 w-3.5" /> 高级配置与只读护栏
+                  </Button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="mt-2 rounded-md border bg-muted/25 p-3 flex items-center justify-between">
+                  <div>
+                    <div className="text-2xs font-medium">强制只读 SQL / 命令护栏</div>
+                    <div className="text-3xs text-muted-foreground">
+                      拒绝 DML / DDL（INSERT/UPDATE/DELETE/DROP）以保护企业源库
+                    </div>
+                  </div>
+                  <Switch
+                    checked={draft.readOnlyGuard !== false}
+                    onCheckedChange={(v) => setDraft({ ...draft, readOnlyGuard: v })}
+                  />
+                </CollapsibleContent>
+              </Collapsible>
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-12 text-center">
+            <Wrench className="h-6 w-6 text-muted-foreground" />
+            <div className="text-sm font-medium">选择或新建一个 MCP 工具</div>
+            <p className="text-2xs text-muted-foreground">
+              支持直连企业只读库（零 ETL）、Redis 命令、HTTP API 或查询内置 DuckDB 分析库。
+            </p>
+            <Button
+              size="sm"
+              onClick={() => {
+                const first = queryableConnections[0];
+                if (first) handleNewToolFromConnection(first.id);
+                else dispatch({ type: "SET_PAGE", page: "connections" });
+              }}
+            >
+              <Plus className="mr-1.5 h-3.5 w-3.5" /> 新建工具
+            </Button>
+          </div>
+        )}
+      </section>
+
+      {/* Right Slide-Over Playground Drawer — exact match to studio-editor.png! */}
+      <Sheet open={playgroundOpen} onOpenChange={setPlaygroundOpen}>
+        <SheetContent className="w-full sm:max-w-lg flex flex-col p-0">
+          <SheetHeader className="border-b px-5 py-3.5">
+            <SheetTitle className="flex items-center justify-between pr-8 text-sm">
+              <span className="inline-flex items-center gap-2">
+                <Play className="h-4 w-4" />
+                实时调试台 (Playground)
+              </span>
+              <span className="font-mono text-3xs font-normal text-muted-foreground">
+                JSON-RPC tools/call
+              </span>
+            </SheetTitle>
+            <SheetDescription className="text-2xs">
+              执行草稿：{draft?.name} · 来源 {selectedConn?.name}
+            </SheetDescription>
+          </SheetHeader>
+
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium">调用参数</span>
+                <button
+                  onClick={() => {
+                    if (!paramJsonMode) {
+                      setParamJsonText(JSON.stringify(paramValues, null, 2));
+                    }
+                    setParamJsonMode((v) => !v);
+                  }}
+                  className="text-2xs font-medium text-muted-foreground hover:text-foreground"
+                >
+                  {paramJsonMode ? "表单模式" : "JSON 模式"}
+                </button>
+              </div>
+
+              {paramJsonMode ? (
+                <CodeEditor value={paramJsonText} onChange={setParamJsonText} language="json" height={110} />
+              ) : (
+                <div className="space-y-2">
+                  {draft?.params.map((p) => (
+                    <div key={p.name} className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <Label className="font-mono text-2xs">
+                          {p.name} {p.required && <span className="text-rose-500">*</span>}
+                        </Label>
+                        <span className="font-mono text-3xs text-muted-foreground">{p.type}</span>
+                      </div>
+                      <Input
+                        value={paramValues[p.name] ?? ""}
+                        onChange={(e) => setParamValues({ ...paramValues, [p.name]: e.target.value })}
+                        placeholder={p.description}
+                        className="h-8 font-mono text-xs"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <Button className="w-full gap-1.5" onClick={runDebug}>
+                <Play className="h-3.5 w-3.5" /> 运行 Tool 测试
+              </Button>
+            </div>
+
+            {debugResult && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 space-y-2.5">
+                <Tabs defaultValue="table">
+                  <div className="flex items-center justify-between gap-2">
+                    <Badge
+                      variant="outline"
+                      className="border-emerald-500/30 bg-emerald-500/10 font-mono text-3xs text-emerald-700 dark:text-emerald-300 tabular-nums"
+                    >
+                      200 OK · {debugResult.latencyMs} ms
+                    </Badge>
+                    <TabsList className="h-7">
+                      <TabsTrigger value="table" className="text-3xs">
+                        表格
+                      </TabsTrigger>
+                      <TabsTrigger value="json" className="text-3xs">
+                        JSON
+                      </TabsTrigger>
+                      {boundApp && (
+                        <TabsTrigger value="app" className="text-3xs">
+                          App 视图
+                        </TabsTrigger>
+                      )}
+                    </TabsList>
+                  </div>
+                  <div className="mt-2 flex items-center justify-between text-3xs text-muted-foreground tabular-nums">
+                    <span>
+                      {debugResult.rows.length} 行 · {resultColumns.length} 列
+                    </span>
+                    <CopyButton
+                      text={JSON.stringify(debugResult.rows, null, 2)}
+                      label="导出 JSON"
+                      size="xs"
+                    />
+                  </div>
+                  <TabsContent value="table" className="mt-2 overflow-x-auto rounded border bg-background">
+                    <table className="w-full text-left font-mono text-3xs">
+                      <thead className="border-b bg-muted/40 text-muted-foreground">
+                        <tr>
+                          {resultColumns.map((k) => (
+                            <th key={k} className="whitespace-nowrap px-2.5 py-1.5">
+                              {k}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y">
+                        {debugResult.rows.map((r, i) => (
+                          <tr key={i}>
+                            {Object.values(r).map((v, j) => (
+                              <td key={j} className="whitespace-nowrap px-2.5 py-1.5 tabular-nums">
+                                {String(v)}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </TabsContent>
+                  <TabsContent value="json" className="mt-2">
+                    <pre className="max-h-[220px] overflow-auto rounded border bg-background p-2.5 font-mono text-3xs">
+                      {JSON.stringify(debugResult.rows, null, 2)}
+                    </pre>
+                  </TabsContent>
+                  {boundApp && (
+                    <TabsContent value="app" className="mt-2">
+                      <div className="overflow-hidden rounded border bg-white">
+                        <iframe
+                          title={boundApp.name}
+                          sandbox="allow-scripts"
+                          srcDoc={boundApp.html}
+                          className="h-[180px] w-full border-0"
+                        />
+                      </div>
+                    </TabsContent>
+                  )}
+                </Tabs>
+              </div>
+            )}
+
+            {debugResult && (
+              <Collapsible open={outputColsOpen} onOpenChange={setOutputColsOpen}>
+                <CollapsibleTrigger asChild>
+                  <button className="flex w-full items-center gap-1.5 rounded-md border px-3 py-2 text-2xs font-medium hover:bg-muted/35">
+                    {outputColsOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    输出字段 ({resultColumns.length})
+                  </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="mt-1.5 rounded-md border p-2.5 flex flex-wrap gap-1.5">
+                  {resultColumns.map((col) => (
+                    <Badge key={col} variant="secondary" className="font-mono text-3xs">
+                      {col}
+                    </Badge>
+                  ))}
+                </CollapsibleContent>
+              </Collapsible>
+            )}
+
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-2xs font-medium text-muted-foreground">YAML 片段预览</span>
+                <CopyButton text={yamlSnippet} label="复制" size="xs" />
+              </div>
+              <CodeEditor value={yamlSnippet} language="yaml" height={180} readOnly wordWrap="off" />
+            </div>
+          </div>
+        </SheetContent>
+      </Sheet>
+    </div>
+  );
+}
