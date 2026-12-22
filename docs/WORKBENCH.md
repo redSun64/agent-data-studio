@@ -45,4 +45,4 @@
 
 ## 演进边界
 
-初期控制面用 SQLite，分析数据放 DuckDB 和本地 Parquet。优先 Go 单进程内嵌 Web，调度和执行持久化。团队环境可以替换为 PostgreSQL、对象存储和独立 Worker。按需要扩展 Connector、SQL Engine、Node Runner 和 Storage 接口，保持工作空间定义兼容。后续规划见 [TODO](TODO.md)。
+初期控制面用 SQLite，分析数据放 DuckDB 和本地 Parquet。Go 主服务内嵌 Web，调度和执行持久化。模型预览、构建、测试和发布沿用「资产与 SQL」，详见 [模型执行契约](DEVELOPMENT.md)。团队环境可以替换为 PostgreSQL、对象存储和独立 Worker。按需要扩展 Connector、SQL Engine、Node Runner 和 Storage 接口，保持工作空间定义兼容。后续规划见 [TODO](TODO.md)。

@@ -1,4 +1,4 @@
-> 本文保留早期架构目标和许可证约束，尚未实现的后端能力不能用作验收依据。当前交互与字体约定以 [工作台设计](WORKBENCH.md) 为准。
+> 当前开发请先读 [三期开发与验收方案](DEVELOPMENT.md)。本文保留早期架构目标和许可证约束，尚未实现的后端能力不能用作验收依据。当前交互与字体约定以 [工作台设计](WORKBENCH.md) 为准。
 
 # Agent Data Studio · 原型交接与背景文档
 
@@ -30,7 +30,7 @@
 | **控制面** | `SQLite` | `PostgreSQL` |
 | **数据存储介质** | `DuckDB + 本地 Parquet`（微批单写 + 只读查询池，不依赖 S3） | `RustFS / S3 Parquet`、`ClickHouse`、外置业务 `PostgreSQL`（启用后在目标表下拉中选取） |
 
-后端以 Go 为主，单容器内嵌 React 和 DuckDB，构建需要 CGO。必要时增加 JDBC Bridge 或 dlt、dbt 独立执行器。最新选型和复用边界见 [技术栈](TECH_STACK.md)。
+后端以 Go 为主，单容器内嵌 React 和 DuckDB，构建需要 CGO。dlt 与 dbt 由 Go 按任务启动，JDBC Bridge 留作扩展。最新选型和复用边界见 [技术栈](TECH_STACK.md)。
 
 ### 2.2 CDC 与无 Kafka 缓冲原则
 - **原生 CDC**：MySQL（`go-mysql`, MIT）与 PostgreSQL（`pglogrepl`, MIT）直接订阅 Binlog / WAL，不依赖 Debezium + Kafka + JVM；国产库（达梦/金仓/Oracle）先走 `jdbc-bridge` 只读直连 + 水位线增量。
