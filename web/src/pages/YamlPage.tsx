@@ -135,7 +135,15 @@ export function YamlPage() {
         url: `/mcp/${workspace.slug}/${ep.slug}`,
         authMode: ep.authMode,
         tools: ep.toolIds.map((id) => workspace.tools.find((t) => t.id === id)?.name || id),
-        prebuiltTools: ep.prebuiltToolKeys,
+        prebuiltTools: ep.prebuiltToolKeys.map((key) => {
+          const [connId, baseKey] = key.split("::");
+          const conn = workspace.connections.find((c) => c.id === connId);
+          return {
+            tool: baseKey,
+            connection: conn?.name ?? connId,
+            ...(conn?.database ? { database: conn.database } : {}),
+          };
+        }),
         apps: ep.appIds.map((id) => workspace.apps.find((a) => a.id === id)?.uri || id),
       })),
     };

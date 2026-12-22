@@ -396,6 +396,7 @@ function StudioShell() {
                 localStorage.removeItem("agent-data-studio:prototype:v3");
                 localStorage.removeItem("agent-data-studio:prototype:v4");
                 localStorage.removeItem("agent-data-studio:prototype:v5");
+                localStorage.removeItem("agent-data-studio:prototype:v6");
                 dispatch({ type: "RESET_DEMO" });
                 toast.success("已重置演示数据");
               }}
@@ -415,6 +416,7 @@ function StudioShell() {
                 localStorage.removeItem("agent-data-studio:prototype:v3");
                 localStorage.removeItem("agent-data-studio:prototype:v4");
                 localStorage.removeItem("agent-data-studio:prototype:v5");
+                localStorage.removeItem("agent-data-studio:prototype:v6");
                 dispatch({ type: "RESET_DEMO" });
               }}
             >

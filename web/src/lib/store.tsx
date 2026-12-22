@@ -16,7 +16,7 @@ import type {
   Workspace,
 } from "@/types/studio";
 
-const STORAGE_KEY = "agent-data-studio:prototype:v5";
+const STORAGE_KEY = "agent-data-studio:prototype:v6";
 
 export interface StudioState {
   focus?: string;
@@ -1057,6 +1057,13 @@ function normalizeWorkspace(ws: Workspace): Workspace {
         : (linked?.folder ?? seedModel?.folder),
     };
   });
+  const normalizedConnections = current.map((c) => ({
+    ...c,
+    isDefaultDestination: c.role === "destination" ? c.kind === "duckdb" : c.isDefaultDestination,
+    readOnly: c.role === "source" ? true : c.readOnly,
+    allowDirectQuery: c.allowDirectQuery ?? c.role === "source",
+    allowSync: c.allowSync ?? (c.role === "destination" || !["http", "redis"].includes(c.kind)),
+  }));
   return {
     ...seedMatch,
     ...ws,
@@ -1064,13 +1071,7 @@ function normalizeWorkspace(ws: Workspace): Workspace {
     externalEngines: (ws.externalEngines ?? seedMatch.externalEngines ?? []).filter(
       (e) => e.category === "storage",
     ),
-    connections: current.map((c) => ({
-      ...c,
-      isDefaultDestination: c.role === "destination" ? c.kind === "duckdb" : c.isDefaultDestination,
-      readOnly: c.role === "source" ? true : c.readOnly,
-      allowDirectQuery: c.allowDirectQuery ?? true,
-      allowSync: c.allowSync ?? (c.role === "destination" || !["http", "redis"].includes(c.kind)),
-    })),
+    connections: normalizedConnections,
     pipelines: ws.pipelines ?? seedMatch.pipelines,
     runInstances: ws.runInstances ?? seedMatch.runInstances ?? [],
     dlqRecords: ws.dlqRecords ?? seedMatch.dlqRecords,

@@ -32,7 +32,7 @@ export function Pick({
   className,
 }: {
   value: string;
-  options: string[][];
+  options: [string, ReactNode][];
   onChange: (v: string) => void;
   label: string;
   className?: string;

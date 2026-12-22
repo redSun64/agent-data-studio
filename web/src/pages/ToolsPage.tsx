@@ -42,9 +42,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { CodeEditor } from "@/components/code-editor";
 import { DbIcon } from "@/components/db-icon";
-import { CopyButton, DialectBadge, SourceModeBadge, StatusDot } from "@/components/studio-bits";
+import { CopyButton, DialectBadge, StatusDot } from "@/components/studio-bits";
 import { toToolSpec } from "@/lib/spec";
-import { query } from "@/lib/query";
+import { query, quote } from "@/lib/query";
 import { APP_PALETTES, compileAppHtml } from "@/lib/app-template";
 import { useStudio } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -207,7 +207,7 @@ export function ToolsPage() {
   };
 
   const queryableConnections = useMemo(
-    () => workspace.connections.filter((c) => c.role === "destination" || c.allowDirectQuery !== false),
+    () => workspace.connections.filter((c) => c.role === "destination" || c.allowDirectQuery === true),
     [workspace.connections],
   );
 
@@ -228,6 +228,7 @@ export function ToolsPage() {
         ? workspace.assets.find((a) => a.connectionId === targetConn.id)
         : targetConn.tables[0];
     const tableRef = firstTable ? `${firstTable.schema}.${firstTable.name}` : "your_table";
+    const sqlTableRef = firstTable ? `${quote(firstTable.schema)}.${quote(firstTable.name)}` : "your_table";
     const newTool: ToolDef = {
       id: `tool-${Date.now()}`,
       name: isRedis
@@ -251,7 +252,7 @@ export function ToolsPage() {
         ? `HGETALL promo:active:{{key}}`
         : isHttp
           ? `GET /items/{{id}}\nAccept: application/json`
-          : `SELECT *\nFROM ${tableRef}\nLIMIT :limit;`,
+          : `SELECT *\nFROM ${sqlTableRef}\nLIMIT :limit;`,
       params: [
         isRedis
           ? { name: "key", type: "string", required: true, defaultValue: "SH-014", description: "键后缀" }
@@ -367,7 +368,10 @@ export function ToolsPage() {
           latencyMs: Math.round(performance.now() - start),
           rows,
           renderedSql,
-          sourceLabel: (selectedConn?.name ?? "") + " · 本地样本",
+          sourceLabel:
+            (selectedConn?.name ?? "") +
+            (selectedConn?.database ? ` / ${selectedConn.database}` : "") +
+            " · 本地样本",
         });
         if (openUiAfter && draft.hasApp) setResultTab("app");
         toast.success("样本查询完成");
@@ -668,7 +672,6 @@ export function ToolsPage() {
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   className="h-7 w-[220px] border-transparent bg-transparent px-1.5 font-mono text-sm font-semibold hover:border-border focus-visible:border-border"
                 />
-                <SourceModeBadge mode={draft.sourceMode} />
                 {draft.readOnlyGuard !== false && (
                   <Badge
                     variant="outline"

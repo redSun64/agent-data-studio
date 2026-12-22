@@ -307,6 +307,8 @@ export interface PrebuiltToolOption {
   name: string;
   description: string;
   readOnly: boolean;
+  /** 执行 SQL 的预置工具：展示所属分析数据源的落库库名 */
+  requiresDatabase?: boolean;
 }
 
 export interface EndpointToken {
@@ -325,6 +327,7 @@ export interface EndpointDef {
   description: string;
   authMode: "token" | "none";
   toolIds: string[];
+  /** 连接级预置工具键：`<connectionId>::<baseKey>` */
   prebuiltToolKeys: string[];
   appIds: string[];
   tokens: EndpointToken[];

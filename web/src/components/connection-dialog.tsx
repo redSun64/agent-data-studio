@@ -134,11 +134,14 @@ const drivers: Driver[] = [
   },
 ];
 
+// 外部数据源分为两类：分析直连（只读 SQL / MCP，数据库必填）与同步入仓（数据库可选）
 export const driverName = (kind: ConnectorKind) => drivers.find((x) => x.kind === kind)?.label ?? kind;
 
 type Props = {
   existing?: Connection;
   purpose?: "cdc_database" | "single_table_batch";
+  /** 数据源页显式选择的用途：分析直连 / 同步入仓 */
+  usage?: "analytics" | "sync";
   onClose: () => void;
   onSaved?: (c: Connection) => void;
 };
@@ -151,13 +154,13 @@ export function ConnectionDialog(props: Props) {
   const [view, setView] = useState<"grid" | "list">("grid");
   const listRef = useRef<HTMLDivElement>(null);
 
-  const availableDrivers = useMemo(
-    () =>
-      drivers.filter(
-        (d) => !props.purpose || (props.purpose === "cdc_database" ? d.cdc : !d.directOnly),
-      ),
-    [props.purpose],
-  );
+  const availableDrivers = useMemo(() => {
+    if (props.usage === "analytics") return drivers;
+    if (props.usage === "sync") return drivers.filter((d) => !d.directOnly);
+    return drivers.filter(
+      (d) => !props.purpose || (props.purpose === "cdc_database" ? d.cdc : !d.directOnly),
+    );
+  }, [props.purpose, props.usage]);
 
   const visibleCategories = useMemo(
     () =>
@@ -234,10 +237,18 @@ export function ConnectionDialog(props: Props) {
           </DialogTitle>
           <DialogDescription>
             {driver
-              ? "仅模拟连接，请勿输入真实凭据。"
-              : props.purpose
-                ? "按分类筛选支持同步的数据源，保存后将直接选中。"
-                : "按分类选择外部数据库或服务；CSV / Excel 文件请从「导入文件」上传。"}
+              ? props.usage === "analytics"
+                ? "分析直连数据源：用于只读 SQL 查询与 MCP 工具，必须指定数据库。"
+                : props.usage === "sync" || props.purpose
+                  ? "同步数据源：仅用于数据集成选表与入仓，不暴露为 MCP 工具。"
+                  : "仅模拟连接，请勿输入真实凭据。"
+              : props.usage === "analytics"
+                ? "选择分析直连数据库或服务（只读 SQL / MCP 工具）；CSV / Excel 文件请从「导入文件」上传。"
+                : props.usage === "sync"
+                  ? "选择用于数据同步入仓的数据库（MySQL / PostgreSQL / 达梦等），保存后归入同步数据源。"
+                  : props.purpose
+                    ? "按分类筛选支持同步的数据源，保存后将直接选中。"
+                    : "按分类选择外部数据库或服务；CSV / Excel 文件请从「导入文件」上传。"}
           </DialogDescription>
         </DialogHeader>
         {driver ? (
@@ -437,6 +448,7 @@ function Form({
   driver: d,
   existing: c,
   purpose,
+  usage,
   onSaved,
   onClose,
   back,
@@ -444,26 +456,25 @@ function Form({
   const { workspace: w, dispatch } = useStudio();
   const http = d.kind === "http";
   const sql = !d.directOnly;
+  const initialMode: "direct" | "sync" = c
+    ? c.allowDirectQuery
+      ? "direct"
+      : "sync"
+    : purpose || usage === "sync"
+      ? "sync"
+      : "direct";
   const [name, setName] = useState(c?.name ?? d.kind + "_prod");
   const [host, setHost] = useState(
     c?.endpointLabel.replace(http ? /$/ : /:\d+$/, "") ??
       (http ? "https://api.example.com/v1" : "192.0.2.18"),
   );
   const [port, setPort] = useState(c?.endpointLabel.match(/:(\d+)$/)?.[1] ?? String(d.port));
-  const [db, setDb] = useState(c?.database ?? (sql ? "erp_core" : "0"));
+  const [db, setDb] = useState(
+    c?.database ?? (d.kind === "redis" ? "0" : initialMode === "direct" && sql ? "erp_core" : ""),
+  );
   const [schema, setSchema] = useState(c?.schema ?? (d.dialect === "postgres" ? "public" : ""));
   const [user, setUser] = useState(c?.username ?? (c ? "" : "ads_readonly"));
-  const [mode, setMode] = useState(
-    c
-      ? c.allowDirectQuery === false
-        ? "sync"
-        : c.allowSync
-          ? "both"
-          : "direct"
-      : purpose
-        ? "sync"
-        : "direct",
-  );
+  const mode = initialMode;
   const [ssl, setSsl] = useState(c?.sslMode ?? "prefer"),
     [pool, setPool] = useState(String(c?.poolSize ?? 8)),
     [timeout, setTimeout] = useState(String(c?.queryTimeoutSec ?? 15));
@@ -473,8 +484,8 @@ function Form({
     [jar, setJar] = useState(c?.jdbcDriver ?? "");
   const [auth, setAuth] = useState(c?.httpAuth ?? "bearer"),
     [tested, test] = useState(false);
-  const direct = mode !== "sync",
-    sync = sql && mode !== "direct";
+  const direct = mode === "direct";
+  const sync = mode === "sync";
   const tools = w.tools.filter((t) => t.connectionId === c?.id),
     pipes = w.pipelines.filter((p) => p.sourceId === c?.id);
   function validate() {
@@ -494,17 +505,15 @@ function Form({
         return "请填写不含凭据和参数的 HTTP 地址";
       }
     } else if (/[@/?#\s]/.test(host)) return "主机只填写域名或 IP";
-    if (sql && !db.trim()) return "请填写数据库名称";
+    if (sql && direct && !db.trim()) return "分析直连数据源必须填写数据库 / 服务名";
     if (!Number.isInteger(+timeout) || +timeout < 1 || !Number.isInteger(+pool) || +pool < 1)
       return "请检查连接池与超时";
     if (ssh && !jump.trim()) return "请填写跳板机地址";
-    if (!direct && tools.length) return "请先迁移引用此连接的工具";
-    if (!sync && pipes.length) return "请先迁移引用此连接的同步任务";
   }
   function submit() {
     const error = validate();
     if (error) return toast.error(error);
-    const tableSchema = schema.trim() || db.trim();
+    const tableSchema = schema.trim() || db.trim() || (direct ? "public" : "demo_db");
     const next: Connection = {
       ...c,
       id: c?.id ?? id(),
@@ -513,7 +522,7 @@ function Form({
       role: "source",
       dialect: d.dialect,
       endpointLabel: http ? host.trim() : host.trim() + ":" + port,
-      database: http ? undefined : db.trim(),
+      database: http ? undefined : db.trim() || (d.kind === "redis" ? "0" : undefined),
       schema: schema.trim() || undefined,
       username: user.trim(),
       allowDirectQuery: direct,
@@ -609,9 +618,30 @@ function Form({
               </label>
             </div>
             <label>
-              {d.kind === "redis" ? "数据库编号" : "数据库 / 服务名"}
-              <Input value={db} onChange={(e) => setDb(e.target.value)} />
+              {d.kind === "redis"
+                ? "数据库编号（默认 0）"
+                : mode === "direct"
+                  ? "数据库 / 服务名"
+                  : "默认数据库（选填）"}
+              <Input
+                value={db}
+                placeholder={
+                  d.kind === "redis"
+                    ? "0"
+                    : mode === "direct"
+                      ? "如 erp_core / ORCLPDB1"
+                      : "留空则按账号权限浏览全部库"
+                }
+                onChange={(e) => setDb(e.target.value)}
+              />
             </label>
+            {sql && (
+              <p className="text-[12px] leading-[18px] text-muted-foreground">
+                {mode === "direct"
+                  ? "分析直连仅用于只读 SQL 与 MCP 工具，必须指定数据库，SQL 在连接绑定的库中执行。"
+                  : "同步数据源仅用于数据集成选表与入仓，不暴露为 MCP 工具；数据库可留空，同步选表按账号权限浏览实例下全部库。"}
+              </p>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <label>
                 用户名
@@ -638,19 +668,9 @@ function Form({
         {sql && (
           <div className="space-y-1">
             连接用途
-            <Pick
-              label="连接用途"
-              value={mode}
-              onChange={(v) => {
-                setMode(v);
-                test(false);
-              }}
-              options={[
-                ...(!purpose ? [["direct", "仅只读查询 · SQL 与 MCP"]] : []),
-                ["sync", "仅数据同步"],
-                ["both", "只读查询与同步"],
-              ]}
-            />
+            <div className="flex h-9 items-center rounded-lg border bg-muted/30 px-3 text-[13px] text-muted-foreground">
+              {mode === "direct" ? "分析直连 · 只读 SQL 与 MCP" : "同步入仓 · 数据集成（不暴露为工具）"}
+            </div>
           </div>
         )}
         {c && (

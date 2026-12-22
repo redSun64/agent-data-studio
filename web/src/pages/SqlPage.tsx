@@ -20,8 +20,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { CodeEditor } from "@/components/code-editor";
+import { DbIcon } from "@/components/db-icon";
 import { Grid, Head, Pick, useDesk } from "@/components/workbench";
-import { catalog, id, makeTool, output, query, quote, table, validName, type Result } from "@/lib/query";
+import {
+  catalog,
+  id,
+  makeTool,
+  output,
+  query,
+  quote,
+  table,
+  validName,
+  type Result,
+} from "@/lib/query";
 import { cn } from "@/lib/utils";
 import type { DataAsset, SqlModel } from "@/types/studio";
 
@@ -423,7 +434,7 @@ export function SqlPage() {
                 <div className="space-y-0.5">
                   {queries
                     .filter((x) =>
-                      w.connections.some((c) => c.id === x.connectionId && c.allowDirectQuery !== false),
+                      w.connections.some((c) => c.id === x.connectionId && c.allowDirectQuery === true),
                     )
                     .map((x) => (
                       <button
@@ -443,7 +454,7 @@ export function SqlPage() {
 
         {/* Right SQL Editor & Results */}
         <article className="flex min-w-0 flex-col gap-3.5 p-4">
-          <div className="grid gap-2.5 sm:grid-cols-[240px_1fr]">
+          <div className={cn("grid gap-2.5", "sm:grid-cols-[240px_1fr]")}>
             <Pick
               label="连接"
               value={conn}
@@ -451,16 +462,21 @@ export function SqlPage() {
                 .filter(
                   (x) =>
                     x.role === "destination" ||
-                    (x.allowDirectQuery !== false && !["none", "redis"].includes(x.dialect)),
+                    (x.allowDirectQuery === true && !["none", "redis"].includes(x.dialect)),
                 )
                 .sort((a, b) => a.role.localeCompare(b.role))
                 .map((x) => [
                   x.id,
-                  (x.role === "source"
-                    ? "外部只读 · "
-                    : x.kind === "duckdb"
-                      ? "存储介质 · "
-                      : `外部介质 (${x.kind}) · `) + x.name,
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <DbIcon kind={x.kind} size="xs" />
+                    <span className="truncate">
+                      {(x.role === "source"
+                        ? "外部只读 · "
+                        : x.kind === "duckdb"
+                          ? "存储介质 · "
+                          : `外部介质 (${x.kind}) · `) + x.name}
+                    </span>
+                  </span>,
                 ])}
               onChange={(v) => load(initial(all.find((x) => x.connectionId === v)), v, "dm_result")}
             />

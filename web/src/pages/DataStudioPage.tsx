@@ -38,8 +38,19 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodeEditor } from "@/components/code-editor";
+import { DbIcon } from "@/components/db-icon";
 import { Grid, Head, ListItem, Pick, useDesk } from "@/components/workbench";
-import { catalog, id, makeTool, output, query, quote, table, validName, type Result } from "@/lib/query";
+import {
+  catalog,
+  id,
+  makeTool,
+  output,
+  query,
+  quote,
+  table,
+  validName,
+  type Result,
+} from "@/lib/query";
 import { cn } from "@/lib/utils";
 import type { DataAsset, SqlModel } from "@/types/studio";
 
@@ -520,16 +531,21 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                 .filter(
                   (x) =>
                     x.role === "destination" ||
-                    (x.allowDirectQuery !== false && !["none", "redis"].includes(x.dialect)),
+                    (x.allowDirectQuery === true && !["none", "redis"].includes(x.dialect)),
                 )
                 .sort((a, b) => a.role.localeCompare(b.role))
                 .map((x) => [
                   x.id,
-                  (x.role === "source"
-                    ? "外部只读 · "
-                    : x.kind === "duckdb"
-                      ? "存储介质 · "
-                      : `外部介质 · `) + x.name,
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <DbIcon kind={x.kind} size="xs" />
+                    <span className="truncate">
+                      {(x.role === "source"
+                        ? "外部只读 · "
+                        : x.kind === "duckdb"
+                          ? "存储介质 · "
+                          : `外部介质 · `) + x.name}
+                    </span>
+                  </span>,
                 ])}
               onChange={(v) => {
                 const target = w.connections.find((x) => x.id === v);
@@ -856,7 +872,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                 <div className="space-y-0.5">
                   {queries
                     .filter((x) =>
-                      w.connections.some((k) => k.id === x.connectionId && k.allowDirectQuery !== false),
+                      w.connections.some((k) => k.id === x.connectionId && k.allowDirectQuery === true),
                     )
                     .map((x) => (
                       <button

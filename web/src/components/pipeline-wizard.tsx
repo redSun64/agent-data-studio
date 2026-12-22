@@ -68,6 +68,9 @@ function mapType(raw: string): string {
   return "VARCHAR";
 }
 
+// 多库实例中同名表可能存在，选表状态统一用「库.Schema.表」限定键
+const tableKey = (t: { schema: string; name: string }) => `${t.schema}.${t.name}`;
+
 export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenChange }: Props) {
   const { state, workspace, dispatch } = useStudio();
   const [adding, add] = useState(false);
@@ -107,7 +110,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
 
   const availableSources = useMemo(() => {
     const base = workspace.connections.filter(
-      (c) => c.role === "source" && !["http", "redis"].includes(c.kind) && c.allowSync !== false,
+      (c) => c.role === "source" && !["http", "redis"].includes(c.kind) && c.allowSync === true,
     );
     if (scenario === "cdc_database") {
       return base.filter((c) => c.cdcSupported);
@@ -143,7 +146,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
     return tables.map((t, idx) => {
       const pk = t.columns.find((c) => c.primaryKey)?.name || t.columns[0]?.name || "id";
       const cursor = t.columns.find((c) => /updated|modified|time|date/i.test(c.name))?.name || pk;
-      const existing = streamDrafts[t.name];
+      const existing = streamDrafts[tableKey(t)];
       const defaultEnabled = scenario === "single_table_batch" ? idx === 0 : true;
       return {
         table: t,
@@ -162,7 +165,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
   const enabledStreams = effectiveStreams.filter((s) => s.enabled);
 
   const getDefaultMappings = (tableName: string): ColumnMapping[] => {
-    const found = effectiveStreams.find((s) => s.table.name === tableName);
+    const found = effectiveStreams.find((s) => tableKey(s.table) === tableName);
     if (!found) return [];
     return found.table.columns.map((c) => ({
       sourceColumn: c.name,
@@ -174,9 +177,12 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
     }));
   };
 
-  const currentMapKey = enabledStreams.some((s) => s.table.name === activeMappingTable)
+  const currentMapKey = enabledStreams.some((s) => tableKey(s.table) === activeMappingTable)
     ? activeMappingTable
-    : enabledStreams[0]?.table.name || "";
+    : enabledStreams[0]
+      ? tableKey(enabledStreams[0].table)
+      : "";
+  const currentStream = enabledStreams.find((s) => tableKey(s.table) === currentMapKey);
 
   const currentMappings = currentMapKey
     ? (mappingByTable[currentMapKey] ?? getDefaultMappings(currentMapKey))
@@ -197,8 +203,11 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
     }));
   };
 
-  function targetName(table: string) {
-    const base = "raw_" + table;
+  function targetName(table: string, schema: string) {
+    const duplicate = (selectedSource?.tables ?? []).some(
+      (t) => t.name === table && t.schema !== schema,
+    );
+    const base = "raw_" + (duplicate ? `${schema}_${table}` : table);
     let n = base,
       i = 1;
     while (
@@ -222,7 +231,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
       return toast.error("请检查管道名称、连接和选表");
     if (streaming && !selectedSource.cdcSupported) return toast.error("该连接不支持 CDC");
     for (const item of enabledStreams) {
-      const names = (mappingByTable[item.table.name] ?? getDefaultMappings(item.table.name))
+      const names = (mappingByTable[tableKey(item.table)] ?? getDefaultMappings(tableKey(item.table)))
         .filter((m) => m.enabled && m.transform !== "drop")
         .map((m) => m.targetColumn.trim().toLowerCase());
       if (!names.length || names.includes("") || new Set(names).size !== names.length)
@@ -231,12 +240,12 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
     if (!selectedDest) return;
     const actualSourceId = selectedSource?.id ?? "";
     const streams: StreamConfig[] = enabledStreams.map((s, idx) => {
-      const maps = mappingByTable[s.table.name] ?? getDefaultMappings(s.table.name);
+      const maps = mappingByTable[tableKey(s.table)] ?? getDefaultMappings(tableKey(s.table));
       return {
         id: `st-${Date.now()}-${idx}`,
         sourceSchema: s.table.schema,
         sourceTable: s.table.name,
-        targetTable: targetName(s.table.name),
+        targetTable: targetName(s.table.name, s.table.schema),
         enabled: true,
         syncMode: s.syncMode,
         cursorField: s.cursorField,
@@ -475,23 +484,23 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
                   </thead>
                   <tbody className="divide-y">
                     {effectiveStreams.map((item) => (
-                      <tr key={item.table.name} className={item.enabled ? "" : "opacity-50"}>
+                      <tr key={tableKey(item.table)} className={item.enabled ? "" : "opacity-50"}>
                         <td className="p-2.5">
                           <Checkbox
                             checked={item.enabled}
-                            onCheckedChange={(v) => updateStream(item.table.name, { enabled: Boolean(v) })}
+                            onCheckedChange={(v) => updateStream(tableKey(item.table), { enabled: Boolean(v) })}
                           />
                         </td>
                         <td className="p-2.5 font-mono text-2xs">
                           <div>
                             {item.table.schema}.{item.table.name}
                           </div>
-                          <div className="text-muted-foreground">→ {targetName(item.table.name)}</div>
+                          <div className="text-muted-foreground">→ {targetName(item.table.name, item.table.schema)}</div>
                         </td>
                         <td className="p-2.5">
                           <Select
                             value={item.syncMode}
-                            onValueChange={(v) => updateStream(item.table.name, { syncMode: v as SyncMode })}
+                            onValueChange={(v) => updateStream(tableKey(item.table), { syncMode: v as SyncMode })}
                           >
                             <SelectTrigger className="h-8 w-[136px] text-2xs">
                               <SelectValue />
@@ -518,7 +527,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
                           <Select
                             value={item.schemaEvolution}
                             onValueChange={(v) =>
-                              updateStream(item.table.name, { schemaEvolution: v as SchemaEvolutionPolicy })
+                              updateStream(tableKey(item.table), { schemaEvolution: v as SchemaEvolutionPolicy })
                             }
                           >
                             <SelectTrigger className="h-8 w-[108px] text-2xs">
@@ -535,7 +544,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
                           <Select
                             value={item.deletePolicy}
                             onValueChange={(v) =>
-                              updateStream(item.table.name, { deletePolicy: v as DeletePolicy })
+                              updateStream(tableKey(item.table), { deletePolicy: v as DeletePolicy })
                             }
                           >
                             <SelectTrigger className="h-8 w-[92px] text-2xs">
@@ -581,10 +590,10 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
 
           {step === 2 && currentMapKey && (
             <ColumnMappingEditor
-              streamLabel={`${enabledStreams.find((s) => s.table.name === currentMapKey)?.table.schema || ""}.${currentMapKey} → ${targetName(currentMapKey)}`}
+              streamLabel={`${currentStream ? tableKey(currentStream.table) : currentMapKey} → ${currentStream ? targetName(currentStream.table.name, currentStream.table.schema) : ""}`}
               streams={enabledStreams.map((s) => ({
-                id: s.table.name,
-                label: `${s.table.schema}.${s.table.name}`,
+                id: tableKey(s.table),
+                label: tableKey(s.table),
               }))}
               activeStreamId={currentMapKey}
               onSelectStream={setActiveMappingTable}
@@ -666,10 +675,12 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
                 <div className="flex flex-wrap gap-2">
                   {enabledStreams.map((s) => (
                     <div
-                      key={s.table.name}
+                      key={tableKey(s.table)}
                       className="inline-flex items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 py-1 text-2xs"
                     >
-                      <span className="font-mono">{s.table.name}</span>
+                      <span className="font-mono">
+                        {s.table.schema}.{s.table.name}
+                      </span>
                       <SyncModeBadge mode={s.syncMode} />
                     </div>
                   ))}

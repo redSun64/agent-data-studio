@@ -104,35 +104,6 @@ export function DialectBadge({ dialect }: { dialect: SqlDialect }) {
   return <Badge variant="secondary" className="font-mono text-3xs uppercase">{dialect}</Badge>;
 }
 
-export function SourceModeBadge({ mode }: { mode: "direct" | "warehouse" | "http" | "redis" }) {
-  if (mode === "direct") {
-    return (
-      <span className="inline-flex items-center rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-3xs font-medium text-amber-700 dark:text-amber-300 whitespace-nowrap">
-        直连 · 零 ETL
-      </span>
-    );
-  }
-  if (mode === "redis") {
-    return (
-      <span className="inline-flex items-center rounded-md border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-3xs font-medium text-rose-700 dark:text-rose-300 whitespace-nowrap">
-        Redis 直连
-      </span>
-    );
-  }
-  if (mode === "http") {
-    return (
-      <span className="inline-flex items-center rounded-md border border-violet-500/25 bg-violet-500/10 px-1.5 py-0.5 text-3xs font-medium text-violet-700 dark:text-violet-300 whitespace-nowrap">
-        HTTP API
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-3xs font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-      分析库
-    </span>
-  );
-}
-
 export function PageHeader({
   title,
   description,

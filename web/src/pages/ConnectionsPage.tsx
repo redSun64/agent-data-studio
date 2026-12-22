@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { MoreHorizontal, Plus, Pencil } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -16,17 +16,27 @@ import { DbIcon } from "@/components/db-icon";
 import { Head, useDesk } from "@/components/workbench";
 import { SpecDrawer, StatusDot } from "@/components/studio-bits";
 import { toConnectionSpec } from "@/lib/spec";
-import { catalog, makeTool } from "@/lib/query";
+import { catalog, makeTool, quote } from "@/lib/query";
+import { cn } from "@/lib/utils";
 import type { Connection } from "@/types/studio";
+type SourceGroup = "analytics" | "sync";
 export function ConnectionsPage() {
   const { w: workspace, go, dispatch, state } = useDesk();
-  const sources = workspace.connections.filter((c) => c.role === "source"),
-    all = catalog(workspace);
+  const allSources = workspace.connections.filter((c) => c.role === "source");
+  const all = catalog(workspace);
+  const analyticsSources = allSources.filter((c) => c.allowDirectQuery === true);
+  const syncSources = allSources.filter((c) => c.allowDirectQuery !== true && c.allowSync === true);
+  const [group, setGroup] = useState<SourceGroup>("analytics");
+  const sources = group === "analytics" ? analyticsSources : syncSources;
   const [editor, edit] = useState<Connection | "new" | null>(state.focus === "new" ? "new" : null);
   const [selected, view] = useState(state.focus),
     [q, search] = useState(""),
     [spec, inspect] = useState<Connection>();
-  const conn = sources.find((c) => c.id === selected);
+  const conn = allSources.find((c) => c.id === selected);
+  useEffect(() => {
+    const target = workspace.connections.find((c) => c.id === state.focus);
+    if (target?.role === "source") setGroup(target.allowDirectQuery ? "analytics" : "sync");
+  }, [state.focus]);
   const matches = sources.filter((c) =>
     [c.name, c.endpointLabel, driverName(c.kind), c.database]
       .join(" ")
@@ -42,6 +52,9 @@ export function ConnectionsPage() {
       return;
     }
     const tblRef = tableName ? `${tableSchema || conn.schema || "public"}.${tableName}` : "your_table";
+    const sqlTblRef = tableName
+      ? `${quote(tableSchema || conn.schema || "public")}.${quote(tableName)}`
+      : "your_table";
     const isRedis = conn.kind === "redis";
     const isHttp = conn.kind === "http";
     dispatch({
@@ -67,7 +80,7 @@ export function ConnectionsPage() {
           ? `HGETALL key:{{id}}`
           : isHttp
             ? `GET /resources/{{id}}\nAccept: application/json`
-            : `SELECT *\nFROM ${tblRef}\nLIMIT :limit;`,
+            : `SELECT *\nFROM ${sqlTblRef}\nLIMIT :limit;`,
         params: [
           isRedis || isHttp
             ? { name: "id", type: "string", required: true, defaultValue: "1001", description: "标识 ID" }
@@ -94,31 +107,83 @@ export function ConnectionsPage() {
     <>
       <Head
         title="数据源"
-        description="统一管理外部数据库、Redis 与 HTTP API 连接，按用途控制只读直连或同步入库 DuckDB。"
+        description="分析直连数据源用于只读 SQL 与 MCP 工具（必须指定数据库）；同步数据源仅用于数据集成入仓 DuckDB，不暴露为 MCP 工具。"
       >
         <Button size="sm" onClick={() => edit("new")}>
           <Plus />
-          添加数据源
+          {group === "analytics" ? "添加分析数据源" : "添加同步数据源"}
         </Button>
       </Head>
       <div className="overflow-hidden rounded-xl border bg-card">
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
-          <Input
-            className="max-w-xs"
-            placeholder="搜索连接、类型或地址"
-            value={q}
-            onChange={(e) => search(e.target.value)}
-          />
-          <span className="text-[12.5px] leading-[18px] text-muted-foreground tabular-nums">
-            {matches.length} 个外部连接
-          </span>
+          <div
+            className="inline-flex items-center gap-0.5 rounded-lg border bg-muted/50 p-0.5"
+            role="tablist"
+            aria-label="数据源用途"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={group === "analytics"}
+              onClick={() => {
+                setGroup("analytics");
+                search("");
+              }}
+              className={cn(
+                "inline-flex h-7.5 items-center gap-1.5 rounded-md px-3 text-[12.5px] transition-colors",
+                group === "analytics"
+                  ? "bg-background font-medium text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              分析直连 · MCP
+              <span className="rounded bg-muted px-1 text-[11.5px] tabular-nums">
+                {analyticsSources.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={group === "sync"}
+              onClick={() => {
+                setGroup("sync");
+                search("");
+              }}
+              className={cn(
+                "inline-flex h-7.5 items-center gap-1.5 rounded-md px-3 text-[12.5px] transition-colors",
+                group === "sync"
+                  ? "bg-background font-medium text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              同步数据源
+              <span className="rounded bg-muted px-1 text-[11.5px] tabular-nums">
+                {syncSources.length}
+              </span>
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              className="w-56 max-w-full"
+              placeholder={group === "analytics" ? "搜索分析数据源" : "搜索同步数据源"}
+              value={q}
+              onChange={(e) => search(e.target.value)}
+            />
+            <span className="text-[12.5px] leading-[18px] text-muted-foreground tabular-nums">
+              {matches.length} 个{group === "analytics" ? "分析直连" : "同步"}数据源
+            </span>
+          </div>
         </div>
+        <p className="border-b bg-muted/20 px-4 py-2 text-[12px] leading-[18px] text-muted-foreground">
+          {group === "analytics"
+            ? "仅用于只读 SQL 查询与 MCP 工具发布；连接必须指定数据库，SQL 固定在该库执行。"
+            : "仅用于数据集成选表与同步入仓 DuckDB；数据库可留空，按账号权限浏览实例下全部库，不出现在工具与 SQL 控制台中。"}
+        </p>
         <Table>
           <TableHeader className="bg-muted/30">
             <TableRow className="hover:bg-muted/30">
               <TableHead>连接</TableHead>
               <TableHead>地址</TableHead>
-              <TableHead>用途</TableHead>
               <TableHead>引用</TableHead>
               <TableHead>状态</TableHead>
               <TableHead className="text-right">操作</TableHead>
@@ -127,8 +192,9 @@ export function ConnectionsPage() {
           <TableBody>
             {matches.map((c) => {
               const pipes = workspace.pipelines.filter((p) => p.sourceId === c.id).length,
-                tools = workspace.tools.filter((t) => t.connectionId === c.id).length;
-              const used = pipes || tools || workspace.queries?.some((x) => x.connectionId === c.id);
+                tools = workspace.tools.filter((t) => t.connectionId === c.id).length,
+                queries = workspace.queries?.filter((x) => x.connectionId === c.id).length ?? 0;
+              const used = pipes || tools || queries;
               return (
                 <TableRow key={c.id}>
                   <TableCell>
@@ -152,14 +218,13 @@ export function ConnectionsPage() {
                       {c.endpointLabel}
                     </div>
                     <div className="font-mono text-[11.5px] leading-[16px] text-muted-foreground tabular-nums">
-                      {c.database || "—"}
+                      {group === "analytics" ? c.database || "—" : c.database || "全部库（未设默认库）"}
                     </div>
                   </TableCell>
-                  <TableCell className="text-[12.5px] leading-[18px]">
-                    {c.allowSync ? (c.allowDirectQuery ? "只读 · 同步" : "仅同步") : "仅只读"}
-                  </TableCell>
                   <TableCell className="text-[12.5px] leading-[18px] text-muted-foreground tabular-nums">
-                    {pipes} 任务 · {tools} 工具
+                    {group === "analytics"
+                      ? `${tools} 工具 · ${queries} 查询`
+                      : `${pipes} 同步任务`}
                   </TableCell>
                   <TableCell>
                     <StatusDot status={c.status} label={c.status === "standby" ? "未测试" : undefined} />
@@ -170,12 +235,12 @@ export function ConnectionsPage() {
                         <Pencil />
                         编辑
                       </Button>
-                      {c.allowSync && (
+                      {group === "sync" && c.allowSync && (
                         <Button variant="ghost" size="xs" onClick={() => go("pipelines", "sync/" + c.id)}>
                           同步
                         </Button>
                       )}
-                      {c.allowDirectQuery && (
+                      {group === "analytics" && c.allowDirectQuery && (
                         <Button
                           variant="ghost"
                           size="xs"
@@ -222,11 +287,16 @@ export function ConnectionsPage() {
             })}
           </TableBody>
         </Table>
-        {!matches.length && <p className="p-10 sub text-center">暂无匹配的连接</p>}
+        {!matches.length && (
+          <p className="p-10 sub text-center">
+            {group === "analytics" ? "暂无分析直连数据源" : "暂无同步数据源"}
+          </p>
+        )}
       </div>
       {editor && (
         <ConnectionDialog
           existing={editor === "new" ? undefined : editor}
+          usage={editor === "new" ? group : editor.allowDirectQuery ? "analytics" : "sync"}
           onClose={() => edit(null)}
           onSaved={() => search("")}
         />

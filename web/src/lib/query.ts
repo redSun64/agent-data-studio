@@ -1,4 +1,4 @@
-import type { Workspace, DataAsset, SqlModel, ToolDef } from "@/types/studio";
+import type { Workspace, DataAsset, SqlModel, ToolDef, Connection } from "@/types/studio";
 export type Result = { columns: DataAsset["columns"]; rows: DataAsset["sampleRows"]; inputs: string[] };
 export const id = () =>
   crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
@@ -7,11 +7,15 @@ export const today = () => new Date().toLocaleDateString("sv-SE");
 export const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 export const table = (a: DataAsset) => quote(a.schema) + "." + quote(a.name);
 export const validName = (s: string) => /^[\p{L}_][\p{L}\d_]*$/u.test(s);
+
+/** 数据源用途：分析直连（只读 SQL / MCP）与同步入仓，两者互斥 */
+export const connectionUsage = (c: Pick<Connection, "role" | "allowDirectQuery" | "allowSync">): "analytics" | "sync" =>
+  c.role === "destination" || c.allowDirectQuery ? "analytics" : "sync";
 export function catalog(w: Workspace): DataAsset[] {
   return [
     ...w.assets,
     ...w.connections
-      .filter((c) => c.role === "source" && c.allowDirectQuery !== false)
+      .filter((c) => c.role === "source" && c.allowDirectQuery === true)
       .flatMap((c) =>
         c.tables.map((t) => ({
           ...t,
@@ -39,6 +43,12 @@ export function query(
   const connection = w.connections.find((c) => c.id === connectionId);
   if (!connection || (connection.role === "source" && !connection.allowDirectQuery))
     return Promise.reject(Error("该连接未开放只读查询"));
+  if (
+    connection.role === "source" &&
+    !["duckdb", "redis", "http", "none"].includes(connection.dialect) &&
+    !connection.database?.trim()
+  )
+    return Promise.reject(Error("分析直连数据源未配置数据库，请先在数据源中补充数据库 / 服务名"));
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./query.worker.ts", import.meta.url), { type: "module" });
     const timer = setTimeout(() => {

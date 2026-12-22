@@ -1,7 +1,5 @@
 import { useMemo, useState } from "react";
 import {
-  ChevronDown,
-  ChevronRight,
   Copy,
   History,
   KeyRound,
@@ -33,11 +31,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DbIcon } from "@/components/db-icon";
-import { CopyButton, PageHeader, SourceModeBadge } from "@/components/studio-bits";
+import { CopyButton, PageHeader } from "@/components/studio-bits";
 import { PREBUILT_TOOL_OPTIONS } from "@/data/seed";
 import { useStudio } from "@/lib/store";
 import { cn } from "@/lib/utils";
-import type { ConnectorKind, EndpointDef } from "@/types/studio";
+import type { EndpointDef } from "@/types/studio";
 
 async function copyText(text: string, label: string) {
   try {
@@ -52,12 +50,8 @@ export function EndpointsPage() {
   const { state, workspace, dispatch } = useStudio();
   const [activeId, setActiveId] = useState<string>(workspace.endpoints[0]?.id ?? "");
   const [toolSearch, setToolSearch] = useState("");
-  const [openGroups, setOpenGroups] = useState<string[]>(() => [
-    ...workspace.connections.map((c) => `custom:${c.id}`),
-    "prebuilt:mysql",
-    "prebuilt:duckdb",
-    "prebuilt:postgres",
-  ]);
+  const [connSearch, setConnSearch] = useState("");
+  const [selectedConnId, setSelectedConnId] = useState("");
   const [clientTab, setClientTab] = useState<"cursor" | "claude" | "adk" | "langgraph">("cursor");
   const [releaseNote, setReleaseNote] = useState("同步最新草稿工具、预置工具包与 MCP App 资源");
   const [tokenLabel, setTokenLabel] = useState("default-client");
@@ -73,46 +67,66 @@ export function EndpointsPage() {
     (t) => t.status !== "published" && workspace.endpoints.some((e) => e.toolIds.includes(t.id)),
   ).length;
 
-  const toggleGroup = (key: string) => {
-    setOpenGroups((prev) => (prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]));
-  };
+  const connectionGroups = useMemo(() => {
+    return workspace.connections
+      .filter((conn) => conn.role === "destination" || conn.allowDirectQuery === true)
+      .map((conn) => ({
+        conn,
+        customTools: workspace.tools.filter((t) => t.connectionId === conn.id),
+        prebuilt: PREBUILT_TOOL_OPTIONS.filter((pt) => pt.sourceKind === conn.kind),
+      }))
+      .filter((g) => g.customTools.length + g.prebuilt.length > 0);
+  }, [workspace.connections, workspace.tools]);
 
-  // Group custom tools by datasource connection (database-mcp-studio group pattern)
-  const customToolGroups = useMemo(() => {
-    const q = toolSearch.trim().toLowerCase();
-    const map = new Map<
-      string,
-      { key: string; name: string; kind: ConnectorKind; role: "source" | "destination"; tools: typeof workspace.tools }
-    >();
-    for (const t of workspace.tools) {
-      if (q && !`${t.name} ${t.description} ${t.sourceMode}`.toLowerCase().includes(q)) continue;
-      const conn = workspace.connections.find((c) => c.id === t.connectionId);
-      const gid = conn?.id ?? "unknown";
-      const existing = map.get(gid) ?? {
-        key: `custom:${gid}`,
-        name: conn?.name ?? "未绑定数据源",
-        kind: (conn?.kind ?? "duckdb") as ConnectorKind,
-        role: conn?.role ?? "destination",
-        tools: [],
-      };
-      existing.tools.push(t);
-      map.set(gid, existing);
-    }
-    return [...map.values()];
-  }, [workspace.tools, workspace.connections, toolSearch]);
+  const selectedInGroup = (g: (typeof connectionGroups)[number]) =>
+    ep
+      ? g.customTools.filter((t) => ep.toolIds.includes(t.id)).length +
+        g.prebuilt.filter((pt) => ep.prebuiltToolKeys.includes(`${g.conn.id}::${pt.key}`)).length
+      : 0;
 
-  // Group prebuilt tools by sourceKind
-  const prebuiltGroups = useMemo(() => {
-    const q = toolSearch.trim().toLowerCase();
-    const map = new Map<ConnectorKind, typeof PREBUILT_TOOL_OPTIONS>();
-    for (const pt of PREBUILT_TOOL_OPTIONS) {
-      if (q && !`${pt.name} ${pt.description} ${pt.sourceKind}`.toLowerCase().includes(q)) continue;
-      const list = map.get(pt.sourceKind) ?? [];
-      list.push(pt);
-      map.set(pt.sourceKind, list);
-    }
-    return [...map.entries()];
-  }, [toolSearch]);
+  const visibleGroups = useMemo(() => {
+    const q = connSearch.trim().toLowerCase();
+    if (!q) return connectionGroups;
+    return connectionGroups.filter((g) =>
+      `${g.conn.name} ${g.conn.kind} ${g.conn.endpointLabel} ${g.conn.database ?? ""}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [connectionGroups, connSearch]);
+
+  const effectiveConnId = useMemo(() => {
+    if (connectionGroups.some((g) => g.conn.id === selectedConnId)) return selectedConnId;
+    const withSelected = connectionGroups.find((g) => selectedInGroup(g) > 0);
+    return withSelected?.conn.id ?? connectionGroups[0]?.conn.id ?? "";
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionGroups, selectedConnId, ep]);
+
+  const activeGroup = connectionGroups.find((g) => g.conn.id === effectiveConnId) ?? null;
+  const activeConn = activeGroup?.conn;
+  const toolKeyword = toolSearch.trim().toLowerCase();
+
+  const activeCustomTools = useMemo(() => {
+    if (!activeGroup) return [];
+    return activeGroup.customTools.filter(
+      (t) =>
+        !toolKeyword ||
+        `${t.name} ${t.description} ${t.sourceMode}`.toLowerCase().includes(toolKeyword),
+    );
+  }, [activeGroup, toolKeyword]);
+
+  const activePrebuilt = useMemo(() => {
+    if (!activeGroup) return [];
+    return activeGroup.prebuilt.filter(
+      (pt) =>
+        !toolKeyword ||
+        `${pt.name} ${pt.description} ${pt.sourceKind}`.toLowerCase().includes(toolKeyword),
+    );
+  }, [activeGroup, toolKeyword]);
+
+  const activePrebuiltDb =
+    activeConn?.role === "destination"
+      ? activeConn.schema || "main"
+      : activeConn?.database || "";
 
   const handleCreateEndpoint = () => {
     const slug = newSlug.trim().toLowerCase();
@@ -415,64 +429,133 @@ export function EndpointsPage() {
                 )}
               </TabsContent>
 
-              {/* Tab 2: Grouped Tool Authorization (database-mcp-studio Disclosure groups) */}
+              {/* Tab 2: 先选数据源，再授权该数据源下的工具 */}
               <TabsContent value="tools" className="space-y-4 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="relative min-w-52 flex-1">
-                    <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      className="pl-8"
-                      placeholder="搜索工具、数据源或描述"
-                      value={toolSearch}
-                      onChange={(e) => setToolSearch(e.target.value)}
-                    />
+                  <div>
+                    <div className="text-[13px] font-semibold">按数据源授权工具</div>
+                    <p className="text-[12px] text-muted-foreground">
+                      先在左侧选择数据源，再勾选其下的自定义工具与预置只读工具；预置 SQL 工具会绑定明确的执行数据库。
+                    </p>
                   </div>
-                  <Badge variant="secondary" className="tabular-nums font-normal">
-                    预估上下文 ~{estTokens.toLocaleString()} tokens
-                  </Badge>
+                  <div className="flex items-center gap-2">
+                    <Badge variant="secondary" className="tabular-nums font-normal">
+                      已授权 {totalToolCount} 个工具
+                    </Badge>
+                    <Badge variant="outline" className="tabular-nums font-normal">
+                      预估上下文 ~{estTokens.toLocaleString()} tokens
+                    </Badge>
+                  </div>
                 </div>
 
-                {/* Custom Tools grouped by datasource */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-semibold">
-                      自定义工具 ({ep.toolIds.length} / {workspace.tools.length})
-                    </span>
-                    <span className="text-[12px] text-muted-foreground">按数据源 / 存储介质分组</span>
-                  </div>
-                  <div className="space-y-2">
-                    {customToolGroups.map((group) => {
-                      const isOpen = openGroups.includes(group.key) || Boolean(toolSearch.trim());
-                      const selectedCount = group.tools.filter((t) => ep.toolIds.includes(t.id)).length;
-                      return (
-                        <div key={group.key} className="overflow-hidden rounded-lg border bg-card">
+                <div className="grid min-h-[460px] gap-4 lg:grid-cols-[248px_minmax(0,1fr)]">
+                  {/* 左：数据源列表 */}
+                  <aside className="flex min-h-0 flex-col overflow-hidden rounded-xl border bg-muted/10">
+                    <div className="relative border-b p-2.5">
+                      <Search className="pointer-events-none absolute top-1/2 left-5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                      <Input
+                        className="h-8 pl-8 text-2xs"
+                        placeholder="搜索数据源"
+                        value={connSearch}
+                        onChange={(e) => setConnSearch(e.target.value)}
+                      />
+                    </div>
+                    <div className="flex-1 space-y-1 overflow-y-auto p-2">
+                      {visibleGroups.map((g) => {
+                        const active = g.conn.id === effectiveConnId;
+                        const selectedCount = selectedInGroup(g);
+                        const total = g.customTools.length + g.prebuilt.length;
+                        return (
                           <button
-                            onClick={() => toggleGroup(group.key)}
-                            className="flex w-full items-center gap-2 bg-muted/25 px-3 py-2 text-left text-[12px] hover:bg-muted/45"
-                          >
-                            {isOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                            key={g.conn.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedConnId(g.conn.id);
+                              setToolSearch("");
+                            }}
+                            className={cn(
+                              "flex w-full items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors",
+                              active
+                                ? "border-teal-600/35 bg-teal-600/8"
+                                : "border-transparent hover:bg-muted/50",
                             )}
-                            <DbIcon kind={group.kind} size="xs" />
-                            <span className="font-medium">{group.name}</span>
-                            <Badge variant="outline" className="text-[12px] font-normal">
-                              {group.role === "destination" ? "存储介质" : "直连源"}
-                            </Badge>
-                            <span className="ml-auto text-[12px] text-muted-foreground tabular-nums">
-                              已选 {selectedCount} / {group.tools.length}
+                          >
+                            <DbIcon kind={g.conn.kind} size="xs" />
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate font-mono text-[12px] font-medium">
+                                {g.conn.name}
+                              </span>
+                              <span className="block truncate text-[11.5px] text-muted-foreground">
+                                {g.conn.role === "destination" ? "平台存储" : "直连数据源"}
+                                {g.conn.database ? ` · ${g.conn.database}` : ""}
+                              </span>
                             </span>
+                            <Badge
+                              variant={selectedCount > 0 ? "secondary" : "outline"}
+                              className="h-5 min-w-5 justify-center px-1.5 text-3xs tabular-nums"
+                            >
+                              {selectedCount}/{total}
+                            </Badge>
                           </button>
+                        );
+                      })}
+                      {!visibleGroups.length && (
+                        <p className="px-2 py-6 text-center text-[12px] text-muted-foreground">
+                          未匹配的数据源
+                        </p>
+                      )}
+                    </div>
+                  </aside>
 
-                          {isOpen && (
-                            <div className="divide-y border-t">
-                              {group.tools.map((t) => {
+                  {/* 右：当前数据源的工具 */}
+                  <section className="min-w-0 space-y-4 rounded-xl border bg-card p-4">
+                    {activeGroup && ep ? (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <DbIcon kind={activeGroup.conn.kind} size="sm" />
+                            <div className="min-w-0">
+                              <div className="truncate font-mono text-[13px] font-semibold">
+                                {activeGroup.conn.name}
+                              </div>
+                              <div className="truncate text-[12px] text-muted-foreground">
+                                {activeGroup.conn.endpointLabel}
+                                {activeGroup.conn.database
+                                  ? ` · 默认库 ${activeGroup.conn.database}`
+                                  : ""}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="relative w-full max-w-60">
+                            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                            <Input
+                              className="h-8 pl-8 text-2xs"
+                              placeholder="搜索当前数据源的工具"
+                              value={toolSearch}
+                              onChange={(e) => setToolSearch(e.target.value)}
+                            />
+                          </div>
+                        </div>
+
+                        {/* 自定义工具 */}
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[12px] font-semibold">
+                              自定义工具 ({activeCustomTools.length})
+                            </span>
+                            <span className="text-[12px] text-muted-foreground">
+                              来自「工具开发」的发布 / 草稿工具
+                            </span>
+                          </div>
+                          {activeCustomTools.length ? (
+                            <div className="divide-y overflow-hidden rounded-lg border">
+                              {activeCustomTools.map((t) => {
                                 const checked = ep.toolIds.includes(t.id);
+                                const db = activeGroup.conn.database;
                                 return (
                                   <label
                                     key={t.id}
-                                    className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 hover:bg-muted/20"
+                                    className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-muted/20"
                                   >
                                     <span className="flex min-w-0 items-center gap-2.5">
                                       <Checkbox
@@ -486,7 +569,7 @@ export function EndpointsPage() {
                                         }
                                       />
                                       <span className="min-w-0">
-                                        <span className="block truncate text-[12px] font-medium">
+                                        <span className="block truncate font-mono text-[12px] font-medium">
                                           {t.name}
                                         </span>
                                         <span className="block truncate text-[12px] text-muted-foreground">
@@ -494,91 +577,92 @@ export function EndpointsPage() {
                                         </span>
                                       </span>
                                     </span>
-                                    <SourceModeBadge mode={t.sourceMode} />
+                                    <span className="flex shrink-0 items-center gap-1.5">
+                                      {t.kind === "sql" && activeGroup.conn.role === "source" && (
+                                        <Badge variant="outline" className="text-[11.5px] font-normal">
+                                          落库 {db || "未配置"}
+                                        </Badge>
+                                      )}
+                                    </span>
                                   </label>
                                 );
                               })}
                             </div>
+                          ) : (
+                            <p className="rounded-lg border border-dashed py-4 text-center text-[12px] text-muted-foreground">
+                              该数据源暂无匹配的自定义工具
+                            </p>
                           )}
                         </div>
-                      );
-                    })}
-                    {!customToolGroups.length && (
-                      <p className="rounded-lg border border-dashed py-5 text-center text-[12px] text-muted-foreground">
-                        未匹配自定义工具
-                      </p>
-                    )}
-                  </div>
-                </div>
 
-                {/* Prebuilt Tools grouped by engine kind */}
-                <div className="space-y-2 border-t pt-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-semibold">
-                      预置只读工具 ({ep.prebuiltToolKeys.length})
-                    </span>
-                    <span className="text-[12px] text-muted-foreground">开箱即用的元数据与 SQL 能力</span>
-                  </div>
-                  <div className="space-y-2">
-                    {prebuiltGroups.map(([kind, items]) => {
-                      const gkey = `prebuilt:${kind}`;
-                      const isOpen = openGroups.includes(gkey) || Boolean(toolSearch.trim());
-                      const selectedCount = items.filter((pt) => ep.prebuiltToolKeys.includes(pt.key)).length;
-                      return (
-                        <div key={gkey} className="overflow-hidden rounded-lg border bg-card">
-                          <button
-                            onClick={() => toggleGroup(gkey)}
-                            className="flex w-full items-center gap-2 bg-muted/25 px-3 py-2 text-left text-[12px] hover:bg-muted/45"
-                          >
-                            {isOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                            )}
-                            <DbIcon kind={kind} size="xs" />
-                            <span className="font-medium uppercase">{kind}</span>
-                            <span className="ml-auto text-[12px] text-muted-foreground tabular-nums">
-                              已选 {selectedCount} / {items.length}
+                        {/* 预置只读工具（绑定当前数据源） */}
+                        <div className="space-y-2 border-t pt-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[12px] font-semibold">
+                              预置只读工具 ({activePrebuilt.length}) · 绑定当前数据源
                             </span>
-                          </button>
-                          {isOpen && (
-                            <div className="divide-y border-t">
-                              {items.map((pt) => (
-                                <label
-                                  key={pt.key}
-                                  className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 hover:bg-muted/20"
-                                >
-                                  <span className="flex min-w-0 items-center gap-2.5">
-                                    <Checkbox
-                                      checked={ep.prebuiltToolKeys.includes(pt.key)}
-                                      onCheckedChange={() =>
-                                        dispatch({
-                                          type: "TOGGLE_ENDPOINT_PREBUILT",
-                                          endpointId: ep.id,
-                                          key: pt.key,
-                                        })
-                                      }
-                                    />
-                                    <span className="min-w-0">
-                                      <span className="block truncate text-[12px] font-medium">
-                                        {pt.name}
-                                      </span>
-                                      <span className="block truncate text-[12px] text-muted-foreground">
-                                        {pt.description}
+                            {activePrebuiltDb && (
+                              <span className="text-[12px] text-muted-foreground">
+                                SQL 执行落库 ·{" "}
+                                <span className="font-mono text-foreground/80">{activePrebuiltDb}</span>
+                              </span>
+                            )}
+                          </div>
+                          {activePrebuilt.length ? (
+                            <div className="divide-y overflow-hidden rounded-lg border">
+                              {activePrebuilt.map((pt) => {
+                                const scopedKey = `${activeGroup.conn.id}::${pt.key}`;
+                                const checked = ep.prebuiltToolKeys.includes(scopedKey);
+                                const db = activePrebuiltDb;
+                                return (
+                                  <label
+                                    key={scopedKey}
+                                    className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-muted/20"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-2.5">
+                                      <Checkbox
+                                        checked={checked}
+                                        onCheckedChange={() =>
+                                          dispatch({
+                                            type: "TOGGLE_ENDPOINT_PREBUILT",
+                                            endpointId: ep.id,
+                                            key: scopedKey,
+                                          })
+                                        }
+                                      />
+                                      <span className="min-w-0">
+                                        <span className="block truncate font-mono text-[12px] font-medium">
+                                          {pt.name}
+                                        </span>
+                                        <span className="block truncate text-[12px] text-muted-foreground">
+                                          {pt.description}
+                                        </span>
                                       </span>
                                     </span>
-                                  </span>
-                                  <Badge variant="outline" className="text-[12px] font-normal">
-                                    只读
-                                  </Badge>
-                                </label>
-                              ))}
+                                    <span className="flex shrink-0 items-center gap-1.5">
+                                      {pt.requiresDatabase && (
+                                        <Badge variant="outline" className="text-[11.5px] font-normal">
+                                          落库 {db || "未配置"}
+                                        </Badge>
+                                      )}
+                                    </span>
+                                  </label>
+                                );
+                              })}
                             </div>
+                          ) : (
+                            <p className="rounded-lg border border-dashed py-4 text-center text-[12px] text-muted-foreground">
+                              该数据源暂无匹配的预置只读工具
+                            </p>
                           )}
                         </div>
-                      );
-                    })}
-                  </div>
+                      </>
+                    ) : (
+                      <p className="py-16 text-center text-[12px] text-muted-foreground">
+                        暂无可授权的数据源
+                      </p>
+                    )}
+                  </section>
                 </div>
               </TabsContent>
 
@@ -724,11 +808,17 @@ export function EndpointsPage() {
                       );
                     })}
                     {ep.prebuiltToolKeys.map((pkey) => {
-                      const p = PREBUILT_TOOL_OPTIONS.find((x) => x.key === pkey);
+                      const [connId, baseKey] = pkey.split("::");
+                      const p = PREBUILT_TOOL_OPTIONS.find((x) => x.key === baseKey);
                       if (!p) return null;
+                      const conn = workspace.connections.find((c) => c.id === connId);
+                      const db = p.requiresDatabase
+                        ? conn?.database || (conn?.kind === "duckdb" ? conn.schema || "main" : "")
+                        : undefined;
+                      const label = `${p.name}${conn ? " · " + conn.name : ""}${p.requiresDatabase && db ? " / " + db : ""}`;
                       return (
                         <Badge key={pkey} variant="outline" className="gap-1 pr-1 font-normal">
-                          <span className="max-w-36 truncate">{p.name}</span>
+                          <span className="max-w-64 truncate" title={label}>{label}</span>
                           <button
                             onClick={() =>
                               dispatch({ type: "TOGGLE_ENDPOINT_PREBUILT", endpointId: ep.id, key: pkey })
