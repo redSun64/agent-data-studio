@@ -1,9 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  BarChart3,
+  BarChartHorizontal,
   Bot,
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  Filter,
+  Gauge,
+  Hash,
+  LineChart,
+  PieChart,
   Play,
   Plus,
   Save,
@@ -38,8 +45,75 @@ import { DbIcon } from "@/components/db-icon";
 import { CopyButton, DialectBadge, SourceModeBadge, StatusDot } from "@/components/studio-bits";
 import { toToolSpec } from "@/lib/spec";
 import { query } from "@/lib/query";
+import { APP_PALETTES, compileAppHtml } from "@/lib/app-template";
 import { useStudio } from "@/lib/store";
-import type { ToolDef, ToolParam } from "@/types/studio";
+import { cn } from "@/lib/utils";
+import type {
+  AppAggKind,
+  AppChartType,
+  AppPaletteKey,
+  AppValueFormat,
+  ColumnSchema,
+  McpAppVisualConfig,
+  ToolDef,
+  ToolOutputConfig,
+  ToolParam,
+} from "@/types/studio";
+
+const BUILTIN_UI_OPTIONS: {
+  id: AppChartType;
+  label: string;
+  uri: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: "row", label: "条形排行", uri: "ui://builtin/row-chart", icon: BarChartHorizontal },
+  { id: "bar", label: "柱状图", uri: "ui://builtin/bar-chart", icon: BarChart3 },
+  { id: "line", label: "折线图", uri: "ui://builtin/line-chart", icon: LineChart },
+  { id: "pie", label: "环形占比", uri: "ui://builtin/pie-chart", icon: PieChart },
+  { id: "funnel", label: "漏斗转化", uri: "ui://builtin/funnel-chart", icon: Filter },
+  { id: "progress", label: "目标进度", uri: "ui://builtin/progress-card", icon: Gauge },
+  { id: "kpi", label: "KPI 卡", uri: "ui://builtin/kpi-card", icon: Hash },
+  { id: "table", label: "明细表", uri: "ui://builtin/data-table", icon: Table2 },
+];
+
+function inferJsonTypes(rows: Record<string, string | number | boolean | null>[]) {
+  const map = new Map<string, Set<string>>();
+  for (const r of rows.slice(0, 50)) {
+    for (const [k, v] of Object.entries(r)) {
+      const set = map.get(k) ?? new Set<string>();
+      set.add(v === null ? "null" : typeof v);
+      map.set(k, set);
+    }
+  }
+  return [...map.entries()].map(([name, types]) => ({ name, type: [...types].join(" | ") }));
+}
+
+function defaultToolUiConfig(
+  chartType: AppChartType,
+  cols: string[],
+  title: string,
+): McpAppVisualConfig {
+  const dim = cols.find((c) => /name|store|region|city|status|date|time|label|tier|code/i.test(c)) ?? cols[0] ?? "label";
+  const metric =
+    cols.find((c) => /gmv|amount|count|qty|price|revenue|total|sum|avg|score|value/i.test(c)) ??
+    cols.find((c) => c !== dim) ??
+    cols[0] ??
+    "value";
+  return {
+    chartType,
+    xField: dim,
+    yField: metric,
+    agg: /gmv|amount|count|qty|price|revenue|total|sum|score|value/i.test(metric) ? "sum" : "count",
+    sort: "desc",
+    limit: 8,
+    format: /gmv|amount|price|revenue|yuan/i.test(metric) ? "currency" : "number",
+    palette: "teal",
+    title: title || "结果可视化",
+    showTitle: true,
+    showValues: true,
+    subLabel: "实时绑定工具返回",
+  };
+}
 
 export function ToolsPage() {
   const { state, workspace, dispatch } = useStudio();
@@ -49,11 +123,13 @@ export function ToolsPage() {
   const [paramJsonMode, setParamJsonMode] = useState(false);
   const [paramJsonText, setParamJsonText] = useState("{}");
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
-  const [outputColsOpen, setOutputColsOpen] = useState(false);
+  const [outputColsOpen, setOutputColsOpen] = useState(true);
+  const [resultTab, setResultTab] = useState<"table" | "json" | "sql" | "app">("table");
   const [debugResult, setDebugResult] = useState<{
     latencyMs: number;
     rows: Record<string, string | number | boolean | null>[];
     sourceLabel: string;
+    renderedSql?: string;
   } | null>(null);
 
   const filterConn = state.toolFilterConnectionId || "all";
@@ -105,7 +181,30 @@ export function ToolsPage() {
     }));
   }, [selectedConn, workspace.assets]);
 
-  const boundApp = workspace.apps.find((a) => a.uri === draft?.appUri);
+  const outputConfig: ToolOutputConfig = draft?.outputConfig ?? {
+    maxRows: 50,
+    uiMaxRows: 200,
+    includeStructured: true,
+    summaryMode: "full",
+    includeQuery: false,
+  };
+
+  const updateOutputConfig = (changes: Partial<ToolOutputConfig>) => {
+    if (!draft) return;
+    setDraft({ ...draft, outputConfig: { ...outputConfig, ...changes } });
+  };
+
+  const updateUiConfig = (changes: Partial<McpAppVisualConfig>) => {
+    if (!draft?.uiConfig) return;
+    const next = { ...draft.uiConfig, ...changes };
+    const meta = BUILTIN_UI_OPTIONS.find((x) => x.id === next.chartType);
+    setDraft({
+      ...draft,
+      hasApp: true,
+      appUri: meta?.uri ?? draft.appUri,
+      uiConfig: next,
+    });
+  };
 
   const queryableConnections = useMemo(
     () => workspace.connections.filter((c) => c.role === "destination" || c.allowDirectQuery !== false),
@@ -245,26 +344,32 @@ export function ToolsPage() {
     setDraft({ ...draft, params: draft.params.filter((_, i) => i !== idx) });
   };
 
-  const runDebug = async () => {
+  const runDebug = async (openUiAfter = false) => {
     if (!draft) return;
     if (draft.kind === "sql") {
       setDebugResult(null);
       try {
         const values = paramJsonMode ? JSON.parse(paramJsonText) : paramValues;
         const bindings: Record<string, string | number> = {};
+        let renderedSql = draft.content;
         for (const p of draft.params) {
           const v = values[p.name] ?? p.defaultValue;
           if (p.required && String(v).trim() === "") throw Error("请填写 " + p.name);
           if (p.type === "number" && !Number.isFinite(Number(v))) throw Error("请填写数字 " + p.name);
           bindings[p.name] = p.type === "number" ? Number(v) : String(v);
+          const literal = p.type === "number" ? String(Number(v)) : `'${String(v).replaceAll("'", "''")}'`;
+          renderedSql = renderedSql.replaceAll(`:${p.name}`, literal);
         }
         const start = performance.now();
         const r = await query(workspace, draft.connectionId, draft.content, bindings);
+        const rows = r.rows;
         setDebugResult({
           latencyMs: Math.round(performance.now() - start),
-          rows: r.rows,
+          rows,
+          renderedSql,
           sourceLabel: (selectedConn?.name ?? "") + " · 本地样本",
         });
+        if (openUiAfter && draft.hasApp) setResultTab("app");
         toast.success("样本查询完成");
       } catch (e) {
         toast.error(String(e));
@@ -284,12 +389,136 @@ export function ToolsPage() {
               { checkpoint: "北京朝阳网点", status: "arrived", time: "2026-12-22 10:28:40" },
             ]
           : [];
-    setDebugResult({ latencyMs: latency, rows, sourceLabel: selectedConn?.name || draft.connectionId });
+    setDebugResult({
+      latencyMs: latency,
+      rows,
+      renderedSql: draft.content,
+      sourceLabel: selectedConn?.name || draft.connectionId,
+    });
+    if (openUiAfter && draft.hasApp) setResultTab("app");
     toast.success(`模拟测试完成 (${latency} ms)`);
   };
 
   const yamlSnippet = draft ? toToolSpec(draft, selectedConn?.name || "") : "";
-  const resultColumns = debugResult ? Object.keys(debugResult.rows[0] || {}) : [];
+  const allResultColumns = useMemo(
+    () => (debugResult ? inferJsonTypes(debugResult.rows) : []),
+    [debugResult],
+  );
+  const availableUiCols = useMemo(() => {
+    if (allResultColumns.length) return allResultColumns.map((c) => c.name);
+    const linkedCols = linkedTables.flatMap((t) => t.columns);
+    return [...new Set(linkedCols)];
+  }, [allResultColumns, linkedTables]);
+
+  const effectiveFields = useMemo(() => {
+    const names = allResultColumns.map((c) => c.name);
+    const chosen = outputConfig.selectedFields?.filter((f) => names.includes(f));
+    return chosen?.length ? chosen : names;
+  }, [allResultColumns, outputConfig.selectedFields]);
+
+  const effectiveRows = useMemo(() => {
+    if (!debugResult) return [];
+    const maxRows = outputConfig.maxRows ?? 50;
+    return debugResult.rows.slice(0, maxRows).map((row) =>
+      Object.fromEntries(effectiveFields.map((k) => [k, row[k] ?? null])),
+    );
+  }, [debugResult, outputConfig.maxRows, effectiveFields]);
+
+  const uiEffectiveRows = useMemo(() => {
+    if (!debugResult) return [];
+    const uiMax = outputConfig.uiMaxRows ?? 200;
+    return debugResult.rows.slice(0, uiMax).map((row) =>
+      Object.fromEntries(effectiveFields.map((k) => [k, row[k] ?? null])),
+    );
+  }, [debugResult, outputConfig.uiMaxRows, effectiveFields]);
+
+  const effectiveColumnsSchema: ColumnSchema[] = useMemo(
+    () =>
+      effectiveFields.map((name) => {
+        const obs = allResultColumns.find((c) => c.name === name);
+        return {
+          name,
+          type: obs?.type === "number" ? "DOUBLE" : "VARCHAR",
+          nullable: true,
+        };
+      }),
+    [effectiveFields, allResultColumns],
+  );
+
+  const responsePayload = useMemo(() => {
+    if (!debugResult) return null;
+    const agentTruncated = debugResult.rows.length > effectiveRows.length;
+    const uiTruncated = debugResult.rows.length > uiEffectiveRows.length;
+    const hasUi = Boolean(draft?.hasApp && draft.appUri);
+    const includeQuery = Boolean(outputConfig.includeQuery && debugResult.renderedSql);
+    const meta: Record<string, unknown> = {};
+    if (hasUi) meta.ui = { resourceUri: draft!.appUri };
+    const uiMeta = Object.keys(meta).length ? { _meta: meta } : {};
+    const summaryText = `返回 ${effectiveRows.length} 行${agentTruncated ? `（共 ${debugResult.rows.length} 行，已截断）` : ""}，字段：${effectiveFields.join(", ")}`;
+
+    // 1. Agent receives compact summary only; MCP App (if bound) still gets full structured rows
+    if (outputConfig.summaryMode === "compact") {
+      return {
+        content: [{ type: "text", text: summaryText }],
+        structuredContent: {
+          ...(hasUi
+            ? { rows: uiEffectiveRows, ...(uiTruncated ? { truncated: true } : {}) }
+            : { sample: effectiveRows.slice(0, 3) }),
+          totalRows: debugResult.rows.length,
+          ...(includeQuery ? { query: debugResult.renderedSql } : {}),
+        },
+        ...uiMeta,
+      };
+    }
+
+    // 2. Legacy text-only JSON (no structuredContent)
+    if (outputConfig.includeStructured === false) {
+      if (includeQuery) meta.query = debugResult.renderedSql;
+      return {
+        content: [{ type: "text", text: JSON.stringify(effectiveRows, null, 2) }],
+        ...(Object.keys(meta).length ? { _meta: meta } : {}),
+      };
+    }
+
+    // 3. Default: Zero-duplication structuredContent (for UI/code) + 1-line summary (for Agent)
+    const rowsForStructured = hasUi ? uiEffectiveRows : effectiveRows;
+    const structuredTruncated = hasUi ? uiTruncated : agentTruncated;
+    return {
+      content: [{ type: "text", text: summaryText }],
+      structuredContent: {
+        rows: rowsForStructured,
+        totalRows: debugResult.rows.length,
+        ...(structuredTruncated ? { truncated: true } : {}),
+        ...(includeQuery ? { query: debugResult.renderedSql } : {}),
+      },
+      ...uiMeta,
+    };
+  }, [
+    debugResult,
+    effectiveRows,
+    uiEffectiveRows,
+    effectiveFields,
+    outputConfig,
+    draft?.hasApp,
+    draft?.appUri,
+  ]);
+
+  const liveUiHtml = useMemo(() => {
+    if (!draft?.hasApp || !draft.uiConfig || !uiEffectiveRows.length) return "";
+    return compileAppHtml(draft.uiConfig, effectiveColumnsSchema, uiEffectiveRows);
+  }, [draft?.hasApp, draft?.uiConfig, effectiveColumnsSchema, uiEffectiveRows]);
+
+  const toggleOutputField = (field: string) => {
+    const names = allResultColumns.map((c) => c.name);
+    const current = outputConfig.selectedFields?.length ? outputConfig.selectedFields : names;
+    const has = current.includes(field);
+    if (has && current.length === 1) {
+      toast.error("至少保留一个返回字段");
+      return;
+    }
+    const next = has ? current.filter((f) => f !== field) : [...current, field];
+    updateOutputConfig({ selectedFields: next.length === names.length ? undefined : next });
+  };
 
   return (
     <div className="grid min-h-[calc(100vh-5.5rem)] grid-cols-1 gap-4 lg:grid-cols-[248px_minmax(0,1fr)]">
@@ -500,9 +729,9 @@ export function ToolsPage() {
 
             {/* Editor Body */}
             <div className="flex-1 space-y-5 p-5">
-              {/* Row 1: Bound Source + MCP App (exact Studio layout!) */}
+              {/* Row 1: Bound Source + Built-in MCP App */}
               <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-1.5">
+                <div className="min-w-0 space-y-1.5">
                   <div className="flex items-center justify-between">
                     <Label className="text-2xs">绑定数据源（Source）</Label>
                     <button
@@ -553,42 +782,208 @@ export function ToolsPage() {
                   </Select>
                 </div>
 
-                <div className="space-y-1.5">
+                <div className="min-w-0 space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <Label className="text-2xs">MCP-App 交互视图（ui://）</Label>
+                    <Label className="text-2xs">内置交互视图（MCP App · 可选）</Label>
                     <button
                       onClick={() => dispatch({ type: "SET_PAGE", page: "apps" })}
                       className="inline-flex items-center gap-1 text-3xs text-muted-foreground hover:text-foreground"
                     >
-                      管理视图 <ExternalLink className="h-2.5 w-2.5" />
+                      内置组件库 <ExternalLink className="h-2.5 w-2.5" />
                     </button>
                   </div>
-                  <Select
-                    value={draft.hasApp && draft.appUri ? draft.appUri : "__none__"}
-                    onValueChange={(v) =>
-                      setDraft({
-                        ...draft,
-                        hasApp: v !== "__none__",
-                        appUri: v === "__none__" ? undefined : v,
-                      })
-                    }
-                  >
-                    <SelectTrigger className="h-9 text-xs">
-                      <SelectValue placeholder="未绑定视图" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__none__" className="text-xs">
-                        未绑定视图（纯数据返回）
-                      </SelectItem>
-                      {workspace.apps.map((a) => (
-                        <SelectItem key={a.id} value={a.uri} className="font-mono text-2xs">
-                          {a.name} ({a.uri})
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Select
+                      value={draft.hasApp && draft.uiConfig ? draft.uiConfig.chartType : "__none__"}
+                      onValueChange={(v) => {
+                        if (v === "__none__") {
+                          setDraft({ ...draft, hasApp: false, appUri: undefined });
+                          return;
+                        }
+                        const chartType = v as AppChartType;
+                        const meta = BUILTIN_UI_OPTIONS.find((x) => x.id === chartType)!;
+                        const nextUi = draft.uiConfig
+                          ? { ...draft.uiConfig, chartType }
+                          : defaultToolUiConfig(chartType, availableUiCols, draft.description || draft.name);
+                        setDraft({
+                          ...draft,
+                          hasApp: true,
+                          appUri: meta.uri,
+                          uiConfig: nextUi,
+                        });
+                      }}
+                    >
+                      <SelectTrigger className="h-9 min-w-0 flex-1 text-xs">
+                        <SelectValue placeholder="未绑定视图">
+                          {draft.hasApp && draft.uiConfig ? (
+                            (() => {
+                              const opt = BUILTIN_UI_OPTIONS.find((x) => x.id === draft.uiConfig!.chartType);
+                              if (!opt) return null;
+                              const Icon = opt.icon;
+                              return (
+                                <span className="inline-flex items-center gap-2 truncate">
+                                  <Icon className="h-3.5 w-3.5 shrink-0 text-teal-600" />
+                                  <span className="truncate">内置 · {opt.label}</span>
+                                </span>
+                              );
+                            })()
+                          ) : (
+                            "不绑定（仅返回原始数据）"
+                          )}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__none__" className="text-xs">
+                          不绑定（仅返回原始数据）
                         </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                        {BUILTIN_UI_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.id} value={opt.id} className="text-xs">
+                            <span className="inline-flex items-center gap-2">
+                              <opt.icon className="h-3.5 w-3.5 text-teal-600" />
+                              <span>内置 · {opt.label}</span>
+                              <span className="font-mono text-[11px] text-muted-foreground">{opt.uri}</span>
+                            </span>
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    {draft.hasApp && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-9 shrink-0"
+                        onClick={() => {
+                          setPlaygroundOpen(true);
+                          setResultTab("app");
+                          if (!debugResult) void runDebug(true);
+                        }}
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        调试视图
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </div>
+
+              {/* Inline Built-in UI Component Config */}
+              {draft.hasApp && draft.uiConfig && (
+                <div className="rounded-lg border bg-muted/20 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Badge variant="secondary" className="text-[11.5px]">
+                        系统内置组件
+                      </Badge>
+                      <span className="font-mono text-[11.5px] text-muted-foreground">{draft.appUri}</span>
+                    </div>
+                    <span className="text-[11.5px] text-muted-foreground">
+                      {allResultColumns.length
+                        ? `已读取调试结果 ${allResultColumns.length} 列`
+                        : "运行「实时调试」后自动使用真实返回字段"}
+                    </span>
+                  </div>
+                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                    <div className="space-y-1">
+                      <Label className="text-[11.5px] text-muted-foreground">维度 / X 轴</Label>
+                      <Select
+                        value={draft.uiConfig.xField}
+                        onValueChange={(v) => updateUiConfig({ xField: v })}
+                      >
+                        <SelectTrigger className="h-8 w-full bg-card font-mono text-[12px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {[...new Set([draft.uiConfig.xField, ...availableUiCols].filter(Boolean))].map(
+                            (col) => (
+                              <SelectItem key={col} value={col} className="font-mono text-[12px]">
+                                {col}
+                              </SelectItem>
+                            ),
+                          )}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11.5px] text-muted-foreground">指标 / Y 轴</Label>
+                      <Select
+                        value={draft.uiConfig.yField}
+                        onValueChange={(v) => updateUiConfig({ yField: v })}
+                      >
+                        <SelectTrigger className="h-8 w-full bg-card font-mono text-[12px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {[...new Set([draft.uiConfig.yField, ...availableUiCols].filter(Boolean))].map(
+                            (col) => (
+                              <SelectItem key={col} value={col} className="font-mono text-[12px]">
+                                {col}
+                              </SelectItem>
+                            ),
+                          )}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11.5px] text-muted-foreground">聚合 / 格式</Label>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Select
+                          value={draft.uiConfig.agg}
+                          onValueChange={(v) => updateUiConfig({ agg: v as AppAggKind })}
+                        >
+                          <SelectTrigger className="h-8 bg-card text-[12px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="sum">求和</SelectItem>
+                            <SelectItem value="avg">均值</SelectItem>
+                            <SelectItem value="count">计数</SelectItem>
+                            <SelectItem value="raw">原值</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <Select
+                          value={draft.uiConfig.format}
+                          onValueChange={(v) => updateUiConfig({ format: v as AppValueFormat })}
+                        >
+                          <SelectTrigger className="h-8 bg-card text-[12px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="currency">¥</SelectItem>
+                            <SelectItem value="number">千分位</SelectItem>
+                            <SelectItem value="percent">%</SelectItem>
+                            <SelectItem value="plain">原样</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11.5px] text-muted-foreground">标题 / 配色</Label>
+                      <div className="flex gap-1.5">
+                        <Input
+                          value={draft.uiConfig.title}
+                          onChange={(e) => updateUiConfig({ title: e.target.value })}
+                          className="h-8 flex-1 bg-card text-[12px]"
+                        />
+                        <Select
+                          value={draft.uiConfig.palette}
+                          onValueChange={(v) => updateUiConfig({ palette: v as AppPaletteKey })}
+                        >
+                          <SelectTrigger className="h-8 w-20 bg-card text-[12px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {(Object.keys(APP_PALETTES) as AppPaletteKey[]).map((key) => (
+                              <SelectItem key={key} value={key} className="text-[12px]">
+                                {APP_PALETTES[key].label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Row 2: Description */}
               <div className="space-y-1.5">
@@ -770,6 +1165,154 @@ export function ToolsPage() {
                 </div>
               </div>
 
+              {/* Row 5: Output Data Config (Agent vs MCP App channels + optional query echo) */}
+              <div className="rounded-lg border bg-card p-3.5 space-y-3">
+                <div>
+                  <div className="text-[13px] font-medium">返回数据配置</div>
+                  <div className="text-[12px] text-muted-foreground">
+                    区分「给 Agent 的上下文」与「给 MCP App 图表渲染的数据」，避免重复占 Token。
+                  </div>
+                </div>
+
+                {/* Channel 1: For Agent (LLM) */}
+                <div className="rounded-md border bg-muted/20 p-3 space-y-2.5">
+                  <div className="text-[12px] font-medium text-foreground">
+                    给 Agent（LLM）看 · <span className="font-mono text-[11.5px] font-normal text-muted-foreground">content</span>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <Label className="text-[12px] text-muted-foreground">返回模式</Label>
+                      <Select
+                        value={
+                          outputConfig.summaryMode === "compact"
+                            ? "summary"
+                            : outputConfig.includeStructured === false
+                              ? "text"
+                              : "structured"
+                        }
+                        onValueChange={(v) => {
+                          if (v === "structured") {
+                            updateOutputConfig({ includeStructured: true, summaryMode: "full" });
+                          } else if (v === "text") {
+                            updateOutputConfig({ includeStructured: false, summaryMode: "full" });
+                          } else {
+                            updateOutputConfig({ includeStructured: true, summaryMode: "compact" });
+                          }
+                        }}
+                      >
+                        <SelectTrigger className="h-8 w-full bg-card text-[12.5px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="structured">标准精简（推荐 · 零重复）</SelectItem>
+                          <SelectItem value="summary">仅摘要（省 Token）</SelectItem>
+                          <SelectItem value="text">仅文本 JSON（兼容旧客户端）</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[12px] text-muted-foreground">Agent 行数上限</Label>
+                      <Select
+                        value={String(outputConfig.maxRows ?? 50)}
+                        onValueChange={(v) => updateOutputConfig({ maxRows: Number(v) })}
+                      >
+                        <SelectTrigger className="h-8 w-full bg-card text-[12.5px] tabular-nums">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {[10, 20, 50, 100, 200].map((n) => (
+                            <SelectItem key={n} value={String(n)}>
+                              最多 {n} 行
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Channel 2: For MCP App UI rendering */}
+                {draft.hasApp && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-teal-600/5 border-teal-600/20 px-3 py-2.5">
+                    <div className="space-y-0.5">
+                      <div className="text-[12px] font-medium text-foreground">
+                        给 MCP App 渲染 · <span className="font-mono text-[11.5px] font-normal text-muted-foreground">structuredContent</span>
+                      </div>
+                      <div className="text-[12px] text-muted-foreground">
+                        图表独立使用此行数上限，与 Agent 上下文解耦。
+                      </div>
+                    </div>
+                    <Select
+                      value={String(outputConfig.uiMaxRows ?? 200)}
+                      onValueChange={(v) => updateOutputConfig({ uiMaxRows: Number(v) })}
+                    >
+                      <SelectTrigger className="h-8 w-32 bg-card text-[12.5px] tabular-nums">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {[50, 100, 200, 500].map((n) => (
+                          <SelectItem key={n} value={String(n)}>
+                            最多 {n} 行
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+
+                {/* Echo actual executed query toggle */}
+                <div className="flex items-center justify-between gap-4 border-t pt-2.5">
+                  <div className="space-y-0.5">
+                    <div className="text-[12.5px] font-medium text-foreground">
+                      返回实际执行语句（{draft.kind === "sql" ? "SQL" : draft.kind === "http" ? "HTTP" : "命令"}）
+                    </div>
+                    <div className="text-[12px] text-muted-foreground">
+                      默认关闭（避免暴露内部表名或增加 Token）。开启后在返回值中附带参数绑定后的{" "}
+                      <span className="font-mono text-[11.5px]">query</span> 字段，便于审计与核对口径。
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(outputConfig.includeQuery)}
+                    onCheckedChange={(v) => updateOutputConfig({ includeQuery: v })}
+                  />
+                </div>
+                {allResultColumns.length > 0 && (
+                  <div className="space-y-1.5 border-t pt-2.5">
+                    <div className="flex items-center justify-between text-[12px] text-muted-foreground">
+                      <span>返回字段裁剪（点击切换 · 保留 {effectiveFields.length}/{allResultColumns.length}）</span>
+                      {outputConfig.selectedFields && (
+                        <button
+                          onClick={() => updateOutputConfig({ selectedFields: undefined })}
+                          className="text-teal-700 hover:underline dark:text-teal-300"
+                        >
+                          全部保留
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {allResultColumns.map((col) => {
+                        const checked = effectiveFields.includes(col.name);
+                        return (
+                          <button
+                            key={col.name}
+                            onClick={() => toggleOutputField(col.name)}
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11.5px] transition-colors",
+                              checked
+                                ? "border-teal-600/50 bg-teal-600/10 text-teal-800 dark:text-teal-300"
+                                : "border-border bg-muted/30 text-muted-foreground line-through opacity-70",
+                            )}
+                          >
+                            <span>{col.name}</span>
+                            <span className="text-[10.5px] opacity-70">{col.type}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Collapsible Advanced Options */}
               <Collapsible>
                 <CollapsibleTrigger asChild>
@@ -813,9 +1356,9 @@ export function ToolsPage() {
         )}
       </section>
 
-      {/* Right Slide-Over Playground Drawer — exact match to studio-editor.png! */}
+      {/* Right Slide-Over Playground Drawer — mirrors database-mcp-studio */}
       <Sheet open={playgroundOpen} onOpenChange={setPlaygroundOpen}>
-        <SheetContent className="w-full sm:max-w-lg flex flex-col p-0">
+        <SheetContent className="w-full sm:max-w-xl flex flex-col p-0">
           <SheetHeader className="border-b px-5 py-3.5">
             <SheetTitle className="flex items-center justify-between pr-8 text-sm">
               <span className="inline-flex items-center gap-2">
@@ -871,50 +1414,61 @@ export function ToolsPage() {
                 </div>
               )}
 
-              <Button className="w-full gap-1.5" onClick={runDebug}>
+              <Button className="w-full gap-1.5" onClick={() => void runDebug()}>
                 <Play className="h-3.5 w-3.5" /> 运行 Tool 测试
               </Button>
             </div>
 
             {debugResult && (
               <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 space-y-2.5">
-                <Tabs defaultValue="table">
-                  <div className="flex items-center justify-between gap-2">
+                <Tabs
+                  value={resultTab}
+                  onValueChange={(v) => setResultTab(v as "table" | "json" | "sql" | "app")}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <Badge
                       variant="outline"
-                      className="border-emerald-500/30 bg-emerald-500/10 font-mono text-3xs text-emerald-700 dark:text-emerald-300 tabular-nums"
+                      className="border-emerald-500/30 bg-emerald-500/10 font-mono text-[11.5px] text-emerald-700 dark:text-emerald-300 tabular-nums"
                     >
                       200 OK · {debugResult.latencyMs} ms
                     </Badge>
                     <TabsList className="h-7">
-                      <TabsTrigger value="table" className="text-3xs">
+                      <TabsTrigger value="table" className="text-[12px]">
                         表格
                       </TabsTrigger>
-                      <TabsTrigger value="json" className="text-3xs">
+                      <TabsTrigger value="json" className="text-[12px]">
                         JSON
                       </TabsTrigger>
-                      {boundApp && (
-                        <TabsTrigger value="app" className="text-3xs">
-                          App 视图
+                      {debugResult.renderedSql && (
+                        <TabsTrigger value="sql" className="text-[12px]">
+                          SQL
+                        </TabsTrigger>
+                      )}
+                      {draft?.hasApp && (
+                        <TabsTrigger value="app" className="text-[12px]">
+                          UI 预览
                         </TabsTrigger>
                       )}
                     </TabsList>
                   </div>
-                  <div className="mt-2 flex items-center justify-between text-3xs text-muted-foreground tabular-nums">
+                  <div className="mt-2 flex items-center justify-between text-[11.5px] text-muted-foreground tabular-nums">
                     <span>
-                      {debugResult.rows.length} 行 · {resultColumns.length} 列
+                      Agent {effectiveRows.length} 行
+                      {draft?.hasApp ? ` · UI ${uiEffectiveRows.length} 行` : ""} · 源{" "}
+                      {debugResult.rows.length} 行 · {effectiveFields.length} 列
+                      {outputConfig.includeQuery ? " · 含语句" : ""}
                     </span>
                     <CopyButton
-                      text={JSON.stringify(debugResult.rows, null, 2)}
-                      label="导出 JSON"
+                      text={JSON.stringify(responsePayload, null, 2)}
+                      label="复制响应"
                       size="xs"
                     />
                   </div>
                   <TabsContent value="table" className="mt-2 overflow-x-auto rounded border bg-background">
-                    <table className="w-full text-left font-mono text-3xs">
+                    <table className="w-full text-left font-mono text-[12px]">
                       <thead className="border-b bg-muted/40 text-muted-foreground">
                         <tr>
-                          {resultColumns.map((k) => (
+                          {effectiveFields.map((k) => (
                             <th key={k} className="whitespace-nowrap px-2.5 py-1.5">
                               {k}
                             </th>
@@ -922,11 +1476,11 @@ export function ToolsPage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y">
-                        {debugResult.rows.map((r, i) => (
+                        {effectiveRows.map((r, i) => (
                           <tr key={i}>
-                            {Object.values(r).map((v, j) => (
-                              <td key={j} className="whitespace-nowrap px-2.5 py-1.5 tabular-nums">
-                                {String(v)}
+                            {effectiveFields.map((k) => (
+                              <td key={k} className="whitespace-nowrap px-2.5 py-1.5 tabular-nums">
+                                {r[k] === null ? "NULL" : String(r[k])}
                               </td>
                             ))}
                           </tr>
@@ -935,18 +1489,43 @@ export function ToolsPage() {
                     </table>
                   </TabsContent>
                   <TabsContent value="json" className="mt-2">
-                    <pre className="max-h-[220px] overflow-auto rounded border bg-background p-2.5 font-mono text-3xs">
-                      {JSON.stringify(debugResult.rows, null, 2)}
+                    <pre className="max-h-[260px] overflow-auto rounded border bg-background p-2.5 font-mono text-[11.5px]">
+                      {JSON.stringify(responsePayload, null, 2)}
                     </pre>
                   </TabsContent>
-                  {boundApp && (
-                    <TabsContent value="app" className="mt-2">
-                      <div className="overflow-hidden rounded border bg-white">
+                  {debugResult.renderedSql && (
+                    <TabsContent value="sql" className="mt-2">
+                      <pre className="max-h-[220px] overflow-auto whitespace-pre-wrap break-all rounded border bg-background p-2.5 font-mono text-[11.5px]">
+                        {debugResult.renderedSql}
+                      </pre>
+                    </TabsContent>
+                  )}
+                  {draft?.hasApp && draft.uiConfig && (
+                    <TabsContent value="app" className="mt-2 space-y-2">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {BUILTIN_UI_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            onClick={() => updateUiConfig({ chartType: opt.id })}
+                            className={cn(
+                              "inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] transition-colors",
+                              draft.uiConfig?.chartType === opt.id
+                                ? "border-teal-600 bg-teal-600/10 font-medium text-teal-800 dark:text-teal-300"
+                                : "bg-background text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            <opt.icon className="h-3 w-3" />
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="overflow-hidden rounded-lg border bg-white">
                         <iframe
-                          title={boundApp.name}
+                          key={liveUiHtml}
+                          title={draft.name + "-ui"}
                           sandbox="allow-scripts"
-                          srcDoc={boundApp.html}
-                          className="h-[180px] w-full border-0"
+                          srcDoc={liveUiHtml}
+                          className="h-[250px] w-full border-0"
                         />
                       </div>
                     </TabsContent>
@@ -958,21 +1537,24 @@ export function ToolsPage() {
             {debugResult && (
               <Collapsible open={outputColsOpen} onOpenChange={setOutputColsOpen}>
                 <CollapsibleTrigger asChild>
-                  <button className="flex w-full items-center gap-1.5 rounded-md border px-3 py-2 text-2xs font-medium hover:bg-muted/35">
+                  <button className="flex w-full items-center gap-1.5 rounded-md border px-3 py-2 text-[12px] font-medium hover:bg-muted/35">
                     {outputColsOpen ? (
                       <ChevronDown className="h-3.5 w-3.5" />
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5" />
                     )}
-                    输出字段 ({resultColumns.length})
+                    输出字段推断 ({allResultColumns.length})
                   </button>
                 </CollapsibleTrigger>
-                <CollapsibleContent className="mt-1.5 rounded-md border p-2.5 flex flex-wrap gap-1.5">
-                  {resultColumns.map((col) => (
-                    <Badge key={col} variant="secondary" className="font-mono text-3xs">
-                      {col}
-                    </Badge>
-                  ))}
+                <CollapsibleContent className="mt-1.5 rounded-md border px-3 py-1.5">
+                  <dl className="divide-y font-mono text-[12px]">
+                    {allResultColumns.map((col) => (
+                      <div key={col.name} className="flex items-center justify-between gap-2 py-1">
+                        <dt className="truncate">{col.name}</dt>
+                        <dd className="shrink-0 text-muted-foreground">{col.type}</dd>
+                      </div>
+                    ))}
+                  </dl>
                 </CollapsibleContent>
               </Collapsible>
             )}

@@ -16,6 +16,7 @@ export function catalog(w: Workspace): DataAsset[] {
         c.tables.map((t) => ({
           ...t,
           id: c.id + "/" + t.schema + "/" + t.name,
+          description: t.comment,
           connectionId: c.id,
           dialect: c.dialect,
           storageEngine: c.kind,
@@ -35,6 +36,9 @@ export function query(
   sql: string,
   bindings: Record<string, string | number> = {},
 ): Promise<Result> {
+  const connection = w.connections.find((c) => c.id === connectionId);
+  if (!connection || (connection.role === "source" && !connection.allowDirectQuery))
+    return Promise.reject(Error("该连接未开放只读查询"));
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./query.worker.ts", import.meta.url), { type: "module" });
     const timer = setTimeout(() => {
@@ -60,8 +64,9 @@ export function query(
     });
   });
 }
-export function output(w: Workspace, m: SqlModel, r: Result): DataAsset {
-  const c = w.connections.find((c) => c.id === m.destinationId)!;
+export function output(w: Workspace, m: SqlModel, r: Result, folder?: string): DataAsset {
+  const c = w.connections.find((c) => c.id === m.destinationId && c.role === "destination");
+  if (!c) throw Error("模型只能写入平台存储");
   const old = w.assets.find((a) => a.modelId === m.id);
   if (
     w.assets.some(
@@ -81,6 +86,8 @@ export function output(w: Workspace, m: SqlModel, r: Result): DataAsset {
   r.inputs.forEach(check);
   return {
     id: old?.id ?? id(),
+    description: old?.description,
+    folder: folder !== undefined ? folder || undefined : (old?.folder ?? m.folder),
     name: m.name,
     schema: c.schema || "main",
     connectionId: c.id,

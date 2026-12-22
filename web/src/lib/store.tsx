@@ -12,7 +12,6 @@ import type {
   Pipeline,
   RunInstance,
   SqlModel,
-  StorageTier,
   ToolDef,
   Workspace,
 } from "@/types/studio";
@@ -40,9 +39,8 @@ type Action =
   | { type: "SET_TOOL_FILTER_CONN"; connectionId: string }
   | { type: "JUMP_TO_TOOLS_FOR_CONN"; connectionId: string }
   | { type: "CREATE_TOOL_AND_OPEN"; tool: ToolDef }
-  | { type: "SET_STORAGE_TIER"; tier: StorageTier; controlPlane: ControlPlaneKind }
   | { type: "SET_AUTONOMY_POLICY"; policy: AutonomyPolicy }
-  | { type: "ADD_CONNECTION"; connection: Connection }
+  | { type: "ADD_CONNECTION" | "UPDATE_CONNECTION"; connection: Connection }
   | { type: "DELETE_CONNECTION"; id: string }
   | { type: "SET_DEFAULT_DESTINATION"; id: string }
   | { type: "ADD_PIPELINE"; pipeline: Pipeline }
@@ -67,6 +65,8 @@ type Action =
   | { type: "DELETE_TOOL"; id: string }
   | { type: "UPSERT_APP"; app: McpAppAsset }
   | { type: "DELETE_APP"; id: string }
+  | { type: "UPSERT_ENDPOINT"; endpoint: EndpointDef }
+  | { type: "DELETE_ENDPOINT"; endpointId: string }
   | { type: "SET_ENDPOINT_AUTH"; endpointId: string; authMode: "token" | "none" }
   | { type: "TOGGLE_ENDPOINT_TOOL"; endpointId: string; toolId: string }
   | { type: "TOGGLE_ENDPOINT_PREBUILT"; endpointId: string; key: string }
@@ -164,25 +164,6 @@ function reducer(state: StudioState, action: Action): StudioState {
         selectedToolId: action.tool.id,
         focus: undefined,
       };
-    case "SET_STORAGE_TIER":
-      return updateActiveWs(state, (ws) => ({
-        ...ws,
-        storageTier: action.tier,
-        controlPlane: action.controlPlane,
-        auditEvents: [
-          {
-            id: `ev-${Date.now()}`,
-            category: "admin",
-            level: "info",
-            actor: "demo-user",
-            action: "switch_storage_tier",
-            target: `${action.tier} (${action.controlPlane})`,
-            detail: `切换部署档位为 ${action.tier}，控制面 ${action.controlPlane.toUpperCase()}`,
-            timestamp: nowTime(),
-          },
-          ...ws.auditEvents,
-        ],
-      }));
     case "SET_AUTONOMY_POLICY":
       return updateActiveWs(state, (ws) => ({
         ...ws,
@@ -201,19 +182,23 @@ function reducer(state: StudioState, action: Action): StudioState {
           ...ws.auditEvents,
         ],
       }));
+    case "UPDATE_CONNECTION":
     case "ADD_CONNECTION":
       return updateActiveWs(state, (ws) => ({
         ...ws,
-        connections: [action.connection, ...ws.connections],
+        connections:
+          action.type === "UPDATE_CONNECTION"
+            ? ws.connections.map((c) => (c.id === action.connection.id ? action.connection : c))
+            : [action.connection, ...ws.connections],
         auditEvents: [
           {
             id: `ev-${Date.now()}`,
             category: "admin",
             level: "info",
             actor: "demo-user",
-            action: "create_connection",
+            action: action.type === "UPDATE_CONNECTION" ? "update_connection" : "create_connection",
             target: action.connection.name,
-            detail: `新增${action.connection.role === "source" ? "源端" : "目标端"}连接 (${action.connection.kind})`,
+            detail: `${action.type === "UPDATE_CONNECTION" ? "编辑" : "新增"}${action.connection.role === "source" ? "源端" : "目标端"}连接 (${action.connection.kind})`,
             timestamp: nowTime(),
           },
           ...ws.auditEvents,
@@ -641,6 +626,21 @@ function reducer(state: StudioState, action: Action): StudioState {
           appIds: ep.appIds.filter((aid) => aid !== action.id),
         })),
       }));
+    case "UPSERT_ENDPOINT":
+      return updateActiveWs(state, (ws) => {
+        const exists = ws.endpoints.some((ep) => ep.id === action.endpoint.id);
+        return {
+          ...ws,
+          endpoints: exists
+            ? ws.endpoints.map((ep) => (ep.id === action.endpoint.id ? action.endpoint : ep))
+            : [action.endpoint, ...ws.endpoints],
+        };
+      });
+    case "DELETE_ENDPOINT":
+      return updateActiveWs(state, (ws) => ({
+        ...ws,
+        endpoints: ws.endpoints.filter((ep) => ep.id !== action.endpointId),
+      }));
     case "SET_ENDPOINT_AUTH":
       return updateActiveWs(state, (ws) => ({
         ...ws,
@@ -1010,24 +1010,93 @@ function reducer(state: StudioState, action: Action): StudioState {
 
 function normalizeWorkspace(ws: Workspace): Workspace {
   const seedMatch = SEED_WORKSPACES.find((s) => s.id === ws.id) || SEED_WORKSPACES[0];
+  const connections = ws.connections ?? seedMatch.connections;
+  const current = connections.some((c) => c.role === "destination" && c.kind === "duckdb")
+    ? connections
+    : [...connections, ...seedMatch.connections.filter((c) => c.isDefaultDestination)];
+  const legacyPreset = ["ODS / 贴源层", "DIM / 维度层", "DWD / 明细层", "ADS / 应用层"];
+  const isLegacyPreset = (list?: string[]) =>
+    Boolean(list?.length === legacyPreset.length && list.every((f, i) => f === legacyPreset[i]));
+  const legacyFolderMap: Record<string, string | undefined> = {
+    "ODS / 贴源层": "销售分析",
+    "DIM / 维度层": "会员与门店",
+    "DWD / 明细层": "销售分析",
+    "ADS / 应用层": "销售分析",
+  };
+  const remapLegacyFolder = (name?: string, assetName?: string) => {
+    if (!name) return undefined;
+    if (isLegacyPreset(ws.assetFolders)) {
+      if (assetName?.includes("customer") || assetName?.startsWith("dim_")) return "会员与门店";
+      return legacyFolderMap[name] ?? name;
+    }
+    return name;
+  };
+  const rawFolders = isLegacyPreset(ws.assetFolders)
+    ? (seedMatch.assetFolders ?? [])
+    : (ws.assetFolders ?? seedMatch.assetFolders ?? []);
+  const assets = (ws.assets ?? seedMatch.assets)
+    .filter(
+      (a) =>
+        a.origin !== "direct" && current.some((c) => c.role === "destination" && c.id === a.connectionId),
+    )
+    .map((a) => {
+      const seedAsset = seedMatch.assets.find((sa) => sa.id === a.id || sa.name === a.name);
+      return {
+        ...a,
+        folder: remapLegacyFolder(a.folder, a.name),
+        description: a.description?.trim() || seedAsset?.description,
+      };
+    });
+  const models = (ws.models ?? seedMatch.models).map((m) => {
+    const linked = assets.find((a) => a.modelId === m.id);
+    const seedModel = seedMatch.models.find((sm) => sm.id === m.id);
+    return {
+      ...m,
+      folder: m.folder
+        ? remapLegacyFolder(m.folder, m.name)
+        : (linked?.folder ?? seedModel?.folder),
+    };
+  });
   return {
     ...seedMatch,
     ...ws,
-    connections: (ws.connections ?? seedMatch.connections).map((c) => ({
+    assetFolders: rawFolders,
+    externalEngines: (ws.externalEngines ?? seedMatch.externalEngines ?? []).filter(
+      (e) => e.category === "storage",
+    ),
+    connections: current.map((c) => ({
       ...c,
+      isDefaultDestination: c.role === "destination" ? c.kind === "duckdb" : c.isDefaultDestination,
+      readOnly: c.role === "source" ? true : c.readOnly,
       allowDirectQuery: c.allowDirectQuery ?? true,
       allowSync: c.allowSync ?? (c.role === "destination" || !["http", "redis"].includes(c.kind)),
     })),
     pipelines: ws.pipelines ?? seedMatch.pipelines,
     runInstances: ws.runInstances ?? seedMatch.runInstances ?? [],
     dlqRecords: ws.dlqRecords ?? seedMatch.dlqRecords,
-    assets: ws.assets ?? seedMatch.assets,
-    models: ws.models ?? seedMatch.models,
-    tools: (ws.tools ?? seedMatch.tools).map((t) => ({
-      ...t,
-      params: t.params ?? [],
-    })),
-    apps: ws.apps ?? seedMatch.apps ?? [],
+    assets,
+    models,
+    tools: (ws.tools ?? seedMatch.tools).map((t) => {
+      const seedTool = seedMatch.tools.find((st) => st.id === t.id);
+      return {
+        ...t,
+        params: t.params ?? [],
+        outputConfig: t.outputConfig ?? seedTool?.outputConfig ?? { maxRows: 50, includeStructured: true, summaryMode: "full" },
+        uiConfig: t.uiConfig ?? seedTool?.uiConfig,
+        appUri:
+          t.appUri === "ui://prebuilt/sql-chart" && (t.uiConfig ?? seedTool?.uiConfig)
+            ? `ui://builtin/${(t.uiConfig ?? seedTool?.uiConfig)!.chartType}-chart`
+            : t.appUri,
+      };
+    }),
+    apps: (ws.apps ?? seedMatch.apps ?? []).map((app) => {
+      const seedApp = seedMatch.apps?.find((sa) => sa.id === app.id);
+      return {
+        ...app,
+        mode: app.mode ?? seedApp?.mode ?? (app.visual ? "visual" : "html"),
+        visual: app.visual ?? seedApp?.visual,
+      };
+    }),
     endpoints: (ws.endpoints ?? seedMatch.endpoints).map((ep) => ({
       ...ep,
       toolIds: ep.toolIds ?? [],

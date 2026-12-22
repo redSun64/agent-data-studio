@@ -1,0 +1,1385 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  FileUp,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  KeyRound,
+  Link2,
+  Play,
+  Plus,
+  Save,
+  Search,
+  Sparkles,
+  SquareTerminal,
+  Table2,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { CodeEditor } from "@/components/code-editor";
+import { Grid, Head, ListItem, Pick, useDesk } from "@/components/workbench";
+import { catalog, id, makeTool, output, query, quote, table, validName, type Result } from "@/lib/query";
+import { cn } from "@/lib/utils";
+import type { DataAsset, SqlModel } from "@/types/studio";
+
+type StudioTab = "sql" | "table";
+
+const UNGROUPED_KEY = "__none__";
+const UNGROUPED_LABEL = "未分组";
+
+type TreeEntry =
+  | { kind: "asset"; id: string; name: string; asset: DataAsset; model?: SqlModel }
+  | { kind: "model"; id: string; name: string; model: SqlModel };
+
+const ORIGIN_LABEL: Record<DataAsset["origin"], string> = {
+  file: "导入表",
+  pipeline: "同步表",
+  sql_model: "加工表",
+  direct: "外部表",
+};
+
+export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" }) {
+  const { w, go, dispatch, state, patch, isCurrent } = useDesk();
+  const all = catalog(w);
+  const allAssets = w.assets;
+  const defaultStore = w.connections.find((x) => x.isDefaultDestination);
+
+  const firstModel = w.models.find((m) => m.id === state.focus);
+  const firstAsset = all.find((a) => a.id === state.focus);
+  const initialBase = firstAsset ?? allAssets[0];
+  const initialSql = (a?: DataAsset) => (a ? "SELECT *\nFROM " + table(a) : "SELECT 1 AS value");
+
+  const folders = useMemo(() => {
+    const base = w.assetFolders ?? [];
+    const extras = [
+      ...allAssets.map((a) => a.folder),
+      ...w.models.map((m) => m.folder),
+    ].filter((x): x is string => Boolean(x) && !base.includes(x!));
+    return [...new Set([...base, ...extras])];
+  }, [w.assetFolders, allAssets, w.models]);
+
+  const folderOptions = useMemo(
+    (): [string, string][] => [[UNGROUPED_KEY, UNGROUPED_LABEL], ...folders.map((f): [string, string] => [f, f])],
+    [folders],
+  );
+
+  const [tab, setTab] = useState<StudioTab>(() => {
+    if (defaultTab === "overview") {
+      return (state.focus && allAssets.some((a) => a.id === state.focus)) || allAssets.length
+        ? "table"
+        : "sql";
+    }
+    return "sql";
+  });
+
+  const [openedAssetId, setOpenedAssetId] = useState<string | undefined>(() => {
+    if (state.focus && allAssets.some((a) => a.id === state.focus)) return state.focus;
+    return defaultTab === "overview" ? allAssets[0]?.id : undefined;
+  });
+  const [openFolders, setOpenFolders] = useState<string[]>(() => [
+    ...folders,
+    UNGROUPED_KEY,
+    "main",
+    "public",
+    "erp_core",
+    "MDM",
+  ]);
+  const [openTables, setOpenTables] = useState<string[]>(() => (initialBase ? [initialBase.id] : []));
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+
+  // SQL workbench state
+  const [sql, write] = useState(firstModel?.sql ?? initialSql(initialBase));
+  const [model, edit] = useState<SqlModel | undefined>(firstModel);
+  const [name, rename] = useState(firstModel?.name ?? "dm_" + (initialBase?.name ?? "result"));
+  const [conn, connect] = useState(
+    firstModel?.destinationId ?? initialBase?.connectionId ?? defaultStore?.id ?? "",
+  );
+  const [kind, type] = useState(firstModel?.materialization ?? "table");
+  const [outputFolder, setOutputFolder] = useState<string>(() => {
+    const existing = firstModel ? allAssets.find((a) => a.modelId === firstModel.id) : undefined;
+    return firstModel?.folder || existing?.folder || UNGROUPED_KEY;
+  });
+  const [modelDialogOpen, setModelDialogOpen] = useState(false);
+  const [draftModelName, setDraftModelName] = useState("");
+  const [draftModelDesc, setDraftModelDesc] = useState("");
+  const [draftModelFolder, setDraftModelFolder] = useState<string>(UNGROUPED_KEY);
+  const [draftModelKind, setDraftModelKind] = useState<SqlModel["materialization"]>("table");
+  const [draftModelFromCurrent, setDraftModelFromCurrent] = useState(false);
+  const [q, search] = useState("");
+  const [result, setResult] = useState<Result>();
+  const [busy, wait] = useState(false);
+  const [error, fail] = useState("");
+  const [params, bind] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      (firstModel?.params ?? []).filter((p) => !p.value.startsWith("$")).map((p) => [p.name, p.value]),
+    ),
+  );
+
+  // Sync when focus/page changes inside the merged view
+  useEffect(() => {
+    if (defaultTab === "overview") {
+      if (state.focus && allAssets.some((a) => a.id === state.focus)) {
+        setOpenedAssetId(state.focus);
+        setTab("table");
+      } else if (allAssets[0]) {
+        setOpenedAssetId(allAssets[0].id);
+        setTab("table");
+      } else {
+        setTab("sql");
+      }
+    } else if (state.focus) {
+      const m = w.models.find((x) => x.id === state.focus);
+      const a = all.find((x) => x.id === state.focus);
+      if (m) {
+        loadSql(m.sql, m.destinationId, m.name, m);
+      } else if (a) {
+        loadSql(initialSql(a), a.connectionId, "dm_" + a.name);
+        setOpenTables((prev) => (prev.includes(a.id) ? prev : [...prev, a.id]));
+      }
+    }
+  }, [defaultTab, state.focus]);
+
+  const insert = useRef<(s: string) => void>(() => {});
+  const c = w.connections.find((x) => x.id === conn);
+  const isSource = c?.role === "source";
+  const variables = [...new Set([...sql.matchAll(/\$\{(\w+)\}/g)].map((x) => x[1]))];
+  const values = Object.fromEntries(
+    variables.map((k) => [k, params[k] ?? (k === "bizdate" ? "2026-12-21" : "")]),
+  );
+  const queries = w.queries ?? [];
+  const built = w.assets.find((a) => a.modelId && a.modelId === model?.id);
+  const activeAsset = allAssets.find((x) => x.id === openedAssetId);
+
+  const groupedTree = useMemo(() => {
+    const keyword = q.trim().toLowerCase();
+    const matchText = (parts: (string | undefined)[]) =>
+      !keyword || parts.join(" ").toLowerCase().includes(keyword);
+
+    const map = new Map<string, TreeEntry[]>();
+    if (!isSource) {
+      for (const f of folders) {
+        if (!keyword) map.set(f, []);
+      }
+      const visibleAssets = all.filter(
+        (a) =>
+          a.connectionId === conn &&
+          matchText([a.name, a.folder, a.description, ...a.columns.map((k) => k.name)]),
+      );
+      const materializedModelIds = new Set(
+        allAssets.filter((a) => a.connectionId === conn && a.modelId).map((a) => a.modelId!),
+      );
+      for (const item of visibleAssets) {
+        const linkedModel = item.modelId ? w.models.find((m) => m.id === item.modelId) : undefined;
+        const group = item.folder || linkedModel?.folder || UNGROUPED_KEY;
+        const list = map.get(group) ?? [];
+        list.push({ kind: "asset", id: item.id, name: item.name, asset: item, model: linkedModel });
+        map.set(group, list);
+      }
+      const draftModels = w.models.filter(
+        (m) =>
+          m.destinationId === conn &&
+          !materializedModelIds.has(m.id) &&
+          matchText([m.name, m.folder, m.description]),
+      );
+      for (const m of draftModels) {
+        const group = m.folder || UNGROUPED_KEY;
+        const list = map.get(group) ?? [];
+        list.push({ kind: "model", id: m.id, name: m.name, model: m });
+        map.set(group, list);
+      }
+      const entries = [...map.entries()];
+      const ungrouped = entries.find(([k]) => k === UNGROUPED_KEY);
+      return [
+        ...entries.filter(([k]) => k !== UNGROUPED_KEY),
+        ...(ungrouped && ungrouped[1].length > 0 ? [ungrouped] : []),
+      ];
+    }
+
+    const visibleSources = all.filter(
+      (a) =>
+        a.connectionId === conn &&
+        matchText([a.name, a.schema, a.description, ...a.columns.map((k) => k.name)]),
+    );
+    for (const item of visibleSources) {
+      const group = item.schema || "default";
+      const list = map.get(group) ?? [];
+      list.push({ kind: "asset", id: item.id, name: item.name, asset: item });
+      map.set(group, list);
+    }
+    return [...map.entries()];
+  }, [all, allAssets, w.models, conn, q, isSource, folders]);
+
+  function loadSql(text: string, key: string, n: string, m?: SqlModel) {
+    write(text);
+    connect(key);
+    rename(n);
+    edit(m);
+    type(m?.materialization ?? "table");
+    const existingAsset = m ? allAssets.find((a) => a.modelId === m.id) : undefined;
+    setOutputFolder(m?.folder || existingAsset?.folder || UNGROUPED_KEY);
+    if (existingAsset) setOpenedAssetId(existingAsset.id);
+    setResult(undefined);
+    fail("");
+    setTab("sql");
+    bind(
+      Object.fromEntries(
+        (m?.params ?? []).filter((p) => !p.value.startsWith("$")).map((p) => [p.name, p.value]),
+      ),
+    );
+  }
+
+  function openTableDetail(assetId: string) {
+    setOpenedAssetId(assetId);
+    setTab("table");
+  }
+
+  function toggleFolder(folder: string) {
+    setOpenFolders((prev) => (prev.includes(folder) ? prev.filter((x) => x !== folder) : [...prev, folder]));
+  }
+
+  function toggleTable(tableId: string) {
+    setOpenTables((prev) => (prev.includes(tableId) ? prev.filter((x) => x !== tableId) : [...prev, tableId]));
+  }
+
+  function moveAssetToFolder(assetId: string, folderKey: string) {
+    const nextFolder = folderKey === UNGROUPED_KEY ? undefined : folderKey;
+    const targetAsset = allAssets.find((x) => x.id === assetId);
+    patch({
+      assets: allAssets.map((x) => (x.id === assetId ? { ...x, folder: nextFolder } : x)),
+      models: targetAsset?.modelId
+        ? w.models.map((m) => (m.id === targetAsset.modelId ? { ...m, folder: nextFolder } : m))
+        : w.models,
+    });
+    if (model && model.id === targetAsset?.modelId) {
+      setOutputFolder(folderKey);
+      edit({ ...model, folder: nextFolder });
+    }
+    toast.success(nextFolder ? `已移至目录「${nextFolder}」` : "已移至「未分组」");
+  }
+
+  function moveCurrentModelFolder(folderKey: string) {
+    setOutputFolder(folderKey);
+    if (!model) return;
+    const nextFolder = folderKey === UNGROUPED_KEY ? undefined : folderKey;
+    edit({ ...model, folder: nextFolder });
+    patch({
+      models: w.models.map((m) => (m.id === model.id ? { ...m, folder: nextFolder } : m)),
+      assets: allAssets.map((a) => (a.modelId === model.id ? { ...a, folder: nextFolder } : a)),
+    });
+  }
+
+  function handleAddFolder() {
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return toast.error("请输入目录名称");
+    if (trimmed === UNGROUPED_LABEL || folders.includes(trimmed)) return toast.error("目录已存在");
+    patch({ assetFolders: [...folders, trimmed] });
+    setOpenFolders((prev) => [...prev, trimmed]);
+    setNewFolderName("");
+    setNewFolderOpen(false);
+    toast.success(`已创建目录「${trimmed}」`);
+  }
+
+  function handleRemoveEmptyFolder(folder: string) {
+    patch({ assetFolders: folders.filter((f) => f !== folder) });
+    toast.success(`已删除空目录「${folder}」`);
+  }
+
+  const createToolFromAsset = (asset: DataAsset) =>
+    dispatch({ type: "CREATE_TOOL_AND_OPEN", tool: makeTool(asset) });
+
+  function openSaveModelDialog(fromCurrent: boolean, presetFolder?: string) {
+    const suggested = fromCurrent ? name || "new_sql_model" : "new_sql_model";
+    setDraftModelFromCurrent(fromCurrent);
+    setDraftModelName(suggested);
+    setDraftModelDesc("");
+    setDraftModelFolder(presetFolder ?? (fromCurrent ? outputFolder : UNGROUPED_KEY));
+    setDraftModelKind(kind);
+    setModelDialogOpen(true);
+  }
+
+  function handleSaveModelDraft() {
+    const mName = draftModelName.trim();
+    if (!validName(mName)) {
+      toast.error("模型名需以字母或下划线开头，仅含字母/数字/下划线");
+      return;
+    }
+    if (w.models.some((x) => x.name.toLowerCase() === mName.toLowerCase())) {
+      toast.error(`已存在同名 SQL 模型「${mName}」`);
+      return;
+    }
+    const targetConn = isSource ? defaultStore?.id ?? "" : conn;
+    const targetObj = w.connections.find((x) => x.id === targetConn);
+    if (!targetObj) {
+      toast.error("缺少可用的目标存储介质");
+      return;
+    }
+    const resolvedFolder = draftModelFolder === UNGROUPED_KEY ? undefined : draftModelFolder;
+    const nextSql = draftModelFromCurrent
+      ? sql
+      : `SELECT *\nFROM ${allAssets[0] ? table(allAssets[0]) : "main.raw_orders"}\nLIMIT 100`;
+    const newModel: SqlModel = {
+      id: id(),
+      name: mName,
+      description: draftModelDesc.trim() || mName,
+      folder: resolvedFolder,
+      destinationId: targetConn,
+      dialect: targetObj.dialect,
+      sql: nextSql,
+      upstreamAssetIds: [],
+      materialization: draftModelKind,
+      triggerMode: "manual",
+      params: [],
+      revision: 1,
+      lastBuiltAt: "待物化",
+      lastDurationMs: 0,
+      rowCount: 0,
+      status: "draft",
+    };
+    dispatch({ type: "ADD_MODEL", model: newModel });
+    if (resolvedFolder) setOpenFolders((prev) => (prev.includes(resolvedFolder) ? prev : [...prev, resolvedFolder]));
+    write(nextSql);
+    connect(targetConn);
+    rename(mName);
+    edit(newModel);
+    type(draftModelKind);
+    setOutputFolder(draftModelFolder);
+    setResult(undefined);
+    fail("");
+    setTab("sql");
+    setModelDialogOpen(false);
+    toast.success(
+      `已保存 SQL 模型草稿「${mName}」${resolvedFolder ? `到「${resolvedFolder}」` : ""}`,
+    );
+  }
+
+  async function run(action: "preview" | "build" | "tool") {
+    setTab("sql");
+    wait(true);
+    fail("");
+    setResult(undefined);
+    try {
+      const start = performance.now();
+      const r = await query(w, conn, sql, values);
+      if (!isCurrent()) return;
+      setResult(r);
+      if (action === "tool") {
+        if (built && sql === model?.sql) {
+          dispatch({ type: "CREATE_TOOL_AND_OPEN", tool: makeTool(built) });
+          return;
+        }
+        const a = all.find((x) => r.inputs.includes(x.id));
+        if (!a) throw Error("请选择资产查询");
+        dispatch({
+          type: "CREATE_TOOL_AND_OPEN",
+          tool: makeTool(
+            a,
+            sql.replace(/'?\$\{(\w+)\}'?/g, ":$1"),
+            variables.map((k) => ({
+              name: k,
+              type: "string",
+              required: true,
+              defaultValue: values[k],
+              description: k,
+            })),
+          ),
+        });
+      }
+      if (action === "build" && c) {
+        if (!validName(name) || w.models.some((x) => x.id !== model?.id && x.name === name))
+          throw Error("请使用唯一的模型名，以字母或下划线开头");
+        const resolvedFolder = outputFolder === UNGROUPED_KEY ? "" : outputFolder;
+        const m: SqlModel = {
+          id: model?.id ?? id(),
+          name,
+          description: model?.description || name,
+          folder: resolvedFolder || undefined,
+          destinationId: conn,
+          dialect: c.dialect,
+          sql,
+          upstreamAssetIds: r.inputs,
+          materialization: kind,
+          triggerMode: model?.triggerMode ?? "manual",
+          cron: model?.cron,
+          params: variables.map((k) => ({ name: k, value: values[k], source: "manual" })),
+          revision: (model?.revision ?? 0) + 1,
+          lastBuiltAt: "刚刚",
+          lastDurationMs: Math.round(performance.now() - start),
+          rowCount: r.rows.length,
+          status: "published",
+        };
+        const a = output(w, m, r, resolvedFolder);
+        dispatch({ type: "SAVE_MODEL", model: m, asset: a, workspaceId: w.id });
+        edit(m);
+        setOpenedAssetId(a.id);
+        toast.success(
+          a.folder ? `已物化至「${a.folder}」· ${name}` : `已物化数据表「${name}」`,
+        );
+      }
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+
+  function join(a: DataAsset) {
+    const left = all.find(
+      (x) =>
+        x.connectionId === conn && (sql.includes(table(x)) || sql.includes("." + x.name)) && x.id !== a.id,
+    );
+    const field = a.columns.find(
+      (f) => !f.name.startsWith("_") && left?.columns.some((k) => k.name === f.name),
+    );
+    if (!left || !field) return toast.error("没有找到同名字段，请手动编写关联条件");
+    if (sql !== initialSql(left) && !confirm("用新的 JOIN 草稿替换当前查询？")) return;
+    setResult(undefined);
+    setTab("sql");
+    write(
+      "SELECT l.*, " +
+        (a.columns
+          .filter((f) => !left.columns.some((k) => k.name === f.name))
+          .map((f) => "r." + quote(f.name))
+          .join(", ") || "r.*") +
+        "\nFROM " +
+        table(left) +
+        " l\nLEFT JOIN " +
+        table(a) +
+        " r ON l." +
+        quote(field.name) +
+        " = r." +
+        quote(field.name),
+    );
+  }
+
+  const assetModel = w.models.find((x) => x.id === activeAsset?.modelId);
+  const assetPipeline = w.pipelines.find((x) => x.id === activeAsset?.pipelineId);
+  const assetTools = activeAsset
+    ? w.tools.filter((t) => t.connectionId === activeAsset.connectionId && t.content.includes(activeAsset.name))
+    : [];
+
+  return (
+    <>
+      <Head
+        title="资产与 SQL"
+        description="统一目录管理工作空间表资产（默认 DuckDB），同时支持表预览、血缘查看与 SQL 建模。"
+      >
+        <Button size="sm" variant="outline" onClick={() => setNewFolderOpen(true)}>
+          <FolderPlus />
+          新建目录
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => go("import")}>
+          <FileUp />
+          导入文件
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => loadSql("SELECT 1 AS value", conn, "dm_result")}
+        >
+          <Plus />
+          新建查询
+        </Button>
+        {tab === "sql" && (
+          <Button size="sm" disabled={busy} onClick={() => run("preview")}>
+            <Play />
+            运行预览
+          </Button>
+        )}
+      </Head>
+
+      <div className="grid min-h-[600px] min-w-0 overflow-hidden rounded-xl border bg-card lg:grid-cols-[272px_minmax(0,1fr)]">
+        {/* Left: Single Unified DataWorks Explorer */}
+        <aside className="flex flex-col border-b bg-muted/15 lg:border-r lg:border-b-0">
+          <div className="space-y-2 border-b p-2.5">
+            <Pick
+              label="存储介质 / 连接"
+              value={conn}
+              options={w.connections
+                .filter(
+                  (x) =>
+                    x.role === "destination" ||
+                    (x.allowDirectQuery !== false && !["none", "redis"].includes(x.dialect)),
+                )
+                .sort((a, b) => a.role.localeCompare(b.role))
+                .map((x) => [
+                  x.id,
+                  (x.role === "source"
+                    ? "外部只读 · "
+                    : x.kind === "duckdb"
+                      ? "存储介质 · "
+                      : `外部介质 · `) + x.name,
+                ])}
+              onChange={(v) => {
+                const target = w.connections.find((x) => x.id === v);
+                connect(v);
+                if (target?.role === "source") {
+                  loadSql(initialSql(all.find((x) => x.connectionId === v)), v, "dm_result");
+                }
+              }}
+            />
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                className="pl-8"
+                placeholder="搜索目录、表、字段或模型"
+                value={q}
+                onChange={(e) => search(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="flex-1 space-y-4 overflow-y-auto p-2">
+            {/* Unified Folder Tree (tables + SQL models together) */}
+            <section>
+              <div className="mb-1 flex items-center justify-between px-2">
+                <span className="text-[12px] font-semibold tracking-[0.02em] text-muted-foreground">
+                  {isSource ? "外部表 · 只读" : "目录"}
+                </span>
+                {!isSource && (
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      onClick={() => setNewFolderOpen(true)}
+                      title="新建目录"
+                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      onClick={() => openSaveModelDialog(false)}
+                      title="新建 SQL 模型"
+                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-0.5">
+                {groupedTree.map(([group, entries]) => {
+                  const isUngrouped = group === UNGROUPED_KEY;
+                  const label = isUngrouped ? UNGROUPED_LABEL : group;
+                  const isFolderOpen = openFolders.includes(group) || q.trim().length > 0;
+                  return (
+                    <div key={group}>
+                      <div className="group/folder flex h-7 w-full items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted">
+                        <button
+                          onClick={() => toggleFolder(group)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium text-foreground"
+                        >
+                          {isFolderOpen ? (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          )}
+                          {isFolderOpen ? (
+                            <FolderOpen
+                              className={cn(
+                                "h-3.5 w-3.5 shrink-0",
+                                isUngrouped ? "text-muted-foreground/70" : "text-teal-600/80 dark:text-teal-400",
+                              )}
+                            />
+                          ) : (
+                            <Folder
+                              className={cn(
+                                "h-3.5 w-3.5 shrink-0",
+                                isUngrouped ? "text-muted-foreground/70" : "text-muted-foreground",
+                              )}
+                            />
+                          )}
+                          <span className="flex-1 truncate">{label}</span>
+                        </button>
+                        {!isSource && (
+                          <div className="hidden items-center gap-0.5 group-hover/folder:flex">
+                            <button
+                              onClick={() => openSaveModelDialog(false, isUngrouped ? UNGROUPED_KEY : group)}
+                              title={`在「${label}」中新建 SQL 模型`}
+                              className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                            {!isUngrouped && entries.length === 0 && (
+                              <button
+                                onClick={() => handleRemoveEmptyFolder(group)}
+                                title={`删除空目录「${label}」`}
+                                className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-destructive"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        <span className="pr-1 text-[12px] text-muted-foreground tabular-nums group-hover/folder:hidden">
+                          {entries.length}
+                        </span>
+                      </div>
+
+                      {isFolderOpen && entries.length > 0 && (
+                        <div className="ml-3 space-y-0.5 border-l py-0.5 pl-1.5">
+                          {entries.map((entry) => {
+                            if (entry.kind === "model") {
+                              const m = entry.model;
+                              const isActive = tab === "sql" && model?.id === m.id;
+                              const desc = m.description && m.description !== m.name ? m.description : "";
+                              return (
+                                <button
+                                  key={`m-${m.id}`}
+                                  onClick={() => loadSql(m.sql, m.destinationId, m.name, m)}
+                                  title={desc ? `${m.name}\n${desc}` : m.name}
+                                  className={cn(
+                                    "flex w-full flex-col rounded-md py-1.5 pl-[24px] pr-1.5 text-left transition-colors",
+                                    isActive
+                                      ? "bg-teal-600/10 text-teal-800 dark:text-teal-300"
+                                      : "text-foreground hover:bg-muted",
+                                  )}
+                                >
+                                  <div className="flex w-full items-center gap-1.5">
+                                    <SquareTerminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                    <span
+                                      className={cn(
+                                        "min-w-0 flex-1 truncate font-mono text-[12.5px] leading-[18px]",
+                                        isActive && "font-medium",
+                                      )}
+                                    >
+                                      {m.name}
+                                    </span>
+                                    <span className="shrink-0 text-[11.5px] text-muted-foreground">草稿</span>
+                                  </div>
+                                  {desc && (
+                                    <div className="mt-0.5 truncate pl-5 text-[11.5px] leading-[16px] text-muted-foreground">
+                                      {desc}
+                                    </div>
+                                  )}
+                                </button>
+                              );
+                            }
+
+                            const a = entry.asset;
+                            const linkedModel = entry.model;
+                            const desc =
+                              (a.description && a.description !== a.name ? a.description : "") ||
+                              (linkedModel?.description && linkedModel.description !== linkedModel.name
+                                ? linkedModel.description
+                                : "");
+                            const isTableOpen = openTables.includes(a.id) || q.trim().length > 0;
+                            const isTableActive =
+                              (tab === "table" && openedAssetId === a.id) ||
+                              Boolean(linkedModel && tab === "sql" && model?.id === linkedModel.id);
+
+                            return (
+                              <div key={`a-${a.id}`}>
+                                <div
+                                  className={cn(
+                                    "flex items-start gap-1 rounded-md px-1 py-1.5 transition-colors hover:bg-muted",
+                                    isTableActive ? "bg-teal-600/10 text-teal-800 dark:text-teal-300" : "",
+                                  )}
+                                >
+                                  <button
+                                    onClick={() => toggleTable(a.id)}
+                                    className="mt-0.5 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                                    aria-label={isTableOpen ? `收起字段 ${a.name}` : `展开字段 ${a.name}`}
+                                  >
+                                    {isTableOpen ? (
+                                      <ChevronDown className="h-3 w-3" />
+                                    ) : (
+                                      <ChevronRight className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      if (isSource) {
+                                        loadSql(initialSql(a), conn, "dm_" + a.name);
+                                      } else if (linkedModel) {
+                                        loadSql(linkedModel.sql, linkedModel.destinationId, linkedModel.name, linkedModel);
+                                      } else {
+                                        openTableDetail(a.id);
+                                      }
+                                    }}
+                                    className="flex min-w-0 flex-1 flex-col text-left"
+                                    title={
+                                      desc
+                                        ? `${a.name}\n${desc} · ${a.columns.length} 列`
+                                        : `${a.name} · ${a.columns.length} 列`
+                                    }
+                                  >
+                                    <div className="flex w-full items-center gap-1.5">
+                                      <Table2 className="h-3.5 w-3.5 shrink-0 text-teal-600" />
+                                      <span
+                                        className={cn(
+                                          "min-w-0 flex-1 truncate font-mono text-[12.5px] leading-[18px]",
+                                          isTableActive && "font-medium",
+                                        )}
+                                      >
+                                        {a.name}
+                                      </span>
+                                      {linkedModel ? (
+                                        <span
+                                          title="已物化的 SQL 模型"
+                                          className="shrink-0 pr-0.5 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400"
+                                        >
+                                          SQL
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    {desc && (
+                                      <div className="mt-0.5 truncate pl-5 pr-0.5 text-[11.5px] leading-[16px] text-muted-foreground">
+                                        {desc}
+                                      </div>
+                                    )}
+                                  </button>
+                                </div>
+
+                                {isTableOpen && (
+                                  <div className="mt-0.5 mb-1.5 ml-3 space-y-1 border-l border-teal-600/20 pl-2">
+                                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                      {linkedModel ? (
+                                        <>
+                                          <button
+                                            onClick={() =>
+                                              loadSql(
+                                                linkedModel.sql,
+                                                linkedModel.destinationId,
+                                                linkedModel.name,
+                                                linkedModel,
+                                              )
+                                            }
+                                            className="inline-flex h-5 items-center gap-1 rounded border bg-background px-1.5 text-[12px] font-medium text-foreground hover:border-teal-600/40 hover:text-teal-700 dark:hover:text-teal-300"
+                                          >
+                                            <SquareTerminal className="h-2.5 w-2.5" />
+                                            编辑 SQL
+                                          </button>
+                                          <button
+                                            onClick={() => openTableDetail(a.id)}
+                                            className="inline-flex h-5 items-center rounded border bg-background px-1.5 text-[12px] text-muted-foreground hover:text-foreground"
+                                          >
+                                            预览表
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <button
+                                          onClick={() => loadSql(initialSql(a), conn, "dm_" + a.name)}
+                                          className="inline-flex h-5 items-center gap-1 rounded border bg-background px-1.5 text-[12px] font-medium text-foreground hover:border-teal-600/40 hover:text-teal-700 dark:hover:text-teal-300"
+                                        >
+                                          <Sparkles className="h-2.5 w-2.5" />
+                                          查询
+                                        </button>
+                                      )}
+                                      <button
+                                        onClick={() => {
+                                          setTab("sql");
+                                          insert.current(table(a));
+                                        }}
+                                        className="inline-flex h-5 items-center rounded border bg-background px-1.5 text-[12px] text-muted-foreground hover:text-foreground"
+                                      >
+                                        插入表
+                                      </button>
+                                      <button
+                                        onClick={() => join(a)}
+                                        className="inline-flex h-5 items-center gap-1 rounded border bg-background px-1.5 text-[12px] text-muted-foreground hover:text-foreground"
+                                      >
+                                        <Link2 className="h-2.5 w-2.5" />
+                                        JOIN
+                                      </button>
+                                    </div>
+
+                                    <div className="space-y-px">
+                                      {a.columns.map((f) => (
+                                        <button
+                                          key={f.name}
+                                          onClick={() => {
+                                            setTab("sql");
+                                            insert.current(quote(f.name));
+                                          }}
+                                          title={`点击插入字段 ${f.name}`}
+                                          className="group flex h-6 w-full items-center gap-1.5 rounded px-1.5 text-left hover:bg-muted"
+                                        >
+                                          {f.primaryKey ? (
+                                            <KeyRound className="h-3 w-3 shrink-0 text-amber-500" />
+                                          ) : (
+                                            <span className="mr-1 ml-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/35" />
+                                          )}
+                                          <span className="min-w-0 flex-1 truncate text-[12px] text-foreground/85 group-hover:text-foreground">
+                                            {f.name}
+                                          </span>
+                                          <span className="shrink-0 font-mono text-[11px] uppercase tracking-tight text-muted-foreground/85">
+                                            {f.type.replace(/\(.*\)/, "")}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {groupedTree.length === 0 && (
+                  <div className="px-2 py-4 text-center text-[12px] text-muted-foreground">
+                    暂无目录或表
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Saved queries */}
+            {queries.length > 0 && (
+              <section>
+                <div className="mb-1 px-2 text-[12px] font-semibold tracking-[0.02em] text-muted-foreground">
+                  已存查询
+                </div>
+                <div className="space-y-0.5">
+                  {queries
+                    .filter((x) =>
+                      w.connections.some((k) => k.id === x.connectionId && k.allowDirectQuery !== false),
+                    )
+                    .map((x) => (
+                      <button
+                        key={x.name}
+                        onClick={() => loadSql(x.sql, x.connectionId, x.name)}
+                        className="flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-[12px] hover:bg-muted"
+                      >
+                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate">{x.name}</span>
+                      </button>
+                    ))}
+                </div>
+              </section>
+            )}
+          </div>
+        </aside>
+
+        {/* Right: Pure DataStudio Tabbed Workspace */}
+        <section className="flex min-w-0 flex-col">
+          {/* Tab bar */}
+          <div className="flex items-center gap-1 overflow-x-auto border-b bg-muted/10 px-3 pt-2">
+            <button
+              onClick={() => setTab("sql")}
+              className={cn(
+                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-t-lg border border-b-0 px-3 text-[12px] font-medium transition-colors",
+                tab === "sql"
+                  ? "bg-card text-foreground"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <SquareTerminal className="h-3.5 w-3.5" />
+              SQL 编辑器
+              {name ? <span className="max-w-36 truncate text-[12px] text-muted-foreground">· {name}</span> : null}
+            </button>
+
+            {activeAsset && (
+              <div
+                className={cn(
+                  "inline-flex h-8 shrink-0 items-center gap-1 rounded-t-lg border border-b-0 pl-3 pr-1.5 text-[12px] font-medium transition-colors",
+                  tab === "table"
+                    ? "bg-card text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <button
+                  onClick={() => setTab("table")}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <Table2 className="h-3.5 w-3.5 text-teal-600" />
+                  <span className="max-w-40 truncate">{activeAsset.name}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setOpenedAssetId(undefined);
+                    setTab("sql");
+                  }}
+                  aria-label="关闭表详情标签"
+                  className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Tab 1: SQL Editor (kept mounted when hidden so editor ref stays live) */}
+          <div className={cn("min-w-0 flex-1 flex-col gap-3.5 p-4", tab === "sql" ? "flex" : "hidden")}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                variant={model ? (model.status === "published" ? "secondary" : "outline") : "outline"}
+                className={cn(
+                  "shrink-0",
+                  model?.status === "published" &&
+                    "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                )}
+              >
+                {model
+                  ? model.status === "published"
+                    ? "SQL 模型 · 已物化"
+                    : "SQL 模型 · 草稿"
+                  : "临时查询"}
+              </Badge>
+              <Input
+                className="min-w-44 flex-1"
+                aria-label="模型或查询名称"
+                placeholder="模型或查询名称"
+                value={name}
+                onChange={(e) => rename(e.target.value)}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!name || !sql}
+                onClick={() => {
+                  patch({
+                    queries: [{ name, sql, connectionId: conn }, ...queries.filter((x) => x.name !== name)],
+                  });
+                  toast.success("已保存到「已存查询」");
+                }}
+              >
+                <Save />
+                保存查询
+              </Button>
+              {!model && !isSource && (
+                <Button size="sm" variant="outline" onClick={() => openSaveModelDialog(true)}>
+                  <Plus />
+                  保存为 SQL 模型
+                </Button>
+              )}
+            </div>
+
+            {isSource && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-300">
+                <span>外部只读查询，结果不进入资产目录。</span>
+                {c?.allowSync && (
+                  <Button
+                    size="xs"
+                    variant="link"
+                    className="h-auto p-0"
+                    onClick={() => go("pipelines", "sync/" + c.id)}
+                  >
+                    同步到目标介质 →
+                  </Button>
+                )}
+              </div>
+            )}
+
+            <div className="overflow-hidden rounded-lg border">
+              <CodeEditor
+                value={sql}
+                height={272}
+                onReady={(fn) => (insert.current = fn)}
+                onChange={(s) => {
+                  setResult(undefined);
+                  write(s);
+                }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="flex flex-wrap items-end gap-2.5">
+                {variables.map((k) => (
+                  <label key={k} className="space-y-1 text-[12px] text-muted-foreground">
+                    <span className="block">{k}</span>
+                    <Input
+                      className="w-36"
+                      value={values[k]}
+                      onChange={(e) => {
+                        bind({ ...params, [k]: e.target.value });
+                        setResult(undefined);
+                      }}
+                    />
+                  </label>
+                ))}
+                {!isSource && (
+                  <>
+                    <div className="w-36 space-y-1 text-[12px] text-muted-foreground">
+                      <span className="block">所属目录（可选）</span>
+                      <Pick
+                        label="所属目录（可选）"
+                        value={outputFolder}
+                        options={folderOptions}
+                        onChange={moveCurrentModelFolder}
+                      />
+                    </div>
+                    <div className="w-28 space-y-1 text-[12px] text-muted-foreground">
+                      <span className="block">输出方式</span>
+                      <Pick
+                        label="输出方式"
+                        value={kind}
+                        options={[
+                          ["table", "数据表"],
+                          ["view", "视图"],
+                        ]}
+                        onChange={(v) => type(v as typeof kind)}
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!isSource && (
+                  <Button disabled={busy} size="sm" onClick={() => run("build")}>
+                    保存并物化
+                  </Button>
+                )}
+                <Button variant="outline" disabled={busy} size="sm" onClick={() => run("tool")}>
+                  <Wrench />
+                  {built && sql === model?.sql ? "基于结果建工具" : "创建工具"}
+                </Button>
+                {built && (
+                  <>
+                    <Button size="sm" variant="outline" onClick={() => openTableDetail(built.id)}>
+                      查看表详情
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => go("flows", model!.id)}>
+                      编排工作流
+                    </Button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="text-[12px] text-muted-foreground">
+              SQLite 本地样本模拟 · 单连接查询 · 跨库请先同步 · 视图以快照预览
+            </div>
+
+            {busy && <div className="text-[12px] text-muted-foreground">正在执行查询…</div>}
+            {error && (
+              <p
+                role="alert"
+                className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[12px] text-destructive"
+              >
+                {error}
+              </p>
+            )}
+            {result && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+                  <span>{isSource ? "识别外部表" : "输入资产"}</span>
+                  {result.inputs.map((k) => (
+                    <Badge
+                      key={k}
+                      variant="secondary"
+                      className="cursor-pointer hover:bg-muted"
+                      onClick={() => (isSource ? go("connections", c?.id) : openTableDetail(k))}
+                    >
+                      {all.find((a) => a.id === k)?.name}
+                    </Badge>
+                  ))}
+                </div>
+                <Grid columns={result.columns} rows={result.rows} />
+              </div>
+            )}
+          </div>
+
+          {/* Tab 3: Inline Table Detail View */}
+          {tab === "table" && activeAsset && (
+            <div key={activeAsset.id} className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="flex items-center gap-2 font-mono text-[16px] font-semibold">
+                    <Table2 className="h-4 w-4 text-teal-600" />
+                    {activeAsset.schema}.{activeAsset.name}
+                  </h2>
+                  <p className="mt-0.5 text-[12px] text-muted-foreground tabular-nums">
+                    {ORIGIN_LABEL[activeAsset.origin]} ·{" "}
+                    {w.connections.find((k) => k.id === activeAsset.connectionId)?.name ??
+                      activeAsset.storageEngine}{" "}
+                    · {activeAsset.rowCount.toLocaleString()} 行 · {activeAsset.freshnessLabel}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      assetModel
+                        ? loadSql(assetModel.sql, assetModel.destinationId, assetModel.name, assetModel)
+                        : loadSql(initialSql(activeAsset), activeAsset.connectionId, "dm_" + activeAsset.name)
+                    }
+                  >
+                    <SquareTerminal />
+                    {assetModel ? "编辑模型 SQL" : "SQL 加工"}
+                  </Button>
+                  <Button size="sm" onClick={() => createToolFromAsset(activeAsset)}>
+                    <Wrench />
+                    创建工具
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => go("flows", activeAsset.modelId ?? activeAsset.id)}
+                  >
+                    编排工作流
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-[1fr_180px]">
+                <form
+                  className="flex gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const description = String(new FormData(e.currentTarget).get("description")).trim();
+                    patch({
+                      assets: allAssets.map((x) => (x.id === activeAsset.id ? { ...x, description } : x)),
+                      models: activeAsset.modelId
+                        ? w.models.map((m) => (m.id === activeAsset.modelId ? { ...m, description } : m))
+                        : w.models,
+                    });
+                    toast.success("说明已保存");
+                  }}
+                >
+                  <Input
+                    defaultValue={activeAsset.description}
+                    name="description"
+                    placeholder="填写表的业务说明"
+                  />
+                  <Button type="submit" size="sm" variant="outline">
+                    保存说明
+                  </Button>
+                </form>
+
+                <Select
+                  value={activeAsset.folder || UNGROUPED_KEY}
+                  onValueChange={(folder) => moveAssetToFolder(activeAsset.id, folder)}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {folderOptions.map(([val, lbl]) => (
+                      <SelectItem key={val} value={val}>
+                        {lbl}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <Tabs defaultValue="rows">
+                <TabsList>
+                  <TabsTrigger value="rows">数据预览</TabsTrigger>
+                  <TabsTrigger value="schema">字段结构 ({activeAsset.columns.length})</TabsTrigger>
+                  <TabsTrigger value="lineage">血缘与服务</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="rows" className="mt-3">
+                  <Grid columns={activeAsset.columns} rows={activeAsset.sampleRows} />
+                </TabsContent>
+
+                <TabsContent value="schema" className="mt-3">
+                  <div className="overflow-hidden rounded-lg border">
+                    <Table>
+                      <TableHeader className="bg-muted/30">
+                        <TableRow className="hover:bg-muted/30">
+                          <TableHead>字段名</TableHead>
+                          <TableHead>类型</TableHead>
+                          <TableHead>约束</TableHead>
+                          <TableHead>说明</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {activeAsset.columns.map((col) => (
+                          <TableRow key={col.name}>
+                            <TableCell className="font-medium">{col.name}</TableCell>
+                            <TableCell className="font-mono text-[12px] text-muted-foreground">{col.type}</TableCell>
+                            <TableCell>
+                              {col.primaryKey ? (
+                                <Badge variant="secondary">主键</Badge>
+                              ) : (
+                                <span className="text-[12px] text-muted-foreground">
+                                  {col.nullable ? "可空" : "非空"}
+                                </span>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-[12px] text-muted-foreground">
+                              {col.comment || "—"}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="lineage" className="mt-3">
+                  <div className="grid gap-3 rounded-lg border bg-muted/15 p-4 md:grid-cols-[1fr_auto_1fr_auto_1fr] md:items-center">
+                    <div className="space-y-1.5 rounded-lg border bg-card p-3">
+                      <div className="text-[12px] font-medium text-muted-foreground">上游来源</div>
+                      {assetPipeline && (
+                        <ListItem
+                          onClick={() => {
+                            dispatch({ type: "SELECT_PIPELINE", id: assetPipeline.id });
+                            go("pipelines");
+                          }}
+                        >
+                          管道 · {assetPipeline.name}
+                        </ListItem>
+                      )}
+                      {assetModel?.upstreamAssetIds.map((k) => (
+                        <ListItem key={k} onClick={() => openTableDetail(k)}>
+                          {allAssets.find((x) => x.id === k)?.name ?? "缺失上游"}
+                        </ListItem>
+                      ))}
+                      {!assetPipeline && !assetModel?.upstreamAssetIds.length && (
+                        <div className="text-[12px] text-muted-foreground">本地导入或根节点</div>
+                      )}
+                    </div>
+
+                    <ArrowRight className="mx-auto h-4 w-4 text-muted-foreground" />
+
+                    <div className="rounded-lg border border-teal-600/40 bg-teal-600/5 p-3 text-center">
+                      <div className="text-[12px] text-teal-700 dark:text-teal-300">当前资产</div>
+                      <div className="mt-0.5 text-[13px] font-semibold">{activeAsset.name}</div>
+                      <div className="mt-0.5 text-[12px] text-muted-foreground tabular-nums">
+                        {activeAsset.rowCount.toLocaleString()} 行
+                      </div>
+                    </div>
+
+                    <ArrowRight className="mx-auto h-4 w-4 text-muted-foreground" />
+
+                    <div className="space-y-1.5 rounded-lg border bg-card p-3">
+                      <div className="text-[12px] font-medium text-muted-foreground">下游消费</div>
+                      {w.models
+                        .filter((x) => x.upstreamAssetIds.includes(activeAsset.id))
+                        .map((x) => (
+                          <ListItem
+                            key={x.id}
+                            onClick={() => loadSql(x.sql, x.destinationId, x.name, x)}
+                          >
+                            模型 · {x.name}
+                          </ListItem>
+                        ))}
+                      {assetTools.map((t) => (
+                        <ListItem
+                          key={t.id}
+                          onClick={() => {
+                            dispatch({ type: "SET_TOOL_FILTER_CONN", connectionId: t.connectionId });
+                            dispatch({ type: "SELECT_TOOL", id: t.id });
+                            go("tools");
+                          }}
+                        >
+                          工具 · {t.name}
+                        </ListItem>
+                      ))}
+                      {!w.models.some((x) => x.upstreamAssetIds.includes(activeAsset.id)) &&
+                        !assetTools.length && (
+                          <div className="text-[12px] text-muted-foreground">暂无下游引用</div>
+                        )}
+                    </div>
+                  </div>
+                </TabsContent>
+              </Tabs>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* New / Save as SQL Model Dialog */}
+      <Dialog open={modelDialogOpen} onOpenChange={setModelDialogOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{draftModelFromCurrent ? "保存为 SQL 模型" : "新建 SQL 模型"}</DialogTitle>
+            <DialogDescription>
+              保存为 SQL 模型草稿并加入所选目录；点击「保存并物化」后生成同名数据表。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <div className="space-y-1.5">
+              <Label className="text-[12px]">模型名称（唯一表名）</Label>
+              <Input
+                autoFocus
+                value={draftModelName}
+                placeholder="例如：order_daily_summary"
+                onChange={(e) => setDraftModelName(e.target.value)}
+              />
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label className="text-[12px]">所属目录（可选）</Label>
+                <Pick
+                  label="所属目录"
+                  value={draftModelFolder}
+                  options={folderOptions}
+                  onChange={setDraftModelFolder}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-[12px]">输出方式</Label>
+                <Pick
+                  label="输出方式"
+                  value={draftModelKind}
+                  options={[
+                    ["table", "数据表"],
+                    ["view", "视图"],
+                  ]}
+                  onChange={(v) => setDraftModelKind(v as SqlModel["materialization"])}
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[12px]">业务说明（可选）</Label>
+              <Input
+                value={draftModelDesc}
+                placeholder="说明该模型的统计口径或用途"
+                onChange={(e) => setDraftModelDesc(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setModelDialogOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={handleSaveModelDraft}>保存为草稿模型</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* New Folder Dialog */}
+      <Dialog open={newFolderOpen} onOpenChange={setNewFolderOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>新建目录</DialogTitle>
+            <DialogDescription>用于给 SQL 模型和数据表分组，如「销售分析」「财务报表」；分层不是强制的。</DialogDescription>
+          </DialogHeader>
+          <Input
+            autoFocus
+            value={newFolderName}
+            placeholder="例如：运营分析"
+            onChange={(e) => setNewFolderName(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && handleAddFolder()}
+          />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setNewFolderOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={handleAddFolder}>创建目录</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

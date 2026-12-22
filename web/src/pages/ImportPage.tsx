@@ -17,8 +17,14 @@ export function ImportPage() {
     [headers, fields] = useState<string[]>([]),
     [mode, change] = useState("new"),
     [busy, loading] = useState(false);
+  const destinations = w.connections.filter(
+    (c) => c.role === "destination" && (c.kind === "duckdb" || c.status !== "standby"),
+  );
+  const [selectedDestId, setSelectedDestId] = useState("");
   const dest =
-    w.connections.find((c) => c.isDefaultDestination) ?? w.connections.find((c) => c.role === "destination");
+    destinations.find((c) => c.id === selectedDestId) ??
+    destinations.find((c) => c.isDefaultDestination) ??
+    destinations[0];
   function choose(list: Sheet[], k: string) {
     select(k);
     fields(Array.from(list[+k]?.data[0] ?? [], (x, i) => String(x ?? "col_" + (i + 1)).trim()));
@@ -98,6 +104,7 @@ export function ImportPage() {
     if (mode === "replace" && !confirm("覆盖 " + name + " 的全部本地数据？")) return;
     const a: DataAsset = {
       id: old?.id ?? id(),
+      description: old?.description,
       name,
       schema: dest.schema || "main",
       connectionId: dest.id,
@@ -118,8 +125,11 @@ export function ImportPage() {
   }
   return (
     <>
-      <Head title="导入文件">
-        <Button variant="outline" onClick={() => go("pipelines")}>
+      <Head
+        title="导入文件"
+        description="上传 CSV 或 Excel (.xlsx) 直接写入内置 DuckDB 工作空间（仅在浏览器保存非敏感样本）。"
+      >
+        <Button size="sm" variant="outline" onClick={() => go("pipelines")}>
           返回数据集成
         </Button>
       </Head>
@@ -148,9 +158,9 @@ export function ImportPage() {
         </label>
         {sheets.length > 0 && (
           <>
-            <div className="grid gap-4 sm:grid-cols-3">
-              <label>
-                工作表
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="space-y-1 text-[12px] text-muted-foreground">
+                <span>工作表</span>
                 <Pick
                   label="工作表"
                   value={idx}
@@ -158,12 +168,21 @@ export function ImportPage() {
                   onChange={(k) => choose(sheets, k)}
                 />
               </label>
-              <label>
-                目标表 · {dest?.name}
+              <label className="space-y-1 text-[12px] text-muted-foreground">
+                <span>目标存储介质</span>
+                <Pick
+                  label="目标存储介质"
+                  value={dest?.id ?? ""}
+                  options={destinations.map((d) => [d.id, d.name + (d.isDefaultDestination ? "（默认）" : "")])}
+                  onChange={setSelectedDestId}
+                />
+              </label>
+              <label className="space-y-1 text-[12px] text-muted-foreground">
+                <span>目标表名</span>
                 <Input value={name} onChange={(e) => rename(e.target.value)} />
               </label>
-              <label>
-                写入方式
+              <label className="space-y-1 text-[12px] text-muted-foreground">
+                <span>写入方式</span>
                 <Pick
                   label="写入方式"
                   value={mode}

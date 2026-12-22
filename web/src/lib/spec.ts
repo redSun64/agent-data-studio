@@ -12,7 +12,9 @@ export function toConnectionSpec(conn: Connection): string {
       endpoint: conn.endpointLabel,
       database: conn.database,
       schema: conn.schema,
-      readOnly: conn.readOnly ?? false,
+      readOnly: true,
+      allowDirectQuery: conn.allowDirectQuery,
+      allowSync: conn.allowSync,
       viaJdbcBridge: conn.viaBridge ?? false,
       cdcCapable: conn.cdcSupported,
       secretRef: `vault://workspace/${conn.id}`,
@@ -34,29 +36,34 @@ export function toPipelineSpec(pipeline: Pipeline, sourceName: string, destName:
       source: sourceName,
       destination: destName,
       schedule: pipeline.schedule,
+      replicationUser: pipeline.replicationUser,
       microBatch: pipeline.microBatchLabel,
-      transform: pipeline.transformSnippet ? { engine: "bloblang", script: pipeline.transformSnippet } : undefined,
-      streams: pipeline.streams.filter((s) => s.enabled).map((s) => ({
-        source: `${s.sourceSchema}.${s.sourceTable}`,
-        target: s.targetTable,
-        syncMode: s.syncMode,
-        cursorField: s.cursorField,
-        primaryKey: s.primaryKey,
-        whereClause: s.whereClause || undefined,
-        splitKey: s.splitKey || undefined,
-        schemaEvolution: s.schemaEvolution,
-        deletePolicy: s.deletePolicy,
-        columnMappings: s.columnMappings?.length
-          ? s.columnMappings.map((m) => ({
-              source: `${m.sourceColumn} (${m.sourceType})`,
-              target: `${m.targetColumn} (${m.targetType})`,
-              enabled: m.enabled,
-              transform: m.transform,
-              expression: m.expression || undefined,
-            }))
-          : undefined,
-        masking: s.maskRules.length ? s.maskRules : undefined,
-      })),
+      transform: pipeline.transformSnippet
+        ? { engine: "bloblang", script: pipeline.transformSnippet }
+        : undefined,
+      streams: pipeline.streams
+        .filter((s) => s.enabled)
+        .map((s) => ({
+          source: `${s.sourceSchema}.${s.sourceTable}`,
+          target: s.targetTable,
+          syncMode: s.syncMode,
+          cursorField: s.cursorField,
+          primaryKey: s.primaryKey,
+          whereClause: s.whereClause || undefined,
+          splitKey: s.splitKey || undefined,
+          schemaEvolution: s.schemaEvolution,
+          deletePolicy: s.deletePolicy,
+          columnMappings: s.columnMappings?.length
+            ? s.columnMappings.map((m) => ({
+                source: `${m.sourceColumn} (${m.sourceType})`,
+                target: `${m.targetColumn} (${m.targetType})`,
+                enabled: m.enabled,
+                transform: m.transform,
+                expression: m.expression || undefined,
+              }))
+            : undefined,
+          masking: s.maskRules.length ? s.maskRules : undefined,
+        })),
     },
   });
 }

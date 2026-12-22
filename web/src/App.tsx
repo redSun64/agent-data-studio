@@ -1,10 +1,12 @@
 import { lazy, Suspense } from "react";
-const SqlPage = lazy(() => import("@/pages/SqlPage").then((m) => ({ default: m.SqlPage })));
+const DataStudioPage = lazy(() =>
+  import("@/pages/DataStudioPage").then((m) => ({ default: m.DataStudioPage })),
+);
 const FlowPage = lazy(() => import("@/pages/FlowPage").then((m) => ({ default: m.FlowPage })));
 import { ImportPage } from "@/pages/ImportPage";
 const OpsPage = lazy(() => import("@/pages/OpsPage").then((m) => ({ default: m.OpsPage })));
 import { SettingsPage } from "@/pages/OverviewPage";
-import { Settings, Workflow, SquareTerminal, Clock, ChevronDown } from "lucide-react";
+import { Settings, Workflow, Clock, ChevronDown } from "lucide-react";
 import { Component, useEffect, useState, type ReactNode } from "react";
 import {
   Activity,
@@ -42,6 +44,7 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar";
 import { Toaster } from "@/components/ui/sonner";
+import { AppearanceMenu } from "@/components/appearance-menu";
 import { ChangeRequestsDrawer } from "@/components/change-requests-drawer";
 const PipelineWizard = lazy(() =>
   import("@/components/pipeline-wizard").then((m) => ({ default: m.PipelineWizard })),
@@ -51,7 +54,6 @@ const AgentControlPage = lazy(() =>
   import("@/pages/AgentControlPage").then((m) => ({ default: m.AgentControlPage })),
 );
 const AppsPage = lazy(() => import("@/pages/AppsPage").then((m) => ({ default: m.AppsPage })));
-const AssetsPage = lazy(() => import("@/pages/AssetsPage").then((m) => ({ default: m.AssetsPage })));
 const ConnectionsPage = lazy(() =>
   import("@/pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })),
 );
@@ -75,16 +77,13 @@ const TOP_ITEM: NavItem = { id: "overview", title: "工作台", icon: LayoutDash
 const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   {
     label: "数据管理",
-    items: [
-      { id: "connections", title: "数据源", icon: Database },
-      { id: "assets", title: "数据资产", icon: Layers },
-    ],
+    items: [{ id: "connections", title: "数据源", icon: Database }],
   },
   {
     label: "数据开发",
     items: [
+      { id: "sql", title: "资产与 SQL", icon: Layers },
       { id: "pipelines", title: "数据集成", icon: GitBranch },
-      { id: "sql", title: "SQL 开发", icon: SquareTerminal },
       { id: "flows", title: "工作流", icon: Workflow },
     ],
   },
@@ -165,7 +164,7 @@ function StudioShell() {
       case "overview":
         return <OverviewPage />;
       case "sql":
-        return <SqlPage />;
+        return <DataStudioPage defaultTab="sql" />;
       case "flows":
         return <FlowPage />;
       case "runs":
@@ -180,7 +179,7 @@ function StudioShell() {
       case "pipelines":
         return <PipelinesPage onOpenWizard={openWizard} />;
       case "assets":
-        return <AssetsPage />;
+        return <DataStudioPage defaultTab="overview" />;
       case "tools":
         return <ToolsPage />;
       case "apps":
@@ -205,8 +204,8 @@ function StudioShell() {
               <Database className="h-3.5 w-3.5" />
             </div>
             <div className="min-w-0 group-data-[collapsible=icon]:hidden">
-              <div className="truncate text-xs font-semibold tracking-tight">Agent Data Studio</div>
-              <div className="text-3xs text-muted-foreground">数据与 MCP 工作台</div>
+              <div className="truncate text-[13px] font-semibold tracking-[-0.01em]">Agent Data Studio</div>
+              <div className="text-[12px] text-muted-foreground">数据与 MCP 工作台</div>
             </div>
           </div>
 
@@ -218,12 +217,12 @@ function StudioShell() {
                 toast.info("已切换工作空间");
               }}
             >
-              <SelectTrigger className="h-8 text-2xs">
+              <SelectTrigger className="h-8 w-full text-[12px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {state.workspaces.map((ws) => (
-                  <SelectItem key={ws.id} value={ws.id} className="text-2xs">
+                  <SelectItem key={ws.id} value={ws.id} className="text-[12px]">
                     {ws.name}
                   </SelectItem>
                 ))}
@@ -240,6 +239,7 @@ function StudioShell() {
                   <SidebarMenuButton
                     isActive={state.activePage === TOP_ITEM.id}
                     tooltip={TOP_ITEM.title}
+                    className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
                     onClick={() => dispatch({ type: "SET_PAGE", page: TOP_ITEM.id })}
                   >
                     <TOP_ITEM.icon className="h-4 w-4" />
@@ -252,7 +252,7 @@ function StudioShell() {
 
           {NAV_GROUPS.map((group) => (
             <SidebarGroup key={group.label} className="py-0">
-              <SidebarGroupLabel className="text-3xs font-medium text-muted-foreground/80">
+              <SidebarGroupLabel className="text-[11.5px] leading-[16px] font-medium tracking-[0.04em] text-muted-foreground">
                 <button
                   className="flex w-full justify-between items-center"
                   onClick={() =>
@@ -274,13 +274,15 @@ function StudioShell() {
                       const Icon = item.icon;
                       const active =
                         state.activePage === item.id ||
-                        (state.activePage === "import" && item.id === "pipelines");
+                        (state.activePage === "import" && item.id === "pipelines") ||
+                        (state.activePage === "assets" && item.id === "sql");
                       const dlqTotal = workspace.dlqRecords.length;
                       return (
                         <SidebarMenuItem key={item.id}>
                           <SidebarMenuButton
                             isActive={active}
                             tooltip={item.hint ? `${item.title} · ${item.hint}` : item.title}
+                            className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
                             onClick={() => dispatch({ type: "SET_PAGE", page: item.id })}
                           >
                             <Icon className="h-4 w-4" />
@@ -316,6 +318,7 @@ function StudioShell() {
             <SidebarMenuItem>
               <SidebarMenuButton
                 isActive={state.activePage === "agent"}
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
                 onClick={() => dispatch({ type: "SET_PAGE", page: "agent" })}
               >
                 <Bot />
@@ -325,6 +328,7 @@ function StudioShell() {
             <SidebarMenuItem>
               <SidebarMenuButton
                 isActive={["settings", "logs", "yaml"].includes(state.activePage)}
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
                 onClick={() => dispatch({ type: "SET_PAGE", page: "settings" })}
               >
                 <Settings />
@@ -335,11 +339,14 @@ function StudioShell() {
         </SidebarFooter>
       </Sidebar>
 
-      <SidebarInset>
+      <SidebarInset className="min-w-0">
         <header className="sticky top-0 z-20 flex h-12 items-center justify-between gap-3 border-b bg-background/95 px-4 backdrop-blur supports-[backdrop-filter]:bg-background/80">
           <div className="flex items-center gap-2.5 min-w-0">
             <SidebarTrigger />
-            <span className="text-xs text-muted-foreground truncate">{workspace.slug} · 本地原型</span>
+            <span className="truncate text-[12.5px] leading-[18px] text-muted-foreground">
+              <span className="font-mono text-foreground/85 tabular-nums">{workspace.slug}</span>
+              <span> · 本地原型</span>
+            </span>
             <Badge variant="outline" className="hidden sm:inline-flex font-mono text-3xs">
               {workspace.autonomyPolicy === "review_required"
                 ? "草稿待审"
@@ -353,7 +360,7 @@ function StudioShell() {
             <Button
               variant={pendingCrCount > 0 ? "default" : "outline"}
               size="sm"
-              className="h-7 gap-1.5 text-2xs"
+              className="h-7 gap-1.5 text-[12.5px] tabular-nums"
               onClick={() => dispatch({ type: "SET_CHANGE_DRAWER", open: true })}
             >
               <Bot className="h-3.5 w-3.5" />
@@ -364,6 +371,8 @@ function StudioShell() {
                 </span>
               )}
             </Button>
+
+            <AppearanceMenu />
 
             <Button
               variant="ghost"
@@ -396,8 +405,8 @@ function StudioShell() {
           </div>
         </header>
 
-        <main className="flex-1 p-5 lg:p-6">
-          <div className="mx-auto max-w-[1380px]">
+        <main className="min-w-0 flex-1 p-5 lg:p-6">
+          <div className="mx-auto max-w-[1440px]">
             <PageErrorBoundary
               resetKey={`${workspace.id}:${state.activePage}`}
               onReset={() => {

@@ -8,7 +8,7 @@ interface CodeEditorProps {
   onReady?: (insert: (text: string) => void) => void;
   value: string;
   onChange?: (val: string) => void;
-  language?: "sql" | "yaml" | "json" | "plaintext";
+  language?: "sql" | "yaml" | "json" | "html" | "plaintext";
   height?: string | number;
   readOnly?: boolean;
   wordWrap?: "on" | "off";

@@ -28,6 +28,6 @@ pnpm dev --host 127.0.0.1 --port 5178
 ## 目标架构（后端待实现）
 
 - **通用 ETL/CDC**：参考工业级标准抽象（Source / Destination / Sync Mode / State / DLQ / Schema Evolution）。
-- **零依赖开箱 + 可扩展**：默认 L0（SQLite 控制面 + DuckDB/Parquet 数据面），可平滑演进到 L1（PG + RustFS）与 L2（ClickHouse / Iceberg）。
+- **零依赖开箱 + 配置化扩展**：默认内置本地 SQLite 控制面 + DuckDB / Parquet 数据介质，无需 S3 即可单机启动；可按需配置外部控制面（PG）与外部存储介质（RustFS / S3 Parquet、ClickHouse、PostgreSQL 等）。
 - **支持零 ETL 直连**：可只做参数化 SQL / HTTP 自定义 MCP 工具，不做任何同步管道。
 - **Agent-First**：UI 与 Agent（Control MCP）操作同一份声明式 YAML/JSON Spec；默认「草稿待审」，支持按工作空间配置自主权策略。

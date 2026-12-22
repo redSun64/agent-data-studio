@@ -14,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   TableProperties,
   Terminal,
   Trash2,
@@ -54,6 +55,14 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { BackfillDialog } from "@/components/backfill-dialog";
 import { CodeEditor } from "@/components/code-editor";
@@ -95,10 +104,34 @@ export function PipelinesPage({
   const { state, workspace, dispatch } = useStudio();
   const [detailTab, setDetailTab] = useState("overview");
   const [editMode, setEditMode] = useState<"wizard" | "yaml">("wizard");
+  const [pipelineSearch, setPipelineSearch] = useState("");
+  const [modeFilter, setModeFilter] = useState("all");
   const [runStatusFilter, setRunStatusFilter] = useState("all");
   const [runTriggerFilter, setRunTriggerFilter] = useState("all");
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [backfillOpen, setBackfillOpen] = useState(false);
+
+  const visiblePipelines = workspace.pipelines.filter((p) => {
+    if (modeFilter !== "all") {
+      if (modeFilter === "cdc" && p.modeSummary !== "cdc") return false;
+      if (modeFilter === "incremental" && !p.modeSummary.startsWith("incremental")) return false;
+      if (modeFilter === "full" && !p.modeSummary.startsWith("full")) return false;
+    }
+    const q = pipelineSearch.trim().toLowerCase();
+    if (!q) return true;
+    return [
+      p.name,
+      p.description,
+      connById(p.sourceId)?.name,
+      ...p.streams.map((s) => `${s.sourceTable} ${s.targetTable}`),
+    ]
+      .join(" ")
+      .toLowerCase()
+      .includes(q);
+  });
+  const runningCount = workspace.pipelines.filter((p) => p.status === "running").length;
+  const totalSynced24h = workspace.pipelines.reduce((sum, p) => sum + p.rowsSynced24h, 0);
+  const maxLag = workspace.pipelines.reduce((m, p) => Math.max(m, p.maxLagSeconds), 0);
 
   const activePipeline =
     workspace.pipelines.find((p) => p.id === state.selectedPipelineId) || null;
@@ -191,26 +224,27 @@ export function PipelinesPage({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <PageHeader
         title="数据集成"
-        description="数据库同步使用模拟样本，文件导入保存在本机。"
+        description="配置外部数据源到内置 DuckDB 的同步任务。数据库同步使用模拟样本，文件导入保存在本机。"
         actions={
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="sm" className="gap-1.5">
-                <Plus className="h-3.5 w-3.5" /> 新建管道
-                <ChevronDown className="h-3.5 w-3.5 opacity-80" />
+              <Button size="sm">
+                <Plus />
+                新建管道
+                <ChevronDown className="opacity-80" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
-              <DropdownMenuItem onClick={() => onOpenWizard("cdc_database")} className="gap-2 text-xs">
+              <DropdownMenuItem onClick={() => onOpenWizard("cdc_database")} className="gap-2 text-[13px]">
                 <GitBranch className="h-3.5 w-3.5" /> 整库实时 CDC
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => onOpenWizard("single_table_batch")} className="gap-2 text-xs">
+              <DropdownMenuItem onClick={() => onOpenWizard("single_table_batch")} className="gap-2 text-[13px]">
                 <TableProperties className="h-3.5 w-3.5" /> 单表离线 / 增量
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => onOpenWizard("file_import")} className="gap-2 text-xs">
+              <DropdownMenuItem onClick={() => onOpenWizard("file_import")} className="gap-2 text-[13px]">
                 <FileSpreadsheet className="h-3.5 w-3.5" /> 文件导入 (CSV/Excel)
               </DropdownMenuItem>
             </DropdownMenuContent>
@@ -220,11 +254,14 @@ export function PipelinesPage({
 
       {workspace.pipelines.length === 0 ? (
         <Card className="border-dashed">
-          <CardContent className="py-12 text-center space-y-3">
-            <div className="text-sm font-medium">当前空间无同步管道（零 ETL 直连模式）</div>
-            <div className="flex justify-center gap-2">
+          <CardContent className="space-y-3 py-12 text-center">
+            <div className="text-[14px] font-medium">当前空间无同步管道（零 ETL 直连模式）</div>
+            <p className="text-[12px] text-muted-foreground">
+              可直接基于只读数据源创建 MCP 工具，或按需新建同步任务入库 DuckDB。
+            </p>
+            <div className="flex justify-center gap-2 pt-1">
               <Button variant="outline" size="sm" onClick={() => dispatch({ type: "SET_PAGE", page: "tools" })}>
-                直接创建直连工具
+                创建直连工具
               </Button>
               <Button size="sm" onClick={() => onOpenWizard("cdc_database")}>
                 新建管道
@@ -234,101 +271,187 @@ export function PipelinesPage({
         </Card>
       ) : (
         <div className="space-y-3">
-          {workspace.pipelines.map((p) => {
-            const src = connById(p.sourceId);
-            const dst = connById(p.destinationId);
-            const scenario = p.scenario || (p.modeSummary === "cdc" ? "cdc_database" : "single_table_batch");
-            return (
-              <Card
-                key={p.id}
-                className="cursor-pointer transition-colors hover:bg-muted/25"
-                onClick={() => {
-                  dispatch({ type: "SELECT_PIPELINE", id: p.id });
-                  setDetailTab("runs");
-                }}
+          {/* Compact Operational Summary */}
+          <div className="grid grid-cols-2 divide-y overflow-hidden rounded-xl border bg-card sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">运行中 / 总任务</div>
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
+                {runningCount} <span className="text-[12px] font-normal text-muted-foreground">/ {workspace.pipelines.length}</span>
+              </div>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">24h 同步行数</div>
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
+                {totalSynced24h.toLocaleString()}
+              </div>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">最大延迟</div>
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">{maxLag}s</div>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">待处理 DLQ</div>
+              <div
+                className={`mt-0.5 text-[15px] font-semibold tabular-nums ${
+                  workspace.dlqRecords.length > 0 ? "text-amber-600 dark:text-amber-400" : ""
+                }`}
               >
-                <CardContent className="p-4">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-sm font-semibold">{p.name}</span>
-                        <StatusDot status={p.status} />
+                {workspace.dlqRecords.length}
+              </div>
+            </div>
+          </div>
+
+          {/* Unified Filter & Table Shell */}
+          <div className="min-w-0 overflow-hidden rounded-xl border bg-card">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    className="w-60 pl-8"
+                    placeholder="搜索任务名、源表或目标表"
+                    value={pipelineSearch}
+                    onChange={(e) => setPipelineSearch(e.target.value)}
+                  />
+                </div>
+                <Select value={modeFilter} onValueChange={setModeFilter}>
+                  <SelectTrigger className="w-32">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部模式</SelectItem>
+                    <SelectItem value="cdc">CDC 实时</SelectItem>
+                    <SelectItem value="incremental">增量同步</SelectItem>
+                    <SelectItem value="full">全量同步</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <span className="text-[12px] text-muted-foreground tabular-nums">
+                {visiblePipelines.length} 条同步任务
+              </span>
+            </div>
+
+            <div className="w-full overflow-x-auto">
+            <Table>
+              <TableHeader className="bg-muted/30">
+                <TableRow className="hover:bg-muted/30">
+                  <TableHead>任务名称</TableHead>
+                  <TableHead>同步链路</TableHead>
+                  <TableHead>模式</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead className="text-right">24h 同步</TableHead>
+                  <TableHead className="text-right">延迟</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {visiblePipelines.map((p) => {
+                  const src = connById(p.sourceId);
+                  const dst = connById(p.destinationId);
+                  const scenario = p.scenario || (p.modeSummary === "cdc" ? "cdc_database" : "single_table_batch");
+                  return (
+                    <TableRow
+                      key={p.id}
+                      className="cursor-pointer"
+                      onClick={() => {
+                        dispatch({ type: "SELECT_PIPELINE", id: p.id });
+                        setDetailTab("runs");
+                      }}
+                    >
+                      <TableCell>
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-foreground">{p.name}</span>
+                            {p.createdBy === "agent" && (
+                              <Badge variant="secondary" className="gap-1 font-normal">
+                                <Bot className="h-3 w-3" /> Agent
+                              </Badge>
+                            )}
+                            {p.dlqCount > 0 && (
+                              <Badge
+                                variant="outline"
+                                className="gap-1 border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                              >
+                                <AlertTriangle className="h-3 w-3" /> DLQ {p.dlqCount}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="text-[12px] text-muted-foreground">
+                            {SCENARIO_LABEL[scenario]} · {p.streams.length} 张表 · {p.schedule}
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="inline-flex items-center gap-2 rounded-lg border bg-muted/25 px-2.5 py-1 text-[12px]">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                            {src && <DbIcon kind={src.kind} size="xs" />}
+                            {src?.name}
+                          </span>
+                          <ArrowRight className="h-3 w-3 text-muted-foreground" />
+                          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                            {dst && <DbIcon kind={dst.kind} size="xs" />}
+                            {dst?.name}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
                         <SyncModeBadge mode={p.modeSummary} />
-                        <Badge variant="outline" className="text-3xs font-normal">
-                          {SCENARIO_LABEL[scenario]}
-                        </Badge>
-                        {p.createdBy === "agent" && (
-                          <Badge variant="secondary" className="gap-1 text-3xs font-normal">
-                            <Bot className="h-3 w-3" /> Agent
-                          </Badge>
-                        )}
-                        {p.dlqCount > 0 && (
-                          <Badge variant="outline" className="gap-1 border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-3xs">
-                            <AlertTriangle className="h-3 w-3" /> DLQ {p.dlqCount}
-                          </Badge>
-                        )}
-                      </div>
+                      </TableCell>
+                      <TableCell>
+                        <StatusDot status={p.status} />
+                      </TableCell>
+                      <TableCell className="text-right text-[12px] font-medium tabular-nums">
+                        {p.rowsSynced24h.toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-right text-[12px] text-muted-foreground tabular-nums">
+                        {p.maxLagSeconds}s
+                      </TableCell>
+                      <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            onClick={() => {
+                              dispatch({ type: "SELECT_PIPELINE", id: p.id });
+                              setDetailTab("runs");
+                            }}
+                          >
+                            详情
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => {
+                              dispatch({ type: "RUN_PIPELINE_SYNC", id: p.id });
+                              toast.success(`已触发 ${p.name} 同步实例`);
+                            }}
+                          >
+                            <RefreshCw />
+                            同步
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => dispatch({ type: "TOGGLE_PIPELINE_STATUS", id: p.id })}
+                          >
+                            {p.status === "paused" ? <Play /> : <Pause />}
+                            {p.status === "paused" ? "恢复" : "暂停"}
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+            </div>
 
-                      <div className="flex flex-wrap items-center gap-2 text-2xs">
-                        <span className="inline-flex items-center gap-1.5 font-mono text-foreground">
-                          {src && <DbIcon kind={src.kind} size="xs" />}
-                          {src?.name}
-                        </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-3xs text-muted-foreground">
-                          {p.microBatchLabel}
-                        </span>
-                        <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span className="inline-flex items-center gap-1.5 font-mono text-foreground">
-                          {dst && <DbIcon kind={dst.kind} size="xs" />}
-                          {dst?.name}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-col items-end gap-2">
-                      <div className="flex items-center gap-4 text-right tabular-nums">
-                        <div>
-                          <div className="text-3xs text-muted-foreground">24h 同步</div>
-                          <div className="font-mono text-xs font-medium">{p.rowsSynced24h.toLocaleString()}</div>
-                        </div>
-                        <div>
-                          <div className="text-3xs text-muted-foreground">延迟</div>
-                          <div className="font-mono text-xs font-medium">{p.maxLagSeconds}s</div>
-                        </div>
-                        <div>
-                          <div className="text-3xs text-muted-foreground">表数</div>
-                          <div className="font-mono text-xs font-medium">{p.streams.length}</div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="h-7 gap-1 text-2xs"
-                          onClick={() => {
-                            dispatch({ type: "RUN_PIPELINE_SYNC", id: p.id });
-                            toast.success(`已触发 ${p.name} 同步实例`);
-                          }}
-                        >
-                          <RefreshCw className="h-3 w-3" /> 立即同步
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 gap-1 text-2xs"
-                          onClick={() => dispatch({ type: "TOGGLE_PIPELINE_STATUS", id: p.id })}
-                        >
-                          {p.status === "paused" ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-                          {p.status === "paused" ? "恢复" : "暂停"}
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                </CardContent>
-              </Card>
-            );
-          })}
+            {!visiblePipelines.length && (
+              <div className="p-10 text-center text-[13px] text-muted-foreground">
+                暂无匹配的同步任务
+              </div>
+            )}
+          </div>
         </div>
       )}
 

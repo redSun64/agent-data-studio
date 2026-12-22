@@ -29,15 +29,17 @@ export function Pick({
   options,
   onChange,
   label,
+  className,
 }: {
   value: string;
   options: string[][];
   onChange: (v: string) => void;
   label: string;
+  className?: string;
 }) {
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger aria-label={label} className="w-full min-w-0 text-xs">
+      <SelectTrigger aria-label={label} className={className ?? "w-full min-w-0 text-[13px]"}>
         <SelectValue placeholder={label} />
       </SelectTrigger>
       <SelectContent>
@@ -50,23 +52,37 @@ export function Pick({
     </Select>
   );
 }
-export function Head({ title, children }: { title: string; children?: ReactNode }) {
+export function Head({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: string;
+  children?: ReactNode;
+}) {
   return (
-    <div className="flex items-center gap-2 flex-wrap mb-5">
-      <h1 className="text-xl font-semibold mr-auto">{title}</h1>
-      {children}
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b pb-3.5">
+      <div className="min-w-0 space-y-0.5">
+        <h1 className="text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-foreground">
+          {title}
+        </h1>
+        {description ? <p className="text-[13px] leading-[20px] font-normal text-muted-foreground">{description}</p> : null}
+      </div>
+      {children ? <div className="flex flex-wrap items-center gap-2">{children}</div> : null}
     </div>
   );
 }
 export function Grid({ columns, rows }: { columns: DataAsset["columns"]; rows: DataAsset["sampleRows"] }) {
   return (
-    <div className="max-h-80 overflow-auto rounded-lg border">
+    <div className="max-h-80 overflow-auto rounded-lg border bg-card">
       <Table>
         <TableHeader>
-          <TableRow className="bg-muted/50">
+          <TableRow className="bg-muted/40 hover:bg-muted/40">
             {columns.map((c) => (
               <TableHead key={c.name}>
-                {c.name} <span className="text-muted-foreground text-3xs">{c.type}</span>
+                <span className="text-foreground">{c.name}</span>{" "}
+                <span className="ml-1 font-mono text-[11.5px] font-normal text-muted-foreground">{c.type}</span>
               </TableHead>
             ))}
           </TableRow>
@@ -75,15 +91,19 @@ export function Grid({ columns, rows }: { columns: DataAsset["columns"]; rows: D
           {rows.slice(0, 100).map((r, i) => (
             <TableRow key={i}>
               {columns.map((c) => (
-                <TableCell key={c.name} className="max-w-64 truncate">
-                  {String(r[c.name] ?? "NULL")}
+                <TableCell key={c.name} className="max-w-64 truncate tabular-nums">
+                  {r[c.name] == null ? (
+                    <span className="text-muted-foreground italic">NULL</span>
+                  ) : (
+                    String(r[c.name])
+                  )}
                 </TableCell>
               ))}
             </TableRow>
           ))}
         </TableBody>
       </Table>
-      <p className="sub px-3 py-2">
+      <p className="border-t bg-muted/20 px-3.5 py-2 text-[12px] text-muted-foreground tabular-nums">
         {rows.length} 行样本{rows.length > 100 ? " · 展示前 100 行" : ""}
       </p>
     </div>
@@ -93,16 +113,20 @@ export function ListItem({
   active,
   children,
   onClick,
+  className,
 }: {
   active?: boolean;
   children: ReactNode;
   onClick: () => void;
+  className?: string;
 }) {
   return (
     <Button
       size="sm"
       variant={active ? "secondary" : "ghost"}
-      className="w-full justify-start font-normal min-w-0"
+      className={
+        "w-full justify-start font-normal min-w-0 h-8 px-2.5 text-[13px] " + (className ?? "")
+      }
       onClick={onClick}
     >
       {typeof children === "string" ? (

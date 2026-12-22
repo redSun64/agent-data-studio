@@ -1,364 +1,797 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
-  AppWindow,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   History,
   KeyRound,
-  Package,
   Plus,
+  Radio,
   Rocket,
   RotateCcw,
+  Search,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { DbIcon } from "@/components/db-icon";
 import { CopyButton, PageHeader, SourceModeBadge } from "@/components/studio-bits";
 import { PREBUILT_TOOL_OPTIONS } from "@/data/seed";
 import { useStudio } from "@/lib/store";
+import { cn } from "@/lib/utils";
+import type { ConnectorKind, EndpointDef } from "@/types/studio";
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.success(`已复制${label}`);
+  } catch {
+    toast.error("无法访问剪贴板，请手动复制");
+  }
+}
 
 export function EndpointsPage() {
   const { state, workspace, dispatch } = useStudio();
+  const [activeId, setActiveId] = useState<string>(workspace.endpoints[0]?.id ?? "");
+  const [toolSearch, setToolSearch] = useState("");
+  const [openGroups, setOpenGroups] = useState<string[]>(() => [
+    ...workspace.connections.map((c) => `custom:${c.id}`),
+    "prebuilt:mysql",
+    "prebuilt:duckdb",
+    "prebuilt:postgres",
+  ]);
+  const [clientTab, setClientTab] = useState<"cursor" | "claude" | "adk" | "langgraph">("cursor");
   const [releaseNote, setReleaseNote] = useState("同步最新草稿工具、预置工具包与 MCP App 资源");
-  const [tokenLabel, setTokenLabel] = useState("demo-dev");
+  const [tokenLabel, setTokenLabel] = useState("default-client");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newSlug, setNewSlug] = useState("");
+  const [newName, setNewName] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+
+  const ep =
+    workspace.endpoints.find((e) => e.id === activeId) ?? workspace.endpoints[0] ?? null;
 
   const draftOrModCount = workspace.tools.filter(
     (t) => t.status !== "published" && workspace.endpoints.some((e) => e.toolIds.includes(t.id)),
   ).length;
 
+  const toggleGroup = (key: string) => {
+    setOpenGroups((prev) => (prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]));
+  };
+
+  // Group custom tools by datasource connection (database-mcp-studio group pattern)
+  const customToolGroups = useMemo(() => {
+    const q = toolSearch.trim().toLowerCase();
+    const map = new Map<
+      string,
+      { key: string; name: string; kind: ConnectorKind; role: "source" | "destination"; tools: typeof workspace.tools }
+    >();
+    for (const t of workspace.tools) {
+      if (q && !`${t.name} ${t.description} ${t.sourceMode}`.toLowerCase().includes(q)) continue;
+      const conn = workspace.connections.find((c) => c.id === t.connectionId);
+      const gid = conn?.id ?? "unknown";
+      const existing = map.get(gid) ?? {
+        key: `custom:${gid}`,
+        name: conn?.name ?? "未绑定数据源",
+        kind: (conn?.kind ?? "duckdb") as ConnectorKind,
+        role: conn?.role ?? "destination",
+        tools: [],
+      };
+      existing.tools.push(t);
+      map.set(gid, existing);
+    }
+    return [...map.values()];
+  }, [workspace.tools, workspace.connections, toolSearch]);
+
+  // Group prebuilt tools by sourceKind
+  const prebuiltGroups = useMemo(() => {
+    const q = toolSearch.trim().toLowerCase();
+    const map = new Map<ConnectorKind, typeof PREBUILT_TOOL_OPTIONS>();
+    for (const pt of PREBUILT_TOOL_OPTIONS) {
+      if (q && !`${pt.name} ${pt.description} ${pt.sourceKind}`.toLowerCase().includes(q)) continue;
+      const list = map.get(pt.sourceKind) ?? [];
+      list.push(pt);
+      map.set(pt.sourceKind, list);
+    }
+    return [...map.entries()];
+  }, [toolSearch]);
+
+  const handleCreateEndpoint = () => {
+    const slug = newSlug.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-_]{0,62}$/.test(slug)) {
+      toast.error("标识仅支持小写字母、数字、下划线和短横线");
+      return;
+    }
+    if (workspace.endpoints.some((e) => e.slug === slug)) {
+      toast.error(`端点标识「${slug}」已存在`);
+      return;
+    }
+    const created: EndpointDef = {
+      id: `ep-${Date.now()}`,
+      slug,
+      name: newName.trim() || slug,
+      description: newDesc.trim() || "按工具组白名单暴露给 Agent 的 MCP 端点",
+      authMode: "token",
+      toolIds: [],
+      prebuiltToolKeys: [],
+      appIds: [],
+      tokens: [],
+      callsToday: 0,
+      avgLatencyMs: 0,
+      publishedVersion: "未发布",
+    };
+    dispatch({ type: "UPSERT_ENDPOINT", endpoint: created });
+    setActiveId(created.id);
+    setNewSlug("");
+    setNewName("");
+    setNewDesc("");
+    setCreateOpen(false);
+    toast.success(`已新建端点「${created.name}」`);
+  };
+
+  const url = ep ? `http://studio.example.com:8080/mcp/${workspace.slug}/${ep.slug}` : "";
+  const epName = ep ? `${workspace.slug}-${ep.slug}` : "";
+  const totalToolCount = ep ? ep.toolIds.length + ep.prebuiltToolKeys.length : 0;
+  const estTokens = totalToolCount * 145;
+
+  const clientSnippets: Record<typeof clientTab, string> = ep
+    ? {
+        cursor: JSON.stringify(
+          {
+            mcpServers: {
+              [epName]:
+                ep.authMode === "token"
+                  ? { url, headers: { Authorization: "Bearer <YOUR_ENDPOINT_TOKEN>" } }
+                  : { url },
+            },
+          },
+          null,
+          2,
+        ),
+        claude: JSON.stringify(
+          {
+            mcpServers: {
+              [epName]: {
+                command: "npx",
+                args:
+                  ep.authMode === "token"
+                    ? ["-y", "mcp-remote", url, "--header", "Authorization: Bearer <YOUR_ENDPOINT_TOKEN>"]
+                    : ["-y", "mcp-remote", url],
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        adk: `from toolbox_core import ToolboxSyncClient\n\nwith ToolboxSyncClient("http://studio.example.com:8080/mcp/${workspace.slug}") as client:\n    tools = client.load_toolset("${ep.slug}")\n    print(f"Loaded {len(tools)} tools")`,
+        langgraph: `from langchain_mcp_adapters.client import MultiServerMCPClient\n\nclient = MultiServerMCPClient({\n    "${epName}": {\n        "url": "${url}",\n        "transport": "streamable_http",\n    }\n})\ntools = await client.get_tools()`,
+      }
+    : { cursor: "", claude: "", adk: "", langgraph: "" };
+
   return (
-    <div className="space-y-6">
-      <PageHeader title="MCP 端点与发布快照" description="勾选端点可用的工具与视图，再发布本地快照。" />
+    <>
+      <PageHeader
+        title="MCP 端点与发布快照"
+        description="参考 database-mcp-studio 端点分组模式：按场景拆分多个端点，独立配置鉴权、按数据源分组授权工具与发布快照。"
+        actions={
+          <Button size="sm" onClick={() => setCreateOpen(true)}>
+            <Plus />
+            新建端点
+          </Button>
+        }
+      />
 
       {state.focus && workspace.tools.some((t) => t.id === state.focus) && (
-        <div className="line">
-          <strong>{workspace.tools.find((t) => t.id === state.focus)?.name}</strong>
-          {workspace.endpoints.map((ep) => (
-            <Button
-              key={ep.id}
-              size="sm"
-              variant="outline"
-              disabled={ep.toolIds.includes(state.focus!)}
-              onClick={() =>
-                dispatch({ type: "TOGGLE_ENDPOINT_TOOL", endpointId: ep.id, toolId: state.focus! })
-              }
-            >
-              {ep.toolIds.includes(state.focus!) ? "已加入 " : "加入 "}
-              {ep.name}
-            </Button>
-          ))}
-        </div>
-      )}
-      <div className="grid gap-4 lg:grid-cols-3">
-        <div className="lg:col-span-2 space-y-4">
-          {workspace.endpoints.map((ep) => {
-            const url = `http://studio.example.com:8080/mcp/${workspace.slug}/${ep.slug}`;
-            const mcpJson = JSON.stringify(
-              {
-                mcpServers: {
-                  [ep.slug]:
-                    ep.authMode === "token"
-                      ? { url, headers: { Authorization: "Bearer <ENDPOINT_TOKEN>" } }
-                      : { url },
-                },
-              },
-              null,
-              2,
-            );
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border bg-muted/25 px-3.5 py-2 text-[12px]">
+          <span className="font-medium">
+            快速授权：{workspace.tools.find((t) => t.id === state.focus)?.name}
+          </span>
+          {workspace.endpoints.map((item) => {
+            const added = item.toolIds.includes(state.focus!);
             return (
-              <Card key={ep.id}>
-                <CardHeader className="pb-3">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="space-y-1">
-                      <CardTitle className="flex flex-wrap items-center gap-2 text-sm">
-                        {ep.name}
-                        <Badge variant="outline" className="font-mono text-3xs">
-                          {ep.publishedVersion}
-                        </Badge>
-                        <Select
-                          value={ep.authMode}
-                          onValueChange={(v) => {
-                            dispatch({
-                              type: "SET_ENDPOINT_AUTH",
-                              endpointId: ep.id,
-                              authMode: v as "token" | "none",
-                            });
-                            toast.info(
-                              `端点鉴权已切换为：${v === "token" ? "Bearer Token" : "无鉴权 (none)"}`,
-                            );
-                          }}
-                        >
-                          <SelectTrigger className="h-6 w-[132px] text-3xs">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="token" className="text-2xs">
-                              Bearer Token
-                            </SelectItem>
-                            <SelectItem value="none" className="text-2xs">
-                              无鉴权 (none)
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </CardTitle>
-                      <CardDescription className="text-2xs">{ep.description}</CardDescription>
-                    </div>
-                    <div className="text-right font-mono text-3xs text-muted-foreground tabular-nums">
-                      {ep.callsToday} 次/今日 · {ep.avgLatencyMs} ms
-                    </div>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-5">
-                  <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 px-3 py-2">
-                    <code className="flex-1 truncate font-mono text-xs">{url}</code>
-                    <CopyButton text={url} label="复制 URL" size="xs" />
-                    <CopyButton text={mcpJson} label="复制 mcp.json" size="xs" />
-                  </div>
-
-                  {ep.authMode === "none" && (
-                    <div className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-2xs text-amber-700 dark:text-amber-300">
-                      <ShieldAlert className="h-4 w-4 shrink-0" />
-                      当前为无鉴权模式（none），请仅在受信任内网/VPC 边界内使用。
-                    </div>
-                  )}
-
-                  {/* 1. Custom Tools */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-2xs font-medium">
-                      <span>1. 自定义工具白名单（含直连零 ETL 与分析库）</span>
-                      <span className="text-3xs text-muted-foreground tabular-nums">
-                        {ep.toolIds.length} / {workspace.tools.length}
-                      </span>
-                    </div>
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {workspace.tools.map((t) => {
-                        const checked = ep.toolIds.includes(t.id);
-                        return (
-                          <label
-                            key={t.id}
-                            className="flex cursor-pointer items-center gap-2.5 rounded-md border p-2.5 hover:bg-muted/35"
-                          >
-                            <Checkbox
-                              checked={checked}
-                              onCheckedChange={() =>
-                                dispatch({ type: "TOGGLE_ENDPOINT_TOOL", endpointId: ep.id, toolId: t.id })
-                              }
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-mono text-2xs font-medium">{t.name}</div>
-                              <div className="mt-0.5">
-                                <SourceModeBadge mode={t.sourceMode} />
-                              </div>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* 2. Built-in Prebuilt Tools */}
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-1.5 text-2xs font-medium">
-                      <Package className="h-3.5 w-3.5 text-muted-foreground" />
-                      2. 内置预置工具包（开箱即用的只读元数据/SQL 工具）
-                    </div>
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {PREBUILT_TOOL_OPTIONS.map((pt) => {
-                        const checked = ep.prebuiltToolKeys.includes(pt.key);
-                        return (
-                          <label
-                            key={pt.key}
-                            className="flex cursor-pointer items-start gap-2.5 rounded-md border p-2.5 hover:bg-muted/35"
-                          >
-                            <Checkbox
-                              className="mt-0.5"
-                              checked={checked}
-                              onCheckedChange={() =>
-                                dispatch({ type: "TOGGLE_ENDPOINT_PREBUILT", endpointId: ep.id, key: pt.key })
-                              }
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate font-mono text-2xs font-medium">{pt.name}</span>
-                                <Badge variant="outline" className="text-3xs font-normal uppercase">
-                                  {pt.sourceKind}
-                                </Badge>
-                              </div>
-                              <div className="mt-0.5 text-3xs text-muted-foreground">{pt.description}</div>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* 3. MCP App Resources */}
-                  <div className="space-y-2">
-                    <div className="flex items-center gap-1.5 text-2xs font-medium">
-                      <AppWindow className="h-3.5 w-3.5 text-muted-foreground" />
-                      3. 关联 MCP App 资源（ui://）
-                    </div>
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {workspace.apps.map((app) => {
-                        const checked = ep.appIds.includes(app.id);
-                        return (
-                          <label
-                            key={app.id}
-                            className="flex cursor-pointer items-center gap-2.5 rounded-md border p-2.5 hover:bg-muted/35"
-                          >
-                            <Checkbox
-                              checked={checked}
-                              onCheckedChange={() =>
-                                dispatch({ type: "TOGGLE_ENDPOINT_APP", endpointId: ep.id, appId: app.id })
-                              }
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate font-mono text-2xs font-medium">{app.name}</div>
-                              <div className="truncate font-mono text-3xs text-muted-foreground">
-                                {app.uri}
-                              </div>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Tokens */}
-                  {ep.authMode === "token" && (
-                    <div className="space-y-2 border-t pt-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-2xs font-medium">
-                          <KeyRound className="h-3.5 w-3.5" /> 端点专属 Token（与 Admin Session / Control Key
-                          分离）
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <Input
-                            value={tokenLabel}
-                            onChange={(e) => setTokenLabel(e.target.value)}
-                            placeholder="Token 备注"
-                            className="h-7 w-32 text-2xs"
-                          />
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-7 gap-1 text-2xs"
-                            onClick={() => {
-                              dispatch({
-                                type: "ISSUE_ENDPOINT_TOKEN",
-                                endpointId: ep.id,
-                                label: tokenLabel || "token",
-                              });
-                              toast.success(`已签发新 Token：${tokenLabel}`);
-                            }}
-                          >
-                            <Plus className="h-3 w-3" /> 签发
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="divide-y rounded-md border">
-                        {ep.tokens.map((tk) => (
-                          <div key={tk.id} className="flex items-center justify-between px-3 py-2 text-2xs">
-                            <div className="flex items-center gap-2.5">
-                              <span
-                                className={tk.revoked ? "line-through text-muted-foreground" : "font-medium"}
-                              >
-                                {tk.label}
-                              </span>
-                              <code className="font-mono text-3xs text-muted-foreground">{tk.prefix}</code>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <span className="text-3xs text-muted-foreground">
-                                最近使用：{tk.lastUsedAt}
-                              </span>
-                              {tk.revoked ? (
-                                <Badge variant="outline" className="text-3xs">
-                                  已撤销
-                                </Badge>
-                              ) : (
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  className="h-6 px-2 text-3xs text-muted-foreground hover:text-destructive"
-                                  onClick={() => {
-                                    dispatch({
-                                      type: "REVOKE_ENDPOINT_TOKEN",
-                                      endpointId: ep.id,
-                                      tokenId: tk.id,
-                                    });
-                                    toast.info(`已撤销 Token：${tk.label}`);
-                                  }}
-                                >
-                                  撤销
-                                </Button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
+              <Button
+                key={item.id}
+                size="xs"
+                variant="outline"
+                disabled={added}
+                onClick={() => {
+                  dispatch({ type: "TOGGLE_ENDPOINT_TOOL", endpointId: item.id, toolId: state.focus! });
+                  setActiveId(item.id);
+                }}
+              >
+                {added ? "已加入 " : "加入 "}
+                {item.name}
+              </Button>
             );
           })}
         </div>
+      )}
 
-        {/* Publish & Releases */}
-        <div className="space-y-4">
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <Rocket className="h-4 w-4" /> 发布不可变快照
-              </CardTitle>
-              <CardDescription className="text-2xs">
-                当前有 {draftOrModCount} 个草稿/修改工具；发布前客户端继续使用旧快照。
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <Input
-                value={releaseNote}
-                onChange={(e) => setReleaseNote(e.target.value)}
-                placeholder="填写本次发布说明"
-                className="text-xs"
-              />
-              <Button
-                className="w-full gap-1.5"
-                size="sm"
-                onClick={() => {
-                  if (state.focus && !workspace.endpoints.some((e) => e.toolIds.includes(state.focus!)))
-                    return toast.error("请先将当前工具加入端点");
-                  dispatch({ type: "PUBLISH_RELEASE", summary: releaseNote || "手动发布更新" });
-                  toast.success("已发布本地模拟版本");
-                }}
-              >
-                <ShieldCheck className="h-3.5 w-3.5" /> 发布新版本
-              </Button>
-            </CardContent>
-          </Card>
+      {/* 3-Column Group Layout (matching database-mcp-studio) */}
+      <div className="grid min-h-[600px] min-w-0 gap-4 xl:grid-cols-[232px_minmax(0,1fr)_292px]">
+        {/* Left: Endpoint Group List */}
+        <aside className="flex flex-col overflow-hidden rounded-xl border bg-card">
+          <div className="flex items-center justify-between border-b px-3.5 py-2.5">
+            <span className="text-[12px] font-semibold">端点分组 ({workspace.endpoints.length})</span>
+            <button
+              onClick={() => setCreateOpen(true)}
+              className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+              title="新建端点"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex-1 space-y-1 overflow-y-auto p-2">
+            {workspace.endpoints.map((item) => {
+              const selected = ep?.id === item.id;
+              const count = item.toolIds.length + item.prebuiltToolKeys.length;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveId(item.id)}
+                  className={cn(
+                    "w-full rounded-lg border px-2.5 py-2 text-left transition-colors",
+                    selected
+                      ? "border-teal-600/40 bg-teal-600/8"
+                      : "border-transparent hover:bg-muted/60",
+                  )}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <Radio
+                      className={cn(
+                        "h-3.5 w-3.5 shrink-0",
+                        selected ? "text-teal-600" : "text-muted-foreground",
+                      )}
+                    />
+                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{item.name}</span>
+                  </div>
+                  <div className="mt-1 flex items-center justify-between text-[12px] text-muted-foreground tabular-nums">
+                    <span className="truncate">{item.slug}</span>
+                    <span className="shrink-0">{count} 工具</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
 
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <History className="h-4 w-4" /> 历史版本与回滚
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-2.5">
-              {workspace.releases.map((r) => (
-                <div key={r.id} className="rounded-md border p-3 space-y-1.5">
+        {/* Center: Active Endpoint Tabbed Editor */}
+        {ep ? (
+          <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="truncate text-[15px] font-semibold">{ep.name}</h2>
+                  <Badge variant="outline" className="font-mono text-[11.5px] tabular-nums">{ep.publishedVersion}</Badge>
+                  <Badge variant="secondary" className="tabular-nums">
+                    {totalToolCount} 工具
+                  </Badge>
+                </div>
+                <p className="mt-0.5 truncate text-[12px] text-muted-foreground">{ep.description}</p>
+              </div>
+              <div className="text-right text-[12px] text-muted-foreground tabular-nums">
+                <div>{ep.callsToday.toLocaleString()} 次/今日</div>
+                <div className="text-[12px]">平均 {ep.avgLatencyMs} ms</div>
+              </div>
+            </div>
+
+            <Tabs key={ep.id} defaultValue="tools" className="flex min-w-0 flex-1 flex-col">
+              <div className="border-b px-4">
+                <TabsList variant="line" className="h-10 gap-4">
+                  <TabsTrigger value="config">基本配置</TabsTrigger>
+                  <TabsTrigger value="tools">工具授权 ({totalToolCount})</TabsTrigger>
+                  <TabsTrigger value="tokens">访问凭据 ({ep.tokens.length})</TabsTrigger>
+                </TabsList>
+              </div>
+
+              {/* Tab 1: Basic Config */}
+              <TabsContent value="config" className="space-y-4 p-4">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px]">端点标识（Slug）</Label>
+                    <Input value={ep.slug} disabled />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px]">访问鉴权方式</Label>
+                    <Select
+                      value={ep.authMode}
+                      onValueChange={(v) => {
+                        dispatch({
+                          type: "SET_ENDPOINT_AUTH",
+                          endpointId: ep.id,
+                          authMode: v as "token" | "none",
+                        });
+                        toast.info(
+                          `鉴权已切换为：${v === "token" ? "Bearer Token" : "公开访问（无鉴权）"}`,
+                        );
+                      }}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="token">Bearer Token 鉴权（推荐）</SelectItem>
+                        <SelectItem value="none">公开访问（无需凭据）</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                {ep.authMode === "none" && (
+                  <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-300">
+                    <ShieldAlert className="h-4 w-4 shrink-0" />
+                    当前为无鉴权模式（none），请仅在受信任内网或 VPC 边界内使用。
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <Label className="text-[12px]">展示名称</Label>
+                  <Input
+                    value={ep.name}
+                    onChange={(e) =>
+                      dispatch({ type: "UPSERT_ENDPOINT", endpoint: { ...ep, name: e.target.value } })
+                    }
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-[12px]">服务说明</Label>
+                  <Input
+                    value={ep.description}
+                    onChange={(e) =>
+                      dispatch({
+                        type: "UPSERT_ENDPOINT",
+                        endpoint: { ...ep, description: e.target.value },
+                      })
+                    }
+                  />
+                </div>
+
+                {/* MCP Apps */}
+                <div className="space-y-2 border-t pt-4">
                   <div className="flex items-center justify-between">
-                    <span className="font-mono text-xs font-semibold">{r.version}</span>
+                    <Label className="text-[12px]">关联 MCP Apps ({ep.appIds.length})</Label>
+                    <span className="text-[12px] text-muted-foreground">随此端点暴露的交互界面资源</span>
+                  </div>
+                  <div className="divide-y rounded-lg border">
+                    {workspace.apps.map((app) => (
+                      <label
+                        key={app.id}
+                        className="flex cursor-pointer items-center justify-between gap-3 px-3 py-2.5 text-[12px] hover:bg-muted/30"
+                      >
+                        <span className="flex min-w-0 items-center gap-2.5">
+                          <Checkbox
+                            checked={ep.appIds.includes(app.id)}
+                            onCheckedChange={() =>
+                              dispatch({ type: "TOGGLE_ENDPOINT_APP", endpointId: ep.id, appId: app.id })
+                            }
+                          />
+                          <span className="truncate font-medium">{app.name}</span>
+                        </span>
+                        <span className="truncate text-[12px] text-muted-foreground">{app.uri}</span>
+                      </label>
+                    ))}
+                    {!workspace.apps.length && (
+                      <div className="px-3 py-4 text-center text-[12px] text-muted-foreground">
+                        暂无 MCP App 资源
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {workspace.endpoints.length > 1 && (
+                  <div className="border-t pt-4">
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      onClick={() => {
+                        if (!confirm(`确认删除端点「${ep.name}」？`)) return;
+                        dispatch({ type: "DELETE_ENDPOINT", endpointId: ep.id });
+                        toast.info(`已删除端点「${ep.name}」`);
+                      }}
+                    >
+                      <Trash2 />
+                      删除此端点
+                    </Button>
+                  </div>
+                )}
+              </TabsContent>
+
+              {/* Tab 2: Grouped Tool Authorization (database-mcp-studio Disclosure groups) */}
+              <TabsContent value="tools" className="space-y-4 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative min-w-52 flex-1">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      className="pl-8"
+                      placeholder="搜索工具、数据源或描述"
+                      value={toolSearch}
+                      onChange={(e) => setToolSearch(e.target.value)}
+                    />
+                  </div>
+                  <Badge variant="secondary" className="tabular-nums font-normal">
+                    预估上下文 ~{estTokens.toLocaleString()} tokens
+                  </Badge>
+                </div>
+
+                {/* Custom Tools grouped by datasource */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-semibold">
+                      自定义工具 ({ep.toolIds.length} / {workspace.tools.length})
+                    </span>
+                    <span className="text-[12px] text-muted-foreground">按数据源 / 存储介质分组</span>
+                  </div>
+                  <div className="space-y-2">
+                    {customToolGroups.map((group) => {
+                      const isOpen = openGroups.includes(group.key) || Boolean(toolSearch.trim());
+                      const selectedCount = group.tools.filter((t) => ep.toolIds.includes(t.id)).length;
+                      return (
+                        <div key={group.key} className="overflow-hidden rounded-lg border bg-card">
+                          <button
+                            onClick={() => toggleGroup(group.key)}
+                            className="flex w-full items-center gap-2 bg-muted/25 px-3 py-2 text-left text-[12px] hover:bg-muted/45"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                            )}
+                            <DbIcon kind={group.kind} size="xs" />
+                            <span className="font-medium">{group.name}</span>
+                            <Badge variant="outline" className="text-[12px] font-normal">
+                              {group.role === "destination" ? "存储介质" : "直连源"}
+                            </Badge>
+                            <span className="ml-auto text-[12px] text-muted-foreground tabular-nums">
+                              已选 {selectedCount} / {group.tools.length}
+                            </span>
+                          </button>
+
+                          {isOpen && (
+                            <div className="divide-y border-t">
+                              {group.tools.map((t) => {
+                                const checked = ep.toolIds.includes(t.id);
+                                return (
+                                  <label
+                                    key={t.id}
+                                    className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 hover:bg-muted/20"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-2.5">
+                                      <Checkbox
+                                        checked={checked}
+                                        onCheckedChange={() =>
+                                          dispatch({
+                                            type: "TOGGLE_ENDPOINT_TOOL",
+                                            endpointId: ep.id,
+                                            toolId: t.id,
+                                          })
+                                        }
+                                      />
+                                      <span className="min-w-0">
+                                        <span className="block truncate text-[12px] font-medium">
+                                          {t.name}
+                                        </span>
+                                        <span className="block truncate text-[12px] text-muted-foreground">
+                                          {t.description}
+                                        </span>
+                                      </span>
+                                    </span>
+                                    <SourceModeBadge mode={t.sourceMode} />
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!customToolGroups.length && (
+                      <p className="rounded-lg border border-dashed py-5 text-center text-[12px] text-muted-foreground">
+                        未匹配自定义工具
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Prebuilt Tools grouped by engine kind */}
+                <div className="space-y-2 border-t pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-semibold">
+                      预置只读工具 ({ep.prebuiltToolKeys.length})
+                    </span>
+                    <span className="text-[12px] text-muted-foreground">开箱即用的元数据与 SQL 能力</span>
+                  </div>
+                  <div className="space-y-2">
+                    {prebuiltGroups.map(([kind, items]) => {
+                      const gkey = `prebuilt:${kind}`;
+                      const isOpen = openGroups.includes(gkey) || Boolean(toolSearch.trim());
+                      const selectedCount = items.filter((pt) => ep.prebuiltToolKeys.includes(pt.key)).length;
+                      return (
+                        <div key={gkey} className="overflow-hidden rounded-lg border bg-card">
+                          <button
+                            onClick={() => toggleGroup(gkey)}
+                            className="flex w-full items-center gap-2 bg-muted/25 px-3 py-2 text-left text-[12px] hover:bg-muted/45"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                            )}
+                            <DbIcon kind={kind} size="xs" />
+                            <span className="font-medium uppercase">{kind}</span>
+                            <span className="ml-auto text-[12px] text-muted-foreground tabular-nums">
+                              已选 {selectedCount} / {items.length}
+                            </span>
+                          </button>
+                          {isOpen && (
+                            <div className="divide-y border-t">
+                              {items.map((pt) => (
+                                <label
+                                  key={pt.key}
+                                  className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 hover:bg-muted/20"
+                                >
+                                  <span className="flex min-w-0 items-center gap-2.5">
+                                    <Checkbox
+                                      checked={ep.prebuiltToolKeys.includes(pt.key)}
+                                      onCheckedChange={() =>
+                                        dispatch({
+                                          type: "TOGGLE_ENDPOINT_PREBUILT",
+                                          endpointId: ep.id,
+                                          key: pt.key,
+                                        })
+                                      }
+                                    />
+                                    <span className="min-w-0">
+                                      <span className="block truncate text-[12px] font-medium">
+                                        {pt.name}
+                                      </span>
+                                      <span className="block truncate text-[12px] text-muted-foreground">
+                                        {pt.description}
+                                      </span>
+                                    </span>
+                                  </span>
+                                  <Badge variant="outline" className="text-[12px] font-normal">
+                                    只读
+                                  </Badge>
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </TabsContent>
+
+              {/* Tab 3: Tokens */}
+              <TabsContent value="tokens" className="space-y-4 p-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    value={tokenLabel}
+                    onChange={(e) => setTokenLabel(e.target.value)}
+                    placeholder="凭据备注（如 Claude Desktop）"
+                    className="max-w-xs"
+                  />
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      dispatch({
+                        type: "ISSUE_ENDPOINT_TOKEN",
+                        endpointId: ep.id,
+                        label: tokenLabel.trim() || "token",
+                      });
+                      toast.success(`已签发新 Token：${tokenLabel}`);
+                    }}
+                  >
+                    <KeyRound />
+                    签发新 Token
+                  </Button>
+                </div>
+
+                <div className="overflow-x-auto rounded-lg border">
+                  <Table>
+                    <TableHeader className="bg-muted/30">
+                      <TableRow className="hover:bg-muted/30">
+                        <TableHead>名称 / 前缀</TableHead>
+                        <TableHead>最近使用</TableHead>
+                        <TableHead>状态</TableHead>
+                        <TableHead className="text-right">操作</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {ep.tokens.map((tk) => (
+                        <TableRow key={tk.id}>
+                          <TableCell>
+                            <div className={cn("font-medium", tk.revoked && "line-through text-muted-foreground")}>
+                              {tk.label}
+                            </div>
+                            <div className="font-mono text-[11.5px] text-muted-foreground tabular-nums">{tk.prefix}</div>
+                          </TableCell>
+                          <TableCell className="text-[12px] text-muted-foreground">{tk.lastUsedAt}</TableCell>
+                          <TableCell>
+                            <Badge variant={tk.revoked ? "destructive" : "secondary"}>
+                              {tk.revoked ? "已吊销" : "有效"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="text-right">
+                            {!tk.revoked && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => {
+                                  dispatch({
+                                    type: "REVOKE_ENDPOINT_TOKEN",
+                                    endpointId: ep.id,
+                                    tokenId: tk.id,
+                                  });
+                                  toast.info(`已吊销凭据「${tk.label}」`);
+                                }}
+                              >
+                                吊销
+                              </Button>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                      {!ep.tokens.length && (
+                        <TableRow>
+                          <TableCell colSpan={4} className="py-6 text-center text-[12px] text-muted-foreground">
+                            尚未签发访问凭据
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
+              </TabsContent>
+            </Tabs>
+          </section>
+        ) : (
+          <div className="flex items-center justify-center rounded-xl border bg-card p-12 text-[13px] text-muted-foreground">
+            请新建或选择一个端点
+          </div>
+        )}
+
+        {/* Right: Access Info + Publish Snapshots */}
+        <aside className="space-y-4">
+          {ep && (
+            <section className="space-y-3 rounded-xl border bg-card p-4">
+              <div className="text-[13px] font-semibold">接入信息</div>
+              <div className="flex items-center gap-1.5 rounded-lg border bg-muted/30 px-2.5 py-1.5">
+                <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{url}</code>
+                <button
+                  onClick={() => copyText(url, "端点地址")}
+                  className="shrink-0 rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  title="复制地址"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <Tabs value={clientTab} onValueChange={(v) => setClientTab(v as typeof clientTab)}>
+                <TabsList className="grid h-7 w-full grid-cols-4">
+                  <TabsTrigger value="cursor" className="text-[12px]">Cursor</TabsTrigger>
+                  <TabsTrigger value="claude" className="text-[12px]">Claude</TabsTrigger>
+                  <TabsTrigger value="adk" className="text-[12px]">ADK</TabsTrigger>
+                  <TabsTrigger value="langgraph" className="text-[12px]">LangGraph</TabsTrigger>
+                </TabsList>
+              </Tabs>
+              <pre className="max-h-40 overflow-auto rounded-lg border bg-muted/25 p-2.5 font-mono text-[12px] leading-relaxed">
+                {clientSnippets[clientTab]}
+              </pre>
+              <CopyButton text={clientSnippets[clientTab]} label="复制接入配置" size="xs" />
+
+              {totalToolCount > 0 && (
+                <div className="space-y-1.5 border-t pt-3">
+                  <div className="text-[12px] font-medium text-muted-foreground">
+                    已授权工具 · {totalToolCount}
+                  </div>
+                  <div className="flex max-h-48 flex-wrap gap-1 overflow-y-auto">
+                    {ep.toolIds.map((tid) => {
+                      const t = workspace.tools.find((x) => x.id === tid);
+                      if (!t) return null;
+                      return (
+                        <Badge key={tid} variant="secondary" className="gap-1 pr-1 font-normal">
+                          <span className="max-w-36 truncate">{t.name}</span>
+                          <button
+                            onClick={() =>
+                              dispatch({ type: "TOGGLE_ENDPOINT_TOOL", endpointId: ep.id, toolId: tid })
+                            }
+                            aria-label={`移除 ${t.name}`}
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </Badge>
+                      );
+                    })}
+                    {ep.prebuiltToolKeys.map((pkey) => {
+                      const p = PREBUILT_TOOL_OPTIONS.find((x) => x.key === pkey);
+                      if (!p) return null;
+                      return (
+                        <Badge key={pkey} variant="outline" className="gap-1 pr-1 font-normal">
+                          <span className="max-w-36 truncate">{p.name}</span>
+                          <button
+                            onClick={() =>
+                              dispatch({ type: "TOGGLE_ENDPOINT_PREBUILT", endpointId: ep.id, key: pkey })
+                            }
+                            aria-label={`移除 ${p.name}`}
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </Badge>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Publish */}
+          <section className="space-y-3 rounded-xl border bg-card p-4">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold">
+                <Rocket className="h-3.5 w-3.5" />
+                发布不可变快照
+              </div>
+              <p className="text-[12px] text-muted-foreground">
+                当前有 {draftOrModCount} 个草稿/修改工具；发布前客户端继续使用旧快照。
+              </p>
+            </div>
+            <Input
+              value={releaseNote}
+              onChange={(e) => setReleaseNote(e.target.value)}
+              placeholder="填写本次发布说明"
+            />
+            <Button
+              size="sm"
+              className="w-full"
+              onClick={() => {
+                dispatch({ type: "PUBLISH_RELEASE", summary: releaseNote || "手动发布更新" });
+                toast.success("已发布本地模拟版本");
+              }}
+            >
+              <ShieldCheck />
+              发布新版本
+            </Button>
+          </section>
+
+          {/* Releases */}
+          <section className="space-y-2.5 rounded-xl border bg-card p-4">
+            <div className="flex items-center gap-1.5 text-[13px] font-semibold">
+              <History className="h-3.5 w-3.5" />
+              历史版本与回滚
+            </div>
+            <div className="space-y-2">
+              {workspace.releases.map((r) => (
+                <div key={r.id} className="space-y-1 rounded-lg border p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-semibold">{r.version}</span>
                     {r.isCurrent ? (
-                      <Badge className="text-3xs">当前线上</Badge>
+                      <Badge>当前线上</Badge>
                     ) : (
                       <Button
+                        size="xs"
                         variant="outline"
-                        size="sm"
-                        className="h-6 gap-1 px-2 text-3xs"
                         onClick={() => {
                           if (!r.snapshot) return toast.info("历史演示版本无数据快照");
                           if (!confirm("回滚将恢复当时的工具、端点与视图配置，确认继续？")) return;
@@ -366,20 +799,63 @@ export function EndpointsPage() {
                           toast.info(`已回滚至快照 ${r.version}`);
                         }}
                       >
-                        <RotateCcw className="h-3 w-3" /> 回滚
+                        <RotateCcw />
+                        回滚
                       </Button>
                     )}
                   </div>
-                  <p className="text-2xs text-muted-foreground">{r.summary}</p>
-                  <div className="font-mono text-3xs text-muted-foreground">
+                  <p className="text-[12px] text-muted-foreground">{r.summary}</p>
+                  <div className="text-[12px] text-muted-foreground tabular-nums">
                     {r.author} · {r.createdAt} · {r.toolCount} 工具
                   </div>
                 </div>
               ))}
-            </CardContent>
-          </Card>
-        </div>
+            </div>
+          </section>
+        </aside>
       </div>
-    </div>
+
+      {/* Create Endpoint Dialog */}
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>新建 MCP 端点分组</DialogTitle>
+            <DialogDescription>为不同 Agent 或业务场景创建独立端点与工具白名单。</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <div className="space-y-1.5">
+              <Label className="text-[12px]">端点标识（Slug）</Label>
+              <Input
+                value={newSlug}
+                onChange={(e) => setNewSlug(e.target.value)}
+                placeholder="如 inventory-ro"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[12px]">展示名称</Label>
+              <Input
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="如 库存查询助手端点"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[12px]">说明</Label>
+              <Input
+                value={newDesc}
+                onChange={(e) => setNewDesc(e.target.value)}
+                placeholder="说明该端点服务的客户端或业务场景"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCreateOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={handleCreateEndpoint}>创建端点</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

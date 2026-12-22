@@ -1,20 +1,7 @@
-import {useStudio} from "@/lib/store"
-import { useMemo, useState } from "react";
-import {
-  CheckCircle2,
-  Lock,
-  RefreshCw,
-  Search,
-  ShieldCheck,
-} from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { Check, Grid2X2, List, Search } from "lucide-react";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -24,563 +11,743 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
+import { Pick } from "@/components/workbench";
 import { DbIcon } from "@/components/db-icon";
+import { useStudio } from "@/lib/store";
+import { id } from "@/lib/query";
+import { cn } from "@/lib/utils";
 import type { Connection, ConnectorKind, SqlDialect } from "@/types/studio";
 
-interface CatalogEntry {
-  kind: ConnectorKind;
-  role: "source" | "destination";
-  group: string;
-  label: string;
-  desc: string;
-  defaultPort?: string;
-  dialect: SqlDialect;
-  cdcSupported: boolean;
-  viaBridge?: boolean;
-  tag: string;
-  tierLabel?: string;
-  compressionRatio?: string;
-}
+type CategoryId = "all" | "relational" | "domestic" | "cdc" | "nosql" | "api";
 
-const CATALOG: CatalogEntry[] = [
-  // Sources
-  { kind: "mysql", role: "source", group: "关系型（原生 CDC）", label: "MySQL", desc: "支持零 ETL 只读直连与 go-mysql 原生 Binlog CDC", defaultPort: "3306", dialect: "mysql", cdcSupported: true, tag: "原生 CDC" },
-  { kind: "postgres", role: "source", group: "关系型（原生 CDC）", label: "PostgreSQL", desc: "支持零 ETL 只读直连与 pglogrepl 逻辑复制 CDC", defaultPort: "5432", dialect: "postgres", cdcSupported: true, tag: "原生 CDC" },
-  { kind: "dm", role: "source", group: "企业 / 国产数据库", label: "达梦 DM8", desc: "通过 jdbc-bridge 接入，支持只读直连与水位线增量", defaultPort: "5236", dialect: "oracle", cdcSupported: false, viaBridge: true, tag: "jdbc-bridge" },
-  { kind: "kingbase", role: "source", group: "企业 / 国产数据库", label: "人大金仓", desc: "KingbaseES 兼容 PG 协议，支持直连与增量", defaultPort: "54321", dialect: "postgres", cdcSupported: false, viaBridge: true, tag: "jdbc-bridge" },
-  { kind: "oracle", role: "source", group: "企业 / 国产数据库", label: "Oracle", desc: "通过 jdbc-bridge 接入，支持只读查询与增量同步", defaultPort: "1521", dialect: "oracle", cdcSupported: false, viaBridge: true, tag: "jdbc-bridge" },
-  { kind: "sqlserver", role: "source", group: "企业 / 国产数据库", label: "SQL Server", desc: "MSSQL 2016+，支持只读直连与水位线增量", defaultPort: "1433", dialect: "sqlserver", cdcSupported: false, tag: "增量" },
-  { kind: "oceanbase", role: "source", group: "企业 / 国产数据库", label: "OceanBase", desc: "兼容 MySQL 租户模式，支持直连查询与同步", defaultPort: "2881", dialect: "mysql", cdcSupported: false, tag: "MySQL 兼容" },
-  { kind: "redis", role: "source", group: "缓存 / API / 文件", label: "Redis / Valkey", desc: "直连只读命令工具（HGETALL / GET / MGET 等）", defaultPort: "6379", dialect: "redis", cdcSupported: false, tag: "KV 直连" },
-  { kind: "http", role: "source", group: "缓存 / API / 文件", label: "HTTP REST API", desc: "封装内部/第三方 API 为参数化 MCP 工具", dialect: "none", cdcSupported: false, tag: "REST" },
-  { kind: "csv", role: "source", group: "缓存 / API / 文件", label: "CSV / Excel 文件", desc: "上传或挂载文件，自动推断 Schema 写入 DuckDB", dialect: "duckdb", cdcSupported: false, tag: "文件导入" },
-  // Destinations
-  { kind: "duckdb", role: "destination", group: "开箱分析（L0 默认）", label: "DuckDB + Parquet", desc: "零依赖嵌入单机，微批写入 + 列存秒级分析", dialect: "duckdb", cdcSupported: true, tag: "L0 默认", tierLabel: "L0 开箱默认 · 微批写入 Parquet", compressionRatio: "6.4×" },
-  { kind: "s3_parquet", role: "destination", group: "湖仓归档（L1）", label: "RustFS / S3 Parquet", desc: "对象存储 Zstd Parquet，供 DuckDB / ClickHouse 共享读取", dialect: "duckdb", cdcSupported: true, tag: "L1 湖仓", tierLabel: "L1 湖仓归档 · Zstd Parquet", compressionRatio: "8.2×" },
-  { kind: "clickhouse", role: "destination", group: "亿级扩展（L2）", label: "ClickHouse", desc: "ReplacingMergeTree 扛高频 CDC，聚合秒级响应", defaultPort: "9000", dialect: "clickhouse", cdcSupported: true, tag: "L2 扩展", tierLabel: "L2 亿级扩展 · ReplacingMergeTree", compressionRatio: "9.5×" },
-  { kind: "postgres", role: "destination", group: "强事务点查", label: "PostgreSQL（业务目标库）", desc: "与平台控制面隔离的独立 PG，适合强事务小表点查", defaultPort: "5432", dialect: "postgres", cdcSupported: true, tag: "OLTP", tierLabel: "强事务点查 · 独立业务 PG", compressionRatio: "1.1×" },
+const CATEGORIES: { id: CategoryId; label: string }[] = [
+  { id: "all", label: "全部" },
+  { id: "relational", label: "关系型" },
+  { id: "domestic", label: "国产信创" },
+  { id: "cdc", label: "支持 CDC" },
+  { id: "nosql", label: "缓存 / 键值" },
+  { id: "api", label: "API 服务" },
 ];
 
-interface Props {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onCreate: (conn: Connection) => void;
-}
+type Driver = {
+  kind: ConnectorKind;
+  label: string;
+  port: number;
+  dialect: SqlDialect;
+  bridge?: boolean;
+  cdc?: boolean;
+  directOnly?: boolean;
+  categories: Exclude<CategoryId, "all">[];
+  aliases: string[];
+  capability: string;
+};
 
-export function AddConnectionDialog({ open, onOpenChange, onCreate }: Props) {
- const {dispatch}=useStudio()
-  const [step, setStep] = useState<0 | 1>(0);
-  const role = "source" as const;
-  const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState<CatalogEntry>(
-    CATALOG.find((c) => c.role === "source") || CATALOG[0]
+const drivers: Driver[] = [
+  {
+    kind: "mysql",
+    label: "MySQL",
+    port: 3306,
+    dialect: "mysql",
+    cdc: true,
+    categories: ["relational", "cdc"],
+    aliases: ["mariadb", "mysql", "binlog", "cdc"],
+    capability: "原生驱动 · 支持 CDC",
+  },
+  {
+    kind: "postgres",
+    label: "PostgreSQL",
+    port: 5432,
+    dialect: "postgres",
+    cdc: true,
+    categories: ["relational", "cdc"],
+    aliases: ["pg", "pgsql", "postgres", "postgresql", "wal", "cdc"],
+    capability: "原生驱动 · 支持 CDC",
+  },
+  {
+    kind: "dm",
+    label: "达梦 DM8",
+    port: 5236,
+    dialect: "oracle",
+    bridge: true,
+    categories: ["relational", "domestic"],
+    aliases: ["dm", "dm8", "dameng", "达梦", "国产", "jdbc"],
+    capability: "JDBC 桥接 · 增量",
+  },
+  {
+    kind: "kingbase",
+    label: "人大金仓",
+    port: 54321,
+    dialect: "postgres",
+    bridge: true,
+    categories: ["relational", "domestic"],
+    aliases: ["kingbase", "kes", "kb", "金仓", "人大金仓", "国产", "jdbc"],
+    capability: "JDBC 桥接 · 增量",
+  },
+  {
+    kind: "oceanbase",
+    label: "OceanBase",
+    port: 2881,
+    dialect: "mysql",
+    categories: ["relational", "domestic"],
+    aliases: ["ob", "oceanbase", "国产", "分布式"],
+    capability: "兼容 MySQL · 增量",
+  },
+  {
+    kind: "oracle",
+    label: "Oracle",
+    port: 1521,
+    dialect: "oracle",
+    bridge: true,
+    categories: ["relational"],
+    aliases: ["oracle", "ora", "jdbc"],
+    capability: "JDBC 桥接 · 增量",
+  },
+  {
+    kind: "sqlserver",
+    label: "SQL Server",
+    port: 1433,
+    dialect: "sqlserver",
+    categories: ["relational"],
+    aliases: ["mssql", "sqlserver", "sql server", "ms"],
+    capability: "原生驱动 · 增量同步",
+  },
+  {
+    kind: "redis",
+    label: "Redis / Valkey",
+    port: 6379,
+    dialect: "redis",
+    directOnly: true,
+    categories: ["nosql"],
+    aliases: ["redis", "valkey", "kv", "cache", "缓存", "键值"],
+    capability: "仅直连查询 · 只读命令",
+  },
+  {
+    kind: "http",
+    label: "HTTP API",
+    port: 0,
+    dialect: "none",
+    directOnly: true,
+    categories: ["api"],
+    aliases: ["http", "https", "rest", "api", "接口", "openapi"],
+    capability: "仅直连查询 · REST API",
+  },
+];
+
+export const driverName = (kind: ConnectorKind) => drivers.find((x) => x.kind === kind)?.label ?? kind;
+
+type Props = {
+  existing?: Connection;
+  purpose?: "cdc_database" | "single_table_batch";
+  onClose: () => void;
+  onSaved?: (c: Connection) => void;
+};
+
+export function ConnectionDialog(props: Props) {
+  const [driver, choose] = useState(drivers.find((d) => d.kind === props.existing?.kind));
+  const [pickedKind, setPickedKind] = useState<ConnectorKind | undefined>(props.existing?.kind);
+  const [category, setCategory] = useState<CategoryId>("all");
+  const [searchText, setSearchText] = useState("");
+  const [view, setView] = useState<"grid" | "list">("grid");
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const availableDrivers = useMemo(
+    () =>
+      drivers.filter(
+        (d) => !props.purpose || (props.purpose === "cdc_database" ? d.cdc : !d.directOnly),
+      ),
+    [props.purpose],
   );
 
-  // Common form state
-  const [name, setName] = useState("erp_mysql_readonly");
-  const [host, setHost] = useState("192.0.2.18");
-  const [port, setPort] = useState("3306");
-  const [database, setDatabase] = useState("erp_core");
-  const [schema, setSchema] = useState("public");
-  const [username, setUsername] = useState("ads_readonly");
-  const [password, setPassword] = useState("••••••••••••");
-  const [sslMode, setSslMode] = useState("prefer");
-  const [readOnly, setReadOnly] = useState(true);
-  const [allowDirectQuery, setAllowDirectQuery] = useState(true);
-  const [allowSync, setAllowSync] = useState(true);
-  const [separateCdcAccount, setSeparateCdcAccount] = useState(false);
-  const [cdcUser, setCdcUser] = useState("ads_replicator");
-  const [enableCdcPrecheck, setEnableCdcPrecheck] = useState(true);
-  const [poolSize, setPoolSize] = useState("8");
-  const [timeoutSec, setTimeoutSec] = useState("15");
-  const [sshEnabled, setSshEnabled] = useState(false);
-  const [sshHost, setSshHost] = useState("");
-  const [jdbcBridgeUrl, setJdbcBridgeUrl] = useState("http://jdbc-bridge:9100");
-  const [jdbcDriver, setJdbcDriver] = useState("DmJdbcDriver18.jar");
-  const [httpBaseUrl, setHttpBaseUrl] = useState("https://api.example.com/v1");
-  const [httpAuth, setHttpAuth] = useState("bearer");
-  const [httpHeaders, setHttpHeaders] = useState("X-Tenant: default");
-  const [duckPath, setDuckPath] = useState("/data/workspace/warehouse.duckdb");
-  const [parquetCodec, setParquetCodec] = useState("zstd");
-  const [s3Endpoint, setS3Endpoint] = useState("http://rustfs:9000");
-  const [s3Bucket, setS3Bucket] = useState("ads-lake");
-  const [s3Prefix, setS3Prefix] = useState("retail-ops/");
-  const [checkResults, setCheckResults] = useState<{ label: string; ok: boolean; detail: string }[] | null>(null);
+  const visibleCategories = useMemo(
+    () =>
+      CATEGORIES.map((cat) => ({
+        ...cat,
+        count:
+          cat.id === "all"
+            ? availableDrivers.length
+            : availableDrivers.filter((d) => d.categories.includes(cat.id as Exclude<CategoryId, "all">))
+                .length,
+      })).filter((cat) => cat.id === "all" || cat.count > 0),
+    [availableDrivers],
+  );
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return CATALOG.filter((item) => {
-      if (item.role !== role) return false;
-      if (!q) return true;
-      return (
-        item.label.toLowerCase().includes(q) ||
-        item.desc.toLowerCase().includes(q) ||
-        item.kind.toLowerCase().includes(q)
+  const normalizedQuery = searchText.trim().toLowerCase();
+  const filteredDrivers = useMemo(() => {
+    if (normalizedQuery) {
+      return availableDrivers.filter((d) =>
+        [d.label, d.kind, d.capability, ...d.aliases].join(" ").toLowerCase().includes(normalizedQuery),
       );
-    });
-  }, [role, search]);
-
-  const groups = useMemo(() => {
-    const map = new Map<string, CatalogEntry[]>();
-    for (const item of filtered) {
-      map.set(item.group, [...(map.get(item.group) || []), item]);
     }
-    return Array.from(map.entries());
-  }, [filtered]);
+    if (category === "all") return availableDrivers;
+    return availableDrivers.filter((d) => d.categories.includes(category));
+  }, [availableDrivers, category, normalizedQuery]);
 
-  const pickConnector = (entry: CatalogEntry) => {
-    setSelected(entry);
-    setPort(entry.defaultPort || "");
-    setName(entry.role === "destination" ? `target_${entry.kind}` : `${entry.kind}_${entry.kind === "http" ? "api" : "prod"}`);
-    setReadOnly(entry.role === "source");
-    setAllowDirectQuery(true);
-    const canSync = !["http", "redis"].includes(entry.kind);
-    setAllowSync(canSync);
-    setSeparateCdcAccount(false);
-    setEnableCdcPrecheck(entry.cdcSupported && entry.role === "source" && canSync);
-    setCheckResults(null);
-    if (entry.kind === "dm") setJdbcDriver("DmJdbcDriver18.jar");
-    if (entry.kind === "kingbase") setJdbcDriver("kingbase8-8.6.0.jar");
-    if (entry.kind === "oracle") setJdbcDriver("ojdbc11.jar");
-    setStep(1);
-  };
+  const pickedDriver = availableDrivers.find((d) => d.kind === pickedKind);
+  const pickedVisible = Boolean(pickedDriver && filteredDrivers.some((d) => d.kind === pickedDriver.kind));
 
-  const handleRunCheck = () => {
-    const results = [
-      { label: "网络与 TCP 连通", ok: true, detail: selected.kind === "duckdb" ? `本地路径可读写 (${duckPath})` : `延迟 11 ms` },
-      { label: "认证与权限校验", ok: true, detail: readOnly && role === "source" ? "已确认只读权限，无 DROP/DELETE/UPDATE" : "读写权限正常" },
-      ...(selected.viaBridge ? [{ label: "jdbc-bridge sidecar", ok: true, detail: `已加载 ${jdbcDriver}` }] : []),
-      ...(enableCdcPrecheck && selected.cdcSupported && role === "source"
-        ? [
-            {
-              label: "原生 CDC 日志前提",
-              ok: true,
-              detail:
-                selected.kind === "mysql"
-                  ? "binlog_format=ROW, binlog_row_image=FULL, REPLICATION SLAVE ✓"
-                  : "wal_level=logical, PUBLICATION ready, Slot 空间充足 ✓",
-            },
-          ]
-        : []),
-    ];
-    setCheckResults(results);
-    toast.success("连接校验与前置检查全部通过");
-  };
+  function handleListKey(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
+    const cards = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("[data-driver-card]") ?? []);
+    if (!cards.length) return;
+    e.preventDefault();
+    const current = cards.indexOf(document.activeElement as HTMLButtonElement);
+    const cols = view === "grid" ? getComputedStyle(e.currentTarget).gridTemplateColumns.split(" ").length : 1;
+    const step = e.key === "ArrowDown" ? cols : e.key === "ArrowUp" ? -cols : e.key === "ArrowLeft" ? -1 : 1;
+    const next = Math.max(0, Math.min(cards.length - 1, (current < 0 ? 0 : current) + step));
+    cards[next]?.focus();
+  }
 
-  const handleSave = () => {
-    const endpointLabel =
-      selected.kind === "http"
-        ? httpBaseUrl
-        : selected.kind === "duckdb"
-        ? duckPath
-        : selected.kind === "s3_parquet"
-        ? `${s3Endpoint}/${s3Bucket}/${s3Prefix}`
-        : `${host}:${port || selected.defaultPort || "0"}`;
-    onCreate({
-      id: `conn-${Date.now()}`,
-      name: name.trim() || `conn_${selected.kind}`,
-      role: selected.role,
-      kind: selected.kind,
-      dialect: selected.dialect,
-      endpointLabel,
-      database: selected.kind === "http" || selected.kind === "duckdb" ? undefined : database,
-      schema: selected.kind === "postgres" || selected.kind === "dm" ? schema : undefined,
-      status: "connected",
-      cdcSupported: selected.cdcSupported,
-      cdcNote: selected.cdcSupported
-        ? selected.kind === "mysql"
-          ? "原生 go-mysql Binlog CDC（已校验 binlog_format=ROW）"
-          : "原生 pglogrepl 逻辑复制（wal_level=logical）"
-        : selected.viaBridge
-        ? `经 jdbc-bridge (${jdbcDriver}) 接入，支持直连与水位线增量`
-        : undefined,
-      viaBridge: selected.viaBridge,
-      readOnly,
-      allowDirectQuery,
-      allowSync,
-      separateCdcAccount: allowSync && separateCdcAccount,
-      sslMode,
-      poolSize: Number(poolSize) || 8,
-      queryTimeoutSec: Number(timeoutSec) || 15,
-      sshTunnel: sshEnabled,
-      tierLabel: selected.tierLabel,
-      compressionRatio: selected.compressionRatio,
-      lastCheckedAt: "刚刚",
+  return (
+    <Dialog
+      open
+      onOpenChange={(o) => {
+        if (!o) props.onClose();
+      }}
+    >
+      <DialogContent
+        className={cn(
+          "max-h-[90dvh] overflow-y-auto",
+          driver ? "sm:max-w-lg" : "sm:max-w-3xl",
+        )}
+      >
+        <DialogHeader>
+          <DialogTitle className="flex flex-wrap items-center gap-2">
+            {driver && <DbIcon kind={driver.kind} size="sm" />}
+            <span>
+              {props.existing ? "编辑数据源" : "添加数据源"}
+              {driver ? " · " + driver.label : ""}
+            </span>
+            {driver && !props.existing && (
+              <Button
+                variant="link"
+                size="xs"
+                className="ml-auto mr-5 h-auto p-0"
+                onClick={() => {
+                  setPickedKind(driver.kind);
+                  choose(undefined);
+                }}
+              >
+                更换类型
+              </Button>
+            )}
+          </DialogTitle>
+          <DialogDescription>
+            {driver
+              ? "仅模拟连接，请勿输入真实凭据。"
+              : props.purpose
+                ? "按分类筛选支持同步的数据源，保存后将直接选中。"
+                : "按分类选择外部数据库或服务；CSV / Excel 文件请从「导入文件」上传。"}
+          </DialogDescription>
+        </DialogHeader>
+        {driver ? (
+          <Form {...props} driver={driver} back={() => choose(undefined)} />
+        ) : (
+          <div className="space-y-3">
+            {/* Search & View Toggle Toolbar */}
+            <div className="flex flex-wrap items-center gap-2 border-b pb-3">
+              <div className="relative min-w-52 flex-1">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <Input
+                  autoFocus
+                  aria-label="搜索数据源类型"
+                  className="pl-8"
+                  value={searchText}
+                  onChange={(e) => setSearchText(e.target.value)}
+                  placeholder="搜索数据库或服务（中文、英文、别名如 pg / dm / api）"
+                />
+              </div>
+              <div
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border bg-muted/60 p-0.5"
+                role="group"
+                aria-label="视图切换"
+              >
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant={view === "grid" ? "secondary" : "ghost"}
+                  aria-label="网格视图"
+                  aria-pressed={view === "grid"}
+                  onClick={() => setView("grid")}
+                >
+                  <Grid2X2 className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant={view === "list" ? "secondary" : "ghost"}
+                  aria-label="列表视图"
+                  aria-pressed={view === "list"}
+                  onClick={() => setView("list")}
+                >
+                  <List className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+
+            {/* Category Filter Pills */}
+            <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="数据源分类">
+              {visibleCategories.map((cat) => {
+                const active = !normalizedQuery && category === cat.id;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      setCategory(cat.id);
+                      setSearchText("");
+                    }}
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] transition-colors",
+                      active
+                        ? "bg-teal-600/12 font-medium text-teal-800 dark:text-teal-300"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                    )}
+                  >
+                    <span>{cat.label}</span>
+                    <span className="text-[12px] opacity-70 tabular-nums">{cat.count}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Grid / List Cards */}
+            <div
+              ref={listRef}
+              role="listbox"
+              aria-label="数据源类型"
+              onKeyDown={handleListKey}
+              className={cn(
+                "min-h-[220px] max-h-[340px] overflow-y-auto pr-0.5",
+                view === "grid"
+                  ? "grid content-start gap-2.5 sm:grid-cols-2 md:grid-cols-3"
+                  : "flex flex-col gap-1.5",
+              )}
+            >
+              {filteredDrivers.map((d) => {
+                const selected = pickedKind === d.kind;
+                return (
+                  <button
+                    key={d.kind}
+                    type="button"
+                    role="option"
+                    data-driver-card
+                    aria-selected={selected}
+                    onClick={() => setPickedKind(d.kind)}
+                    onDoubleClick={() => choose(d)}
+                    className={cn(
+                      "group relative rounded-xl border text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      selected
+                        ? "border-teal-600 bg-teal-600/8 shadow-[inset_0_0_0_1px_rgb(13_148_136/0.55)]"
+                        : "bg-card hover:border-teal-600/45 hover:bg-muted/35",
+                      view === "grid"
+                        ? "flex min-h-[78px] items-center gap-3 p-3"
+                        : "flex items-center gap-3 px-3 py-2.5",
+                    )}
+                  >
+                    <DbIcon kind={d.kind} size={view === "grid" ? "md" : "sm"} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-semibold text-foreground">{d.label}</div>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-muted-foreground">
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 shrink-0 rounded-full",
+                            d.cdc
+                              ? "bg-emerald-500"
+                              : d.bridge
+                                ? "bg-amber-500"
+                                : "bg-sky-500/80",
+                          )}
+                        />
+                        <span className="truncate">{d.capability}</span>
+                      </div>
+                    </div>
+                    {selected && (
+                      <span
+                        className={cn(
+                          "inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-teal-600 text-white",
+                          view === "grid" && "absolute top-2 right-2",
+                        )}
+                      >
+                        <Check className="h-2.5 w-2.5 stroke-[3]" />
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+
+              {!filteredDrivers.length && (
+                <div className="col-span-full flex flex-col items-center justify-center gap-2.5 py-10 text-center text-[13px] text-muted-foreground">
+                  <span>没有匹配的数据源类型</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSearchText("");
+                      setCategory("all");
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* Footer Selection Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+              <div className="flex min-w-0 items-center gap-2 text-[13px]">
+                {pickedDriver ? (
+                  <>
+                    <DbIcon kind={pickedDriver.kind} size="sm" />
+                    <span className="text-muted-foreground">已选择</span>
+                    <strong className="truncate font-semibold">{pickedDriver.label}</strong>
+                    {!pickedVisible && (
+                      <span className="text-[12px] text-muted-foreground">（不在当前筛选中）</span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">请选择一个数据源类型</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="outline" onClick={props.onClose}>
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={!pickedDriver}
+                  onClick={() => pickedDriver && choose(pickedDriver)}
+                >
+                  下一步 →
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+function Form({
+  driver: d,
+  existing: c,
+  purpose,
+  onSaved,
+  onClose,
+  back,
+}: Props & { driver: Driver; back: () => void }) {
+  const { workspace: w, dispatch } = useStudio();
+  const http = d.kind === "http";
+  const sql = !d.directOnly;
+  const [name, setName] = useState(c?.name ?? d.kind + "_prod");
+  const [host, setHost] = useState(
+    c?.endpointLabel.replace(http ? /$/ : /:\d+$/, "") ??
+      (http ? "https://api.example.com/v1" : "192.0.2.18"),
+  );
+  const [port, setPort] = useState(c?.endpointLabel.match(/:(\d+)$/)?.[1] ?? String(d.port));
+  const [db, setDb] = useState(c?.database ?? (sql ? "erp_core" : "0"));
+  const [schema, setSchema] = useState(c?.schema ?? (d.dialect === "postgres" ? "public" : ""));
+  const [user, setUser] = useState(c?.username ?? (c ? "" : "ads_readonly"));
+  const [mode, setMode] = useState(
+    c
+      ? c.allowDirectQuery === false
+        ? "sync"
+        : c.allowSync
+          ? "both"
+          : "direct"
+      : purpose
+        ? "sync"
+        : "direct",
+  );
+  const [ssl, setSsl] = useState(c?.sslMode ?? "prefer"),
+    [pool, setPool] = useState(String(c?.poolSize ?? 8)),
+    [timeout, setTimeout] = useState(String(c?.queryTimeoutSec ?? 15));
+  const [ssh, setSsh] = useState(c?.sshTunnel ?? false),
+    [jump, setJump] = useState(c?.sshHost ?? "");
+  const [bridge, setBridge] = useState(c?.bridgeUrl ?? "http://jdbc-bridge:9100"),
+    [jar, setJar] = useState(c?.jdbcDriver ?? "");
+  const [auth, setAuth] = useState(c?.httpAuth ?? "bearer"),
+    [tested, test] = useState(false);
+  const direct = mode !== "sync",
+    sync = sql && mode !== "direct";
+  const tools = w.tools.filter((t) => t.connectionId === c?.id),
+    pipes = w.pipelines.filter((p) => p.sourceId === c?.id);
+  function validate() {
+    if (
+      !name.trim() ||
+      w.connections.some((x) => x.id !== c?.id && x.name.toLowerCase() === name.trim().toLowerCase())
+    )
+      return "请填写唯一的连接名称";
+    if (!host.trim() || (!http && (!/^\d+$/.test(port) || +port < 1 || +port > 65535)))
+      return "请检查地址与端口";
+    if (http) {
+      try {
+        const u = new URL(host);
+        if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash)
+          throw Error();
+      } catch {
+        return "请填写不含凭据和参数的 HTTP 地址";
+      }
+    } else if (/[@/?#\s]/.test(host)) return "主机只填写域名或 IP";
+    if (sql && !db.trim()) return "请填写数据库名称";
+    if (!Number.isInteger(+timeout) || +timeout < 1 || !Number.isInteger(+pool) || +pool < 1)
+      return "请检查连接池与超时";
+    if (ssh && !jump.trim()) return "请填写跳板机地址";
+    if (!direct && tools.length) return "请先迁移引用此连接的工具";
+    if (!sync && pipes.length) return "请先迁移引用此连接的同步任务";
+  }
+  function submit() {
+    const error = validate();
+    if (error) return toast.error(error);
+    const tableSchema = schema.trim() || db.trim();
+    const next: Connection = {
+      ...c,
+      id: c?.id ?? id(),
+      name: name.trim(),
+      kind: d.kind,
+      role: "source",
+      dialect: d.dialect,
+      endpointLabel: http ? host.trim() : host.trim() + ":" + port,
+      database: http ? undefined : db.trim(),
+      schema: schema.trim() || undefined,
+      username: user.trim(),
+      allowDirectQuery: direct,
+      allowSync: sync,
+      readOnly: true,
+      status: tested ? "connected" : (c?.status ?? "standby"),
+      lastCheckedAt: tested ? "刚刚" : (c?.lastCheckedAt ?? "未测试"),
+      cdcSupported: !!d.cdc,
+      viaBridge: d.bridge,
+      bridgeUrl: d.bridge ? bridge : undefined,
+      jdbcDriver: d.bridge ? jar : undefined,
+      sshTunnel: ssh,
+      sshHost: ssh ? jump : undefined,
+      httpAuth: http ? auth : undefined,
+      sslMode: ssl,
+      poolSize: +pool,
+      queryTimeoutSec: +timeout,
       tables:
-        selected.role === "source" && selected.kind !== "http" && selected.kind !== "redis"
+        c?.tables ??
+        (sql
           ? [
               {
                 name: "demo_records",
-                schema: database || "public",
+                schema: tableSchema,
                 rowCountEstimate: 24680,
                 sizeMb: 18,
-                comment: "Discover 发现的示例表",
                 columns: [
                   { name: "id", type: "bigint", nullable: false, primaryKey: true },
-                  { name: "code", type: "varchar(64)", nullable: false },
-                  { name: "amount", type: "decimal(12,2)", nullable: false },
+                  { name: "code", type: "varchar", nullable: false },
+                  { name: "amount", type: "decimal", nullable: false },
                   { name: "updated_at", type: "timestamp", nullable: false },
                 ],
                 sampleRows: [{ id: 1001, code: "REC-01", amount: 1280.5, updated_at: "2026-12-22 10:55:00" }],
               },
             ]
-          : [],
-    });
-    setStep(0);
-    setCheckResults(null);
-    onOpenChange(false);
-  };
-
-  const renderIcon = (entry: CatalogEntry) => <DbIcon kind={entry.kind} size="md" />;
-
+          : []),
+    };
+    if (
+      !tested &&
+      (!c ||
+        next.endpointLabel !== c.endpointLabel ||
+        next.database !== c.database ||
+        next.schema !== c.schema ||
+        next.username !== (c.username ?? "") ||
+        next.sslMode !== (c.sslMode ?? "prefer") ||
+        next.sshHost !== c.sshHost)
+    ) {
+      next.status = "standby";
+      next.lastCheckedAt = "未测试";
+    }
+    dispatch({ type: c ? "UPDATE_CONNECTION" : "ADD_CONNECTION", connection: next });
+    onSaved?.(next);
+    onClose();
+    toast.success(c ? "连接已更新" : "已添加 " + next.name);
+  }
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(o) => {
-        if (o) {
-          setStep(0);
-          setCheckResults(null);
-        }
-        onOpenChange(o);
-      }}
-    >
-      <DialogContent className="sm:max-w-3xl max-h-[88vh] flex flex-col">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            新建数据源连接
-            <Badge variant="outline" className="text-3xs font-normal">
-              {step === 0 ? "第 1 步 · 选择连接器" : `第 2 步 · 配置 ${selected.label}`}
-            </Badge>
-          </DialogTitle>
-          <DialogDescription>
-            仅模拟连接与预检，请勿输入真实凭据。
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="flex-1 overflow-y-auto py-1 pr-1 space-y-4">
-          {step === 0 ? (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-2xs text-muted-foreground">
-                  仅需添加外部数据源（Source）；平台内置分析存储（DuckDB + Parquet）已预置就绪。
-                </div>
-                <div className="relative w-full sm:w-56">
-                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
-                  <Input
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="搜索连接器…"
-                    className="h-7.5 pl-8 text-xs"
-                  />
-                </div>
-              </div>
-
-              {groups.map(([groupName, entries]) => (
-                <div key={groupName} className="space-y-2">
-                  <div className="text-3xs font-medium text-muted-foreground">{groupName}</div>
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    {entries.map((entry) => (
-                      <button
-                        key={`${entry.role}-${entry.kind}`}
-                        onClick={() => entry.kind==="csv"?dispatch({type:"SET_PAGE",page:"import"}):pickConnector(entry)}
-                        className="flex items-start gap-3 rounded-lg border bg-card p-3 text-left transition-colors hover:border-primary/50 hover:bg-muted/35"
-                      >
-                        <div className="shrink-0">{renderIcon(entry)}</div>
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold">{entry.label}</span>
-                            <Badge variant={entry.cdcSupported && entry.role === "source" ? "secondary" : "outline"} className="text-3xs">
-                              {entry.tag}
-                            </Badge>
-                          </div>
-                          <p className="text-3xs leading-relaxed text-muted-foreground">{entry.desc}</p>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </>
-          ) : (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between rounded-md border bg-muted/35 px-3 py-2">
-                <div className="flex items-center gap-2 text-xs">
-                  {renderIcon(selected)}
-                  <span className="font-semibold">{selected.label}</span>
-                  <Badge variant="outline" className="font-mono text-3xs uppercase">{selected.dialect}</Badge>
-                  <Badge variant="secondary" className="text-3xs">{selected.tag}</Badge>
-                </div>
-                <Button variant="ghost" size="sm" className="h-7 text-2xs" onClick={() => setStep(0)}>
-                  更换连接器
-                </Button>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5 sm:col-span-2">
-                  <Label className="text-2xs">连接标识名称（供 SQL / Pipeline / Agent 引用）</Label>
-                  <Input value={name} onChange={(e) => setName(e.target.value)} className="h-8 font-mono text-xs" />
-                </div>
-
-                {selected.kind === "http" && (
-                  <>
-                    <div className="space-y-1.5 sm:col-span-2">
-                      <Label className="text-2xs">Base URL</Label>
-                      <Input value={httpBaseUrl} onChange={(e) => setHttpBaseUrl(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">鉴权方式</Label>
-                      <Select value={httpAuth} onValueChange={setHttpAuth}>
-                        <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="none">无鉴权</SelectItem>
-                          <SelectItem value="bearer">Bearer Token</SelectItem>
-                          <SelectItem value="apikey">API Key Header</SelectItem>
-                          <SelectItem value="basic">Basic Auth</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">超时（秒）</Label>
-                      <Input value={timeoutSec} onChange={(e) => setTimeoutSec(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5 sm:col-span-2">
-                      <Label className="text-2xs">默认请求头（每行 Key: Value）</Label>
-                      <Textarea value={httpHeaders} onChange={(e) => setHttpHeaders(e.target.value)} rows={2} className="font-mono text-xs" />
-                    </div>
-                  </>
-                )}
-
-                {selected.kind === "duckdb" && (
-                  <>
-                    <div className="space-y-1.5 sm:col-span-2">
-                      <Label className="text-2xs">DuckDB 数据库文件路径</Label>
-                      <Input value={duckPath} onChange={(e) => setDuckPath(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">Parquet 压缩格式</Label>
-                      <Select value={parquetCodec} onValueChange={setParquetCodec}>
-                        <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="zstd">Zstd（推荐，高压缩）</SelectItem>
-                          <SelectItem value="snappy">Snappy（极低 CPU）</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">只读查询并发池</Label>
-                      <Input value={poolSize} onChange={(e) => setPoolSize(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                  </>
-                )}
-
-                {selected.kind === "s3_parquet" && (
-                  <>
-                    <div className="space-y-1.5 sm:col-span-2">
-                      <Label className="text-2xs">S3 / RustFS Endpoint</Label>
-                      <Input value={s3Endpoint} onChange={(e) => setS3Endpoint(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">Bucket</Label>
-                      <Input value={s3Bucket} onChange={(e) => setS3Bucket(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">路径前缀（租户隔离）</Label>
-                      <Input value={s3Prefix} onChange={(e) => setS3Prefix(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                  </>
-                )}
-
-                {!["http", "duckdb", "s3_parquet", "csv"].includes(selected.kind) && (
-                  <>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">主机地址 Host</Label>
-                      <Input value={host} onChange={(e) => setHost(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">端口 Port</Label>
-                      <Input value={port} onChange={(e) => setPort(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">数据库 / Service Name</Label>
-                      <Input value={database} onChange={(e) => setDatabase(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    {(selected.kind === "postgres" || selected.kind === "dm" || selected.kind === "kingbase") && (
-                      <div className="space-y-1.5">
-                        <Label className="text-2xs">默认 Schema</Label>
-                        <Input value={schema} onChange={(e) => setSchema(e.target.value)} className="h-8 font-mono text-xs" />
-                      </div>
-                    )}
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">用户名</Label>
-                      <Input value={username} onChange={(e) => setUsername(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="flex items-center gap-1 text-2xs">
-                        <Lock className="h-3 w-3 text-muted-foreground" /> 密码（仅演示）
-                      </Label>
-                      <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="h-8 font-mono text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label className="text-2xs">SSL / TLS 模式</Label>
-                      <Select value={sslMode} onValueChange={setSslMode}>
-                        <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="disable">disable（内网）</SelectItem>
-                          <SelectItem value="prefer">prefer（默认推荐）</SelectItem>
-                          <SelectItem value="require">require（强制加密）</SelectItem>
-                          <SelectItem value="verify-full">verify-full（校验证书）</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1.5">
-                        <Label className="text-2xs">连接池上限</Label>
-                        <Input value={poolSize} onChange={(e) => setPoolSize(e.target.value)} className="h-8 font-mono text-xs" />
-                      </div>
-                      <div className="space-y-1.5">
-                        <Label className="text-2xs">查询超时 (s)</Label>
-                        <Input value={timeoutSec} onChange={(e) => setTimeoutSec(e.target.value)} className="h-8 font-mono text-xs" />
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-
-              {/* Usage Capabilities (controls downstream dropdown filtering!) */}
-              {selected.role === "source" && (
-                <div className="space-y-2 rounded-lg border bg-muted/25 p-3">
-                  <div className="text-2xs font-medium">连接用途（自动控制下游页面可选范围）</div>
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <div>
-                      <div className="text-2xs font-medium">允许直连查询（MCP 工具）</div>
-                      <div className="text-3xs text-muted-foreground">出现在「工具与调试」，默认开启只读护栏</div>
-                    </div>
-                    <Switch checked={allowDirectQuery} onCheckedChange={setAllowDirectQuery} />
-                  </div>
-                  {!["http", "redis"].includes(selected.kind) && (
-                    <div className="flex items-center justify-between gap-2 border-t pt-2">
-                      <div>
-                        <div className="text-2xs font-medium">允许数据同步（ETL / CDC）</div>
-                        <div className="text-3xs text-muted-foreground">出现在「同步管道」源端列表中</div>
-                      </div>
-                      <Switch checked={allowSync} onCheckedChange={setAllowSync} />
-                    </div>
-                  )}
-                  {allowDirectQuery && selected.kind !== "http" && selected.kind !== "csv" && (
-                    <div className="flex items-center justify-between gap-2 border-t pt-2">
-                      <div>
-                        <div className="flex items-center gap-1.5 text-2xs font-medium">
-                          <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-                          强制只读 SQL / 命令护栏
-                        </div>
-                        <div className="text-3xs text-muted-foreground">拦截非只读语句以保护源库</div>
-                      </div>
-                      <Switch checked={readOnly} onCheckedChange={setReadOnly} />
-                    </div>
-                  )}
-                  {allowSync && selected.cdcSupported && (
-                    <>
-                      <div className="flex items-center justify-between gap-2 border-t pt-2">
-                        <div>
-                          <div className="text-2xs font-medium">校验原生 CDC 复制权限</div>
-                          <div className="text-3xs text-muted-foreground">
-                            {selected.kind === "mysql"
-                              ? "检查 binlog_format=ROW、REPLICATION SLAVE"
-                              : "检查 wal_level=logical、PUBLICATION 与 Slot"}
-                          </div>
-                        </div>
-                        <Switch checked={enableCdcPrecheck} onCheckedChange={setEnableCdcPrecheck} />
-                      </div>
-                      <div className="flex items-center justify-between gap-2 border-t pt-2">
-                        <div>
-                          <div className="text-2xs font-medium">CDC 使用独立复制账号（可选）</div>
-                          <div className="text-3xs text-muted-foreground">默认复用同一账号；严苛 DBA 可拆分</div>
-                        </div>
-                        <Switch checked={separateCdcAccount} onCheckedChange={setSeparateCdcAccount} />
-                      </div>
-                      {separateCdcAccount && (
-                        <div className="grid grid-cols-2 gap-2 pt-1">
-                          <Input value={cdcUser} onChange={(e) => setCdcUser(e.target.value)} placeholder="复制账号" className="h-8 font-mono text-xs" />
-                          <Input type="password" defaultValue="••••••••" placeholder="复制密码" className="h-8 font-mono text-xs" />
-                        </div>
-                      )}
-                    </>
-                  )}
-                  {!allowDirectQuery && !allowSync && (
-                    <div className="text-3xs text-destructive">请至少启用一项连接用途。</div>
-                  )}
-                </div>
-              )}
-
-              {/* Advanced: jdbc-bridge / SSH */}
-              <Collapsible>
-                <CollapsibleTrigger asChild>
-                  <Button variant="ghost" size="sm" className="h-7 px-2 text-2xs text-muted-foreground">
-                    ▸ 高级选项（SSH 隧道 / jdbc-bridge sidecar）
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="mt-2 space-y-3 rounded-lg border p-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-2xs font-medium">启用 SSH 跳板机隧道</span>
-                    <Switch checked={sshEnabled} onCheckedChange={setSshEnabled} />
-                  </div>
-                  {sshEnabled && (
-                    <Input value={sshHost} onChange={(e) => setSshHost(e.target.value)} placeholder="bastion.corp.local:22" className="h-8 font-mono text-xs" />
-                  )}
-                  {selected.viaBridge && (
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="space-y-1">
-                        <Label className="text-2xs">jdbc-bridge 地址</Label>
-                        <Input value={jdbcBridgeUrl} onChange={(e) => setJdbcBridgeUrl(e.target.value)} className="h-8 font-mono text-xs" />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-2xs">驱动 JAR 文件</Label>
-                        <Input value={jdbcDriver} onChange={(e) => setJdbcDriver(e.target.value)} className="h-8 font-mono text-xs" />
-                      </div>
-                    </div>
-                  )}
-                </CollapsibleContent>
-              </Collapsible>
-
-              {checkResults && (
-                <div className="space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
-                  {checkResults.map((r) => (
-                    <div key={r.label} className="flex items-start gap-2 text-2xs">
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                      <span className="font-medium">{r.label}：</span>
-                      <span className="text-muted-foreground">{r.detail}</span>
-                    </div>
-                  ))}
-                </div>
+    <>
+      <div className="space-y-3 text-xs [&_label]:grid [&_label]:gap-1" onChange={() => test(false)}>
+        <label>
+          连接名称
+          <Input value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+        {http ? (
+          <>
+            <label>
+              服务地址
+              <Input value={host} onChange={(e) => setHost(e.target.value)} />
+            </label>
+            <Pick
+              label="认证"
+              value={auth}
+              options={[
+                ["bearer", "Bearer Token"],
+                ["header", "API Key"],
+                ["none", "无需认证"],
+              ]}
+              onChange={(v) => {
+                setAuth(v);
+                test(false);
+              }}
+            />
+          </>
+        ) : (
+          <>
+            <div className="grid grid-cols-[1fr_105px] gap-3">
+              <label>
+                主机
+                <Input value={host} onChange={(e) => setHost(e.target.value)} />
+              </label>
+              <label>
+                端口
+                <Input value={port} onChange={(e) => setPort(e.target.value)} />
+              </label>
+            </div>
+            <label>
+              {d.kind === "redis" ? "数据库编号" : "数据库 / 服务名"}
+              <Input value={db} onChange={(e) => setDb(e.target.value)} />
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label>
+                用户名
+                <Input
+                  autoComplete="off"
+                  placeholder="演示账号"
+                  value={user}
+                  onChange={(e) => setUser(e.target.value)}
+                />
+              </label>
+              <label>
+                密码
+                <Input type="password" autoComplete="new-password" placeholder="仅测试，不保存" />
+              </label>
+            </div>
+          </>
+        )}
+        {http && auth !== "none" && (
+          <label>
+            认证信息
+            <Input type="password" placeholder="仅测试，不保存" />
+          </label>
+        )}
+        {sql && (
+          <div className="space-y-1">
+            连接用途
+            <Pick
+              label="连接用途"
+              value={mode}
+              onChange={(v) => {
+                setMode(v);
+                test(false);
+              }}
+              options={[
+                ...(!purpose ? [["direct", "仅只读查询 · SQL 与 MCP"]] : []),
+                ["sync", "仅数据同步"],
+                ["both", "只读查询与同步"],
+              ]}
+            />
+          </div>
+        )}
+        {c && (
+          <p className="sub">
+            保存后沿用原连接 ID · 已关联 {pipes.length} 个同步任务、{tools.length} 个工具
+          </p>
+        )}
+        <details className="border-t pt-3">
+          <summary className="cursor-pointer text-muted-foreground">高级设置</summary>
+          <div className="pt-3 space-y-3">
+            {sql && (
+              <label>
+                默认 Schema
+                <Input value={schema} onChange={(e) => setSchema(e.target.value)} />
+              </label>
+            )}
+            <div className="grid grid-cols-2 gap-3">
+              <label>
+                查询超时（秒）
+                <Input type="number" value={timeout} onChange={(e) => setTimeout(e.target.value)} />
+              </label>
+              {!http && (
+                <label>
+                  连接池上限
+                  <Input type="number" value={pool} onChange={(e) => setPool(e.target.value)} />
+                </label>
               )}
             </div>
+            {!http && (
+              <>
+                <Pick
+                  label="SSL / TLS"
+                  options={["prefer", "require", "disable", "verify-full"].map((x) => [x, "SSL · " + x])}
+                  value={ssl}
+                  onChange={(v) => {
+                    setSsl(v);
+                    test(false);
+                  }}
+                />
+                <div className="flex gap-3">
+                  SSH 隧道
+                  <Switch
+                    checked={ssh}
+                    onCheckedChange={(v) => {
+                      setSsh(v);
+                      test(false);
+                    }}
+                  />
+                </div>
+                {ssh && (
+                  <label>
+                    跳板机
+                    <Input value={jump} onChange={(e) => setJump(e.target.value)} />
+                  </label>
+                )}
+              </>
+            )}
+            {d.bridge && (
+              <>
+                <label>
+                  JDBC Bridge
+                  <Input value={bridge} onChange={(e) => setBridge(e.target.value)} />
+                </label>
+                <label>
+                  驱动文件
+                  <Input value={jar} onChange={(e) => setJar(e.target.value)} />
+                </label>
+              </>
+            )}
+          </div>
+        </details>
+      </div>
+      <DialogFooter>
+        {!c && (
+          <Button variant="ghost" onClick={back}>
+            上一步
+          </Button>
+        )}
+        <Button
+          variant="outline"
+          onClick={() => {
+            const msg = validate();
+            if (msg) return toast.error(msg);
+            test(true);
+          }}
+        >
+          {tested ? (
+            <>
+              <Check />
+              测试通过
+            </>
+          ) : (
+            "测试连接"
           )}
-        </div>
-
-        <DialogFooter className="border-t pt-3">
-          {step === 1 && (
-            <Button variant="outline" size="sm" className="mr-auto gap-1.5" onClick={handleRunCheck}>
-              <RefreshCw className="h-3.5 w-3.5" /> 测试连接 & 预检
-            </Button>
-          )}
-          <Button variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
-          {step === 1 && (
-            <Button onClick={handleSave} disabled={selected.role === "source" && !allowDirectQuery && !allowSync}>
-              保存连接
-            </Button>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </Button>
+        <Button onClick={submit}>{purpose ? "保存并选用" : c ? "保存修改" : "保存连接"}</Button>
+      </DialogFooter>
+    </>
   );
 }

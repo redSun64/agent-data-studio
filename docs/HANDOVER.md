@@ -22,14 +22,13 @@
 
 ## 2. 已对齐的核心架构与硬约束
 
-### 2.1 存储与部署分级（全链路宽松协议）
-控制面（元数据、配置、位点 State、队列、审计）与数据面（同步落地业务数据）**物理分离**：
+### 2.1 存储与部署配置化（全链路宽松协议）
+控制面（元数据、配置、位点 State、队列、审计）与数据面（同步落地业务数据）**物理分离**，不做固定档位限制，按需配置：
 
-| 档位 | 控制面 | 数据面（平台预置托管，不可随意新建） | 适用场景 |
-| --- | --- | --- | --- |
-| **L0 · 开箱默认** | `SQLite` | `DuckDB + 本地 Parquet`（微批单写者 + 只读连接池） | FDE 驻场单机 / 中小客户，单容器秒起 |
-| **L1 · 团队生产** | `PostgreSQL` | `DuckDB + RustFS/S3 Parquet`（可选外置业务 PG） | 复用已有 PG + RustFS |
-| **L2 · 亿级扩展** | `PostgreSQL` | `ClickHouse` / `StarRocks` + `RustFS Parquet/Iceberg` | 亿级明细、高频 CDC 与高并发聚合 |
+| 配置项 | 默认内置（零依赖开箱） | 可选外部配置 |
+| --- | --- | --- |
+| **控制面** | `SQLite` | `PostgreSQL` |
+| **数据存储介质** | `DuckDB + 本地 Parquet`（微批单写 + 只读查询池，不依赖 S3） | `RustFS / S3 Parquet`、`ClickHouse`、外置业务 `PostgreSQL`（启用后在目标表下拉中选取） |
 
 后端以 Go 为主，单容器内嵌 React 和 DuckDB，构建需要 CGO。必要时增加 JDBC Bridge 或 dlt、dbt 独立执行器。最新选型和复用边界见 [技术栈](TECH_STACK.md)。
 

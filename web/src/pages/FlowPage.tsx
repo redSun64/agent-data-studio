@@ -1,18 +1,50 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import {
+  Calendar,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  LayoutGrid,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  SquareTerminal,
+  Trash2,
+  Workflow,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
-import { Plus, Play, Trash2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { Graph } from "@/components/flow-graph";
-import { Head, ListItem, useDesk } from "@/components/workbench";
-import { execute, options, labels, layout, suggest, validate } from "@/lib/flows";
+import { Graph, NODE_META } from "@/components/flow-graph";
+import { StatusDot } from "@/components/studio-bits";
+import { Head, useDesk } from "@/components/workbench";
+import {
+  allOutputCandidates,
+  execute,
+  labels,
+  layout,
+  options,
+  outputNameOf,
+  resolveSqlOutputs,
+  suggest,
+  validate,
+} from "@/lib/flows";
 import { id, today } from "@/lib/query";
-import type { Flow, Step } from "@/types/studio";
+import { cn } from "@/lib/utils";
+import type { Flow, Step, StepKind } from "@/types/studio";
+
 export function FlowPage() {
-  const { w, state, go, patch } = useDesk(),
-    flows = w.flows ?? [];
+  const { w, state, go, patch } = useDesk();
+  const flows = w.flows ?? [];
   const [f, set] = useState<Flow>(
     () =>
       w.runInstances.find((x) => x.id === state.focus)?.flow ??
@@ -20,11 +52,45 @@ export function FlowPage() {
       flows.find((x) => x.steps.some((s) => s.kind === "model" && s.ref === state.focus)) ??
       ((!state.focus && flows[0]) || suggest(w, state.focus ?? w.models[0]?.id)),
   );
-  const [active, select] = useState(""),
-    [busy, wait] = useState(false),
-    [date, pick] = useState(f.steps.some((s) => s.ref.startsWith("mdl-")) ? "2026-12-21" : today()),
-    [dirty, mark] = useState(false);
+  const [active, select] = useState("");
+  const [leftTab, setLeftTab] = useState<"nodes" | "flows">("nodes");
+  const [paletteSearch, setPaletteSearch] = useState("");
+  const [openKinds, setOpenKinds] = useState<StepKind[]>(["sync", "model"]);
+  const [extDepQuery, setExtDepQuery] = useState("");
+  const [busy, wait] = useState(false);
+  const [date, pick] = useState(f.steps.some((s) => s.ref.startsWith("mdl-")) ? "2026-12-21" : today());
+  const [dirty, mark] = useState(false);
+
   const node = f.steps.find((s) => s.id === active);
+  const children = node ? f.steps.filter((s) => s.parents.includes(node.id)) : [];
+  const choices = useMemo(() => options(w), [w]);
+  const outputCandidates = useMemo(() => allOutputCandidates(w, f.id), [w, f.id]);
+  const sqlParsed = useMemo(
+    () => (node ? resolveSqlOutputs(w, f.steps, node) : { outputNames: [], matchedNodeIds: [] }),
+    [w, f.steps, node],
+  );
+  const currentOutputName = node ? outputNameOf(w.slug, node) : "";
+  const filteredOutputCandidates = useMemo(() => {
+    const q = extDepQuery.trim().toLowerCase();
+    const existing = new Set(node?.externalDeps ?? []);
+    return outputCandidates
+      .filter((c) => c.outputName !== currentOutputName && !existing.has(c.outputName))
+      .filter((c) => !q || `${c.outputName} ${c.source}`.toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [outputCandidates, extDepQuery, node?.externalDeps, currentOutputName]);
+
+  const filteredChoices = useMemo(() => {
+    const q = paletteSearch.trim().toLowerCase();
+    if (!q) return choices;
+    return choices.filter((x) => `${labels[x.kind]} ${x.label}`.toLowerCase().includes(q));
+  }, [choices, paletteSearch]);
+
+  const filteredFlows = useMemo(() => {
+    const q = paletteSearch.trim().toLowerCase();
+    if (!q) return flows;
+    return flows.filter((x) => x.name.toLowerCase().includes(q));
+  }, [flows, paletteSearch]);
+
   function update(v: Partial<Flow>) {
     set({ ...f, ...v });
     mark(true);
@@ -74,10 +140,69 @@ export function FlowPage() {
       wait(false);
     }
   }
-  const choices = options(w);
+
+  const addNode = (item: (typeof choices)[number]) => {
+    const key = id();
+    const draft: Step = {
+      ...item,
+      id: key,
+      parents: node ? [node.id] : [],
+      outputName: outputNameOf(w.slug, item),
+      autoParseDeps: item.kind === "model" ? true : undefined,
+      autoParents: [],
+      ignoredAutoDeps: item.kind === "model" ? [] : undefined,
+      externalDeps: [],
+      x: 0,
+      y: 0,
+      min: 1,
+      sql: item.kind === "query" ? "SELECT 1" : undefined,
+    };
+    const nextSteps = [...f.steps, draft];
+    if (draft.kind === "model") {
+      const parsed = resolveSqlOutputs(w, nextSteps, draft);
+      draft.autoParents = parsed.matchedNodeIds;
+      draft.parents = [...new Set([...draft.parents, ...parsed.matchedNodeIds])];
+    }
+    change(layout(nextSteps));
+    select(key);
+  };
+
+  const reparseNode = (target: Step, ignoredList = target.ignoredAutoDeps ?? [], enabled = target.autoParseDeps !== false) => {
+    const updatedTarget: Step = {
+      ...target,
+      autoParseDeps: enabled,
+      ignoredAutoDeps: ignoredList,
+    };
+    const parsed = resolveSqlOutputs(w, f.steps, updatedTarget);
+    const prevAuto = new Set(target.autoParents ?? []);
+    const manualParents = target.parents.filter((p) => !prevAuto.has(p));
+    const nextParents = enabled
+      ? [...new Set([...manualParents, ...parsed.matchedNodeIds])]
+      : manualParents;
+    change(
+      f.steps.map((s) =>
+        s.id === target.id
+          ? {
+              ...updatedTarget,
+              autoParents: enabled ? parsed.matchedNodeIds : [],
+              parents: nextParents,
+            }
+          : s,
+      ),
+    );
+  };
+
+  const [hh = "03", mm = "00"] = (f.time || "03:00").split(":");
+  const cronExpr = `${Number(mm)} ${Number(hh)} * * *`;
+  const rootCount = f.steps.filter((s) => s.parents.length === 0).length;
+  const leafCount = f.steps.filter((s) => !f.steps.some((o) => o.parents.includes(s.id))).length;
+
   return (
     <>
-      <Head title="工作流">
+      <Head
+        title="工作流"
+        description="按任务 DAG 编排数据同步、就绪检查、SQL 加工与质量校验，支持右侧配置依赖与调度。"
+      >
         <Button size="sm" variant="outline" onClick={() => switchFlow(suggest(w))}>
           <Plus />
           新建
@@ -93,146 +218,572 @@ export function FlowPage() {
           发布调度
         </Button>
       </Head>
-      <div className="desk workflow">
-        <aside>
-          <h3>已保存</h3>
-          {flows.map((x) => (
-            <ListItem active={x.id === f.id} key={x.id} onClick={() => switchFlow(x)}>
-              {x.name}
-            </ListItem>
-          ))}
-          {Object.entries(labels).map(([k, label]) => (
-            <section key={k}>
-              <h3>{label}</h3>
-              {choices
-                .filter((x) => x.kind === k)
-                .map((x) => (
-                  <ListItem
-                    key={x.ref}
-                    onClick={() => {
-                      const key = id();
-                      change(
-                        layout([
-                          ...f.steps,
-                          {
-                            ...x,
-                            id: key,
-                            parents: node ? [node.id] : [],
-                            x: 0,
-                            y: 0,
-                            min: 1,
-                            sql: x.kind === "query" ? "SELECT 1" : undefined,
-                          },
-                        ]),
-                      );
-                      select(key);
-                    }}
+
+      {/* 3-Column DataWorks DAG Workbench */}
+      <div className="grid min-h-[580px] overflow-hidden rounded-xl border bg-card xl:h-[calc(100dvh-210px)] xl:grid-cols-[248px_minmax(0,1fr)_292px]">
+        {/* Left: Node Palette & Saved Flows */}
+        <aside className="flex min-h-0 flex-col border-b bg-muted/15 xl:border-r xl:border-b-0">
+          <div className="border-b p-2.5 space-y-2">
+            <div className="grid grid-cols-2 rounded-lg border bg-background p-0.5">
+              <button
+                onClick={() => setLeftTab("nodes")}
+                className={cn(
+                  "rounded-md py-1 text-[12px] font-medium transition-colors",
+                  leftTab === "nodes"
+                    ? "bg-muted text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                节点库
+              </button>
+              <button
+                onClick={() => setLeftTab("flows")}
+                className={cn(
+                  "rounded-md py-1 text-[12px] font-medium transition-colors",
+                  leftTab === "flows"
+                    ? "bg-muted text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                工作流 ({flows.length})
+              </button>
+            </div>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                className="pl-8"
+                placeholder={leftTab === "nodes" ? "搜索节点" : "搜索工作流"}
+                value={paletteSearch}
+                onChange={(e) => setPaletteSearch(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-2 space-y-1">
+            {leftTab === "nodes" ? (
+              (Object.keys(labels) as StepKind[]).map((kind) => {
+                const items = filteredChoices.filter((x) => x.kind === kind);
+                if (!items.length) return null;
+                const meta = NODE_META[kind];
+                const Icon = meta.icon;
+                const isExpanded = paletteSearch.trim().length > 0 || openKinds.includes(kind);
+                return (
+                  <section key={kind}>
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() =>
+                        setOpenKinds((prev) =>
+                          prev.includes(kind) ? prev.filter((k) => k !== kind) : [...prev, kind],
+                        )
+                      }
+                      className="flex h-8 w-full items-center gap-1.5 rounded-md px-1.5 text-left transition-colors hover:bg-muted"
+                    >
+                      {isExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      )}
+                      <Icon className={cn("h-3.5 w-3.5 shrink-0", meta.iconTone)} />
+                      <span className="flex-1 truncate text-[12px] font-semibold text-foreground/85">
+                        {labels[kind]}
+                      </span>
+                      <span className="pr-1 text-[12px] text-muted-foreground tabular-nums">
+                        {items.length}
+                      </span>
+                    </button>
+                    {isExpanded && (
+                      <div className="mt-0.5 mb-2 ml-3 space-y-0.5 border-l pl-1.5">
+                        {items.map((x) => (
+                          <button
+                            key={`${x.kind}:${x.ref}`}
+                            onClick={() => addNode(x)}
+                            title="点击添加至画布（默认接在选中节点后）"
+                            className="group flex h-8 w-full items-center gap-2 rounded-md border border-transparent px-2 text-left text-[13px] leading-5 text-foreground transition-colors hover:border-border hover:bg-background"
+                          >
+                            <span className="min-w-0 flex-1 truncate">{x.label}</span>
+                            <Plus className="h-3.5 w-3.5 shrink-0 text-muted-foreground opacity-60 transition-opacity group-hover:opacity-100" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                );
+              })
+            ) : (
+              <div className="space-y-1">
+                {filteredFlows.map((x) => (
+                  <button
+                    key={x.id}
+                    onClick={() => switchFlow(x)}
+                    className={cn(
+                      "w-full rounded-lg border px-2.5 py-2 text-left transition-colors",
+                      x.id === f.id
+                        ? "border-teal-600/40 bg-teal-600/8"
+                        : "border-transparent hover:bg-muted",
+                    )}
                   >
-                    <Plus />
-                    <span className="truncate">{x.label}</span>
-                  </ListItem>
+                    <div className="flex items-center gap-2">
+                      <Workflow className="h-3.5 w-3.5 shrink-0 text-teal-600" />
+                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{x.name}</span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-[12px] text-muted-foreground tabular-nums">
+                      <span>{x.steps.length} 节点 · r{x.revision}</span>
+                      <span>{x.enabled ? x.time : "草稿"}</span>
+                    </div>
+                  </button>
                 ))}
-            </section>
-          ))}
+                {!filteredFlows.length && (
+                  <p className="px-2 py-6 text-center text-[12px] text-muted-foreground">暂无保存的工作流</p>
+                )}
+              </div>
+            )}
+          </div>
         </aside>
-        <article className="space-y-3">
-          <div className="flex items-center gap-2">
-            <Input
-              aria-label="工作流名称"
-              value={f.name}
-              onChange={(e) => update({ name: e.target.value })}
-            />
-            <span className="sub shrink-0">{dirty ? "未保存" : f.enabled ? "已启用" : "草稿"}</span>
-            <Button size="sm" variant="outline" onClick={() => change(layout(f.steps))}>
-              自动布局
-            </Button>
+
+        {/* Center: Canvas */}
+        <div className="flex min-h-0 min-w-0 flex-col bg-muted/10">
+          {/* Canvas Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-card px-3.5 py-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <Input
+                aria-label="工作流名称"
+                className="h-7 max-w-xs border-transparent bg-muted/50 font-semibold hover:border-border focus-visible:bg-background"
+                value={f.name}
+                onChange={(e) => update({ name: e.target.value })}
+              />
+              <StatusDot
+                status={dirty ? "modified" : f.enabled ? "published" : "draft"}
+                label={dirty ? "未保存" : f.enabled ? "已启用" : "草稿"}
+              />
+              <Badge variant="outline" className="tabular-nums">
+                r{f.revision}
+              </Badge>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button size="xs" variant="outline" onClick={() => change(layout(f.steps))}>
+                <LayoutGrid />
+                自动布局
+              </Button>
+            </div>
           </div>
-          <div className="h-[44vh] min-h-72">
-            <Graph
-              steps={f.steps}
-              active={active}
-              select={(key) => select(key === active ? "" : key)}
-              change={change}
-            />
+
+          {/* React Flow Surface */}
+          <div className="relative flex-1 p-3">
+            <div className="h-[500px] w-full xl:h-full">
+              <Graph
+                steps={f.steps}
+                slug={w.slug}
+                active={active}
+                select={(key) => select(key)}
+                change={change}
+              />
+            </div>
+
+            {!f.steps.length && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div className="rounded-lg border bg-card/95 px-5 py-4 text-center shadow-xs">
+                  <div className="text-[13px] font-medium">画布为空</div>
+                  <p className="mt-1 text-[12px] text-muted-foreground">
+                    从左侧节点库点击添加任务节点，支持拖拽圆点建立依赖。
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="pointer-events-none absolute right-5 bottom-5 hidden rounded-md border bg-card/90 px-2.5 py-1 text-[12px] text-muted-foreground sm:block">
+              点击空白处查看调度 · 拖圆点连线 · 双击连线移除
+            </div>
           </div>
-          <p className="sub">从左侧添加节点，默认接在选中节点后。拖动圆点连线，双击连线移除。</p>
-          <div className="flex flex-wrap items-center gap-3">
-            <label>
-              每日调度
-              <Input type="time" value={f.time} onChange={(e) => update({ time: e.target.value })} />
-            </label>
-            <label>
-              试跑业务日
-              <Input type="date" value={date} onChange={(e) => pick(e.target.value)} />
-            </label>
-            <Button size="sm" variant="outline" onClick={() => go("schedule")}>
-              调度任务
-            </Button>
+        </div>
+
+        {/* Right: Contextual Inspector (Node Config OR Workflow Schedule) */}
+        <aside className="flex min-h-0 flex-col border-t bg-card xl:border-t-0 xl:border-l">
+          <div className="flex items-center justify-between border-b px-4 py-3">
+            <span className="text-[13px] font-semibold">
+              {node ? "节点配置" : "工作流调度"}
+            </span>
+            {node ? (
+              <button
+                onClick={() => select("")}
+                className="text-[12px] text-muted-foreground hover:text-foreground"
+              >
+                返回调度
+              </button>
+            ) : null}
           </div>
-          {node && (
-            <div className="border-t pt-3 space-y-3">
-              <div className="flex gap-2 items-center">
-                <strong>
-                  {labels[node.kind]} · {node.label}
-                </strong>
+
+          <div className="flex-1 overflow-y-auto p-4">
+            {node ? (
+              <div className="space-y-4">
+                <div className="space-y-1.5 rounded-lg border bg-muted/20 p-3">
+                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-muted-foreground">
+                    {(() => {
+                      const meta = NODE_META[node.kind];
+                      const Icon = meta.icon;
+                      return (
+                        <>
+                          <Icon className={cn("h-3.5 w-3.5", meta.iconTone)} />
+                          {labels[node.kind]}
+                        </>
+                      );
+                    })()}
+                  </div>
+                  <div className="text-[14px] font-semibold text-foreground">{node.label}</div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(currentOutputName);
+                      } catch {
+                        // ignore clipboard restriction
+                      }
+                      toast.success(`已复制输出名 ${currentOutputName}`);
+                    }}
+                    className="mt-1 inline-flex max-w-full items-center gap-1 rounded border bg-background px-1.5 py-0.5 text-[12px] text-muted-foreground transition-colors hover:text-foreground"
+                    title="点击复制节点输出名（用于跨流程手动依赖）"
+                  >
+                    <span className="truncate">输出：{currentOutputName}</span>
+                    <Copy className="h-2.5 w-2.5 shrink-0" />
+                  </button>
+                </div>
+
                 {node.kind === "model" && (
-                  <Button size="sm" variant="outline" onClick={() => go("sql", node.ref)}>
-                    编辑模型
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full"
+                    onClick={() => go("sql", node.ref)}
+                  >
+                    <SquareTerminal />
+                    在 SQL 开发中编辑模型
                   </Button>
                 )}
-                {node.kind === "ready" && <span className="sub">资产存在，CDC 运行且延迟 ≤ 60 秒</span>}
+
+                {node.kind === "ready" && (
+                  <div className="rounded-lg border bg-muted/25 px-3 py-2.5 text-[12px] leading-[18px] text-muted-foreground">
+                    就绪检查条件：资产已存在；若上游为持续 CDC，要求运行中且延迟 ≤ 60 秒。
+                  </div>
+                )}
+
                 {node.kind === "check" && (
-                  <label>
-                    最少行数
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px]">最少行数阈值</Label>
                     <Input
                       type="number"
                       min={0}
-                      value={node.min}
+                      value={node.min ?? 1}
                       onChange={(e) => modify({ min: Math.max(0, +e.target.value) })}
                     />
-                  </label>
+                    <p className="text-[12px] text-muted-foreground">
+                      低于阈值时该节点判为失败，阻断下游执行。
+                    </p>
+                  </div>
                 )}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="ml-auto"
-                  onClick={() => {
-                    change(
-                      f.steps
-                        .filter((x) => x !== node)
-                        .map((x) => ({ ...x, parents: x.parents.filter((k) => k !== node.id) })),
-                    );
-                    select("");
-                  }}
-                >
-                  <Trash2 />
-                  移除
+
+                {node.kind === "query" && (
+                  <div className="space-y-1.5">
+                    <Label className="text-[12px]">只读查询 SQL</Label>
+                    <Textarea
+                      rows={5}
+                      className="font-mono text-[12px]"
+                      value={node.sql}
+                      onChange={(e) => modify({ sql: e.target.value })}
+                    />
+                  </div>
+                )}
+
+                {/* 1. SQL Auto-Parse Dependencies (DataWorks default for SQL nodes) */}
+                {node.kind === "model" && (
+                  <div className="space-y-2.5 border-t pt-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-foreground">
+                          <Sparkles className="h-3.5 w-3.5 text-teal-600" />
+                          SQL 自动解析依赖
+                        </div>
+                        <div className="text-[12px] text-muted-foreground">
+                          解析 FROM / JOIN 表血缘，可单独忽略静态表
+                        </div>
+                      </div>
+                      <Switch
+                        checked={node.autoParseDeps !== false}
+                        onCheckedChange={(enabled) => {
+                          reparseNode(node, node.ignoredAutoDeps ?? [], enabled);
+                          toast.info(enabled ? "已开启 SQL 自动解析" : "已切换为手动维护依赖");
+                        }}
+                      />
+                    </div>
+
+                    {node.autoParseDeps !== false && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] text-muted-foreground">
+                            解析出的上游输出（{sqlParsed.outputNames.length}）
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => {
+                              reparseNode(node);
+                              toast.success("已按 SQL 重新解析上游依赖");
+                            }}
+                          >
+                            <RefreshCw />
+                            重解析
+                          </Button>
+                        </div>
+
+                        {sqlParsed.outputNames.map((outName) => {
+                          const ignored = (node.ignoredAutoDeps ?? []).includes(outName);
+                          return (
+                            <div
+                              key={outName}
+                              className={cn(
+                                "flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[12px]",
+                                ignored
+                                  ? "border-dashed bg-muted/20 text-muted-foreground line-through"
+                                  : "bg-teal-600/5 border-teal-600/20 text-foreground",
+                              )}
+                            >
+                              <span className="min-w-0 flex-1 truncate">{outName}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextIgnored = ignored
+                                    ? (node.ignoredAutoDeps ?? []).filter((x) => x !== outName)
+                                    : [...(node.ignoredAutoDeps ?? []), outName];
+                                  reparseNode(node, nextIgnored, true);
+                                }}
+                                className="shrink-0 text-[12px] font-medium text-muted-foreground hover:text-foreground"
+                              >
+                                {ignored ? "恢复" : "忽略"}
+                              </button>
+                            </div>
+                          );
+                        })}
+                        {!sqlParsed.outputNames.length && (
+                          <p className="text-[12px] text-muted-foreground">未在 SQL 中识别到上游表引用。</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 2. Canvas / Current-Flow Upstream Dependencies */}
+                <div className="space-y-2 border-t pt-3.5">
+                  <div className="text-[12px] font-medium text-foreground">
+                    本画布上游 ({node.parents.length})
+                  </div>
+                  <div className="space-y-1.5">
+                    {f.steps
+                      .filter((x) => x !== node)
+                      .map((x) => {
+                        const isAuto = Boolean(
+                          node.autoParseDeps !== false && node.autoParents?.includes(x.id),
+                        );
+                        return (
+                          <label
+                            key={x.id}
+                            className="flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-[12px] transition-colors hover:bg-muted/40"
+                          >
+                            <Checkbox
+                              checked={node.parents.includes(x.id)}
+                              onCheckedChange={(v) =>
+                                modify({
+                                  parents: v
+                                    ? [...node.parents, x.id]
+                                    : node.parents.filter((k) => k !== x.id),
+                                  autoParents: v
+                                    ? node.autoParents
+                                    : node.autoParents?.filter((k) => k !== x.id),
+                                })
+                              }
+                            />
+                            <span className="min-w-0 flex-1 truncate">{x.label}</span>
+                            <span className="shrink-0 text-[12px] text-muted-foreground">
+                              {isAuto ? "SQL 解析" : labels[x.kind]}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    {f.steps.length <= 1 && (
+                      <p className="text-[12px] text-muted-foreground">暂无其他画布节点。</p>
+                    )}
+                  </div>
+                </div>
+
+                {/* 3. Manual / Cross-Workflow Output Name Dependencies */}
+                <div className="space-y-2 border-t pt-3.5">
+                  <div className="text-[12px] font-medium text-foreground">
+                    手动添加上游输出名 ({node.externalDeps?.length ?? 0})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(node.externalDeps ?? []).map((outName) => (
+                      <Badge key={outName} variant="secondary" className="gap-1 pr-1 font-normal">
+                        <span className="max-w-44 truncate">{outName}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            modify({
+                              externalDeps: (node.externalDeps ?? []).filter((x) => x !== outName),
+                            })
+                          }
+                          className="rounded p-0.5 hover:bg-muted"
+                          aria-label={`移除 ${outName}`}
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </Badge>
+                    ))}
+                  </div>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      className="h-7 pl-7 text-[12px]"
+                      placeholder="搜索输出名（支持跨流程）"
+                      value={extDepQuery}
+                      onChange={(e) => setExtDepQuery(e.target.value)}
+                    />
+                  </div>
+                  {extDepQuery.trim() && (
+                    <div className="max-h-36 space-y-0.5 overflow-y-auto rounded-md border bg-muted/15 p-1">
+                      {filteredOutputCandidates.map((cand) => (
+                        <button
+                          key={cand.outputName}
+                          type="button"
+                          onClick={() => {
+                            modify({
+                              externalDeps: [...(node.externalDeps ?? []), cand.outputName],
+                            });
+                            setExtDepQuery("");
+                            toast.success(`已添加上游输出 ${cand.outputName}`);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[12px] hover:bg-background"
+                        >
+                          <span className="truncate font-mono text-[12px] font-medium">{cand.outputName}</span>
+                          <span className="shrink-0 text-[12px] text-muted-foreground">{cand.source}</span>
+                        </button>
+                      ))}
+                      {!filteredOutputCandidates.length && (
+                        <div className="px-2 py-1.5 text-[12px] text-muted-foreground">无匹配输出名</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Cross-cycle self-dependency */}
+                <div className="flex items-center justify-between border-t pt-3.5">
+                  <div className="space-y-0.5">
+                    <div className="text-[12px] font-medium text-foreground">跨周期自依赖</div>
+                    <div className="text-[12px] text-muted-foreground">等待上一周期自身成功后再运行</div>
+                  </div>
+                  <Switch
+                    checked={Boolean(node.dependsOnPrev)}
+                    onCheckedChange={(dependsOnPrev) => modify({ dependsOnPrev })}
+                  />
+                </div>
+
+                {children.length > 0 && (
+                  <div className="space-y-1.5 border-t pt-3.5">
+                    <div className="text-[12px] font-medium text-foreground">
+                      下游节点 ({children.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {children.map((c) => (
+                        <Badge
+                          key={c.id}
+                          variant="secondary"
+                          className="cursor-pointer"
+                          onClick={() => select(c.id)}
+                        >
+                          {c.label}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="border-t pt-3.5">
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    className="w-full"
+                    onClick={() => {
+                      change(
+                        f.steps
+                          .filter((x) => x !== node)
+                          .map((x) => ({
+                            ...x,
+                            parents: x.parents.filter((k) => k !== node.id),
+                          })),
+                      );
+                      select("");
+                    }}
+                  >
+                    <Trash2 />
+                    移除节点
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2.5">
+                  <div className="space-y-0.5">
+                    <div className="text-[12px] font-medium">启用周期调度</div>
+                    <div className="text-[12px] text-muted-foreground">本地原型为模拟状态</div>
+                  </div>
+                  <Switch
+                    checked={f.enabled}
+                    onCheckedChange={(enabled) => update({ enabled })}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="inline-flex items-center gap-1.5 text-[12px]">
+                    <Clock className="h-3.5 w-3.5 text-muted-foreground" />
+                    每日调度时间
+                  </Label>
+                  <Input
+                    type="time"
+                    value={f.time}
+                    onChange={(e) => update({ time: e.target.value })}
+                  />
+                  <div className="rounded-md border bg-muted/30 px-2.5 py-1.5 font-mono text-[12px] text-muted-foreground">
+                    cron: {cronExpr}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="inline-flex items-center gap-1.5 text-[12px]">
+                    <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
+                    试跑业务日
+                  </Label>
+                  <Input type="date" value={date} onChange={(e) => pick(e.target.value)} />
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 border-t pt-3.5 text-center">
+                  <div className="rounded-lg border bg-muted/15 p-2">
+                    <div className="text-[15px] font-semibold tabular-nums">{f.steps.length}</div>
+                    <div className="text-[12px] text-muted-foreground">总节点</div>
+                  </div>
+                  <div className="rounded-lg border bg-muted/15 p-2">
+                    <div className="text-[15px] font-semibold tabular-nums">{rootCount}</div>
+                    <div className="text-[12px] text-muted-foreground">入口</div>
+                  </div>
+                  <div className="rounded-lg border bg-muted/15 p-2">
+                    <div className="text-[15px] font-semibold tabular-nums">{leafCount}</div>
+                    <div className="text-[12px] text-muted-foreground">出口</div>
+                  </div>
+                </div>
+
+                <Button size="sm" variant="outline" className="w-full" onClick={() => go("schedule")}>
+                  查看全部调度任务 →
                 </Button>
               </div>
-              {node.kind === "query" && (
-                <Textarea value={node.sql} onChange={(e) => modify({ sql: e.target.value })} />
-              )}
-              <div className="flex flex-wrap gap-3 items-center">
-                上游{" "}
-                {f.steps
-                  .filter((x) => x !== node)
-                  .map((x) => (
-                    <label className="flex items-center gap-1" key={x.id}>
-                      <Checkbox
-                        checked={node.parents.includes(x.id)}
-                        onCheckedChange={(v) =>
-                          modify({
-                            parents: v ? [...node.parents, x.id] : node.parents.filter((k) => k !== x.id),
-                          })
-                        }
-                      />
-                      {x.label}
-                    </label>
-                  ))}
-              </div>
-            </div>
-          )}
-        </article>
+            )}
+          </div>
+        </aside>
       </div>
     </>
   );

@@ -34,6 +34,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
 }
 
+import { ConnectionDialog } from "./connection-dialog";
 const STEPS = ["1. 场景与源", "2. 选表与策略", "3. 字段映射", "4. 调度与试跑"];
 
 const SCENARIO_META: {
@@ -45,7 +46,7 @@ const SCENARIO_META: {
   {
     id: "cdc_database",
     title: "整库实时 CDC",
-    desc: "过滤原生 Binlog/WAL 源，多表实时同步",
+    desc: "持续读取变更日志，支持多表同步",
     icon: GitBranch,
   },
   {
@@ -69,7 +70,11 @@ function mapType(raw: string): string {
 
 export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenChange }: Props) {
   const { state, workspace, dispatch } = useStudio();
-  const destinations = workspace.connections.filter((c) => c.role === "destination");
+  const [adding, add] = useState(false);
+  const [replicationUser, setReplicationUser] = useState("");
+  const destinations = workspace.connections.filter(
+    (c) => c.role === "destination" && (c.kind === "duckdb" || c.status !== "standby"),
+  );
 
   const [scenario, setScenario] = useState<PipelineScenario>(initialScenario);
   const [step, setStep] = useState(0);
@@ -208,9 +213,14 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
     setStreamDrafts({});
     setMappingByTable({});
     setScriptByTable({});
+    setReplicationUser("");
     setDryRunDone(false);
   }, [sourceId, scenario, open]);
+  const streaming = enabledStreams.some((s) => s.syncMode === "cdc");
   const handleCreate = () => {
+    if (!selectedSource || !selectedDest || !name.trim() || !enabledStreams.length)
+      return toast.error("请检查管道名称、连接和选表");
+    if (streaming && !selectedSource.cdcSupported) return toast.error("该连接不支持 CDC");
     for (const item of enabledStreams) {
       const names = (mappingByTable[item.table.name] ?? getDefaultMappings(item.table.name))
         .filter((m) => m.enabled && m.transform !== "drop")
@@ -249,7 +259,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
         lagSeconds: s.syncMode === "cdc" ? 1.4 : 0,
       };
     });
-    const mainMode = streams[0]?.syncMode || "incremental_upsert";
+    const mainMode = streaming ? "cdc" : streams[0]?.syncMode || "incremental_upsert";
     const firstScript = currentMapKey
       ? (scriptByTable[currentMapKey] ?? generateBloblangFromMappings(currentMappings))
       : "";
@@ -265,6 +275,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
         destinationId: selectedDest.id,
         status: mainMode === "cdc" ? "running" : "idle",
         modeSummary: mainMode,
+        replicationUser: streaming ? replicationUser.trim() || undefined : undefined,
         schedule,
         microBatchLabel: microBatch,
         revision: 1,
@@ -298,19 +309,23 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
         {/* Stepper */}
         <div className="grid grid-cols-4 gap-2 border-y py-2">
           {STEPS.map((label, idx) => (
-            <button
-              key={label}
-              onClick={() => setStep(idx)}
-              className={`rounded-md px-2 py-1.5 text-left text-2xs font-medium transition-colors ${
-                step === idx
-                  ? "bg-primary text-primary-foreground"
-                  : idx < step
-                    ? "bg-muted text-foreground"
-                    : "text-muted-foreground hover:bg-muted/60"
-              }`}
-            >
-              {label}
-            </button>
+                <button
+                  key={label}
+                  disabled={
+                    (idx > 0 && (!selectedSource || !selectedDest || !name.trim())) ||
+                    (idx > 1 && !enabledStreams.length)
+                  }
+                  onClick={() => setStep(idx)}
+                  className={`rounded-md px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
+                    step === idx
+                      ? "bg-primary text-primary-foreground"
+                      : idx < step
+                        ? "bg-muted text-foreground"
+                        : "text-muted-foreground hover:bg-muted/60"
+                  }`}
+                >
+                  {label}
+                </button>
           ))}
         </div>
 
@@ -336,7 +351,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
           {step === 0 && (
             <div className="space-y-4">
               {/* Scenario Picker */}
-              <div className="grid gap-2.5 sm:grid-cols-3">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 {SCENARIO_META.map((item) => {
                   const Icon = item.icon;
                   const active = scenario === item.id;
@@ -345,6 +360,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
                       key={item.id}
                       onClick={() => {
                         setScenario(item.id);
+                        setMicroBatch(item.id === "cdc_database" ? "2s / 10,000 行" : "全量 Staging 切换");
                         setSchedule(item.id === "cdc_database" ? "持续流式（微批 2s）" : "每日 02:00");
                       }}
                       className={`rounded-lg border p-3 text-left transition-colors ${
@@ -363,47 +379,76 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
 
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-1.5 md:col-span-2">
-                  <Label className="text-2xs">管道标识名称</Label>
+                  <Label className="text-[12px]">任务名称</Label>
                   <Input
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    className="h-8 font-mono text-xs"
+                    className="h-8 text-[13px]"
                   />
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label className="text-2xs">
-                    源端（已按「允许数据同步」{scenario === "cdc_database" ? "+ 支持 CDC " : ""}过滤）
-                  </Label>
+                  <div className="flex h-5 items-center justify-between gap-2">
+                    <Label className="text-[12px] leading-none">
+                      {scenario === "cdc_database" ? "数据源 · 支持 CDC" : "数据源"}
+                    </Label>
+                    <Button
+                      variant="link"
+                      size="fit"
+                      className="text-[12px] leading-none text-teal-700 dark:text-teal-300"
+                      onClick={() => add(true)}
+                    >
+                      ＋ 新建数据源
+                    </Button>
+                  </div>
                   <Select value={selectedSource?.id || ""} onValueChange={setSourceId}>
-                    <SelectTrigger className="h-9 text-xs">
+                    <SelectTrigger className="h-8 w-full text-[13px]">
                       <SelectValue placeholder="无可用源端" />
                     </SelectTrigger>
                     <SelectContent>
                       {availableSources.map((s) => (
-                        <SelectItem key={s.id} value={s.id} className="text-xs">
+                        <SelectItem key={s.id} value={s.id}>
                           <span className="inline-flex items-center gap-2">
                             <DbIcon kind={s.kind} size="xs" />
-                            <span className="font-mono">{s.name}</span>
+                            <span>{s.name}</span>
                           </span>
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
+                  {!availableSources.length && (
+                    <p className="sub">没有符合条件的连接，请新建或调整已有连接的用途。</p>
+                  )}
                 </div>
-
                 <div className="space-y-1.5">
-                  <Label className="text-2xs">写入平台存储（预置托管）</Label>
+                  <div className="flex h-5 items-center justify-between gap-2">
+                    <Label className="text-[12px] leading-none">目标存储介质</Label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenChange(false);
+                        dispatch({ type: "SET_PAGE", page: "settings" });
+                      }}
+                      className="text-[12px] leading-none text-muted-foreground hover:text-foreground hover:underline"
+                    >
+                      {destinations.length > 1
+                        ? `默认 DuckDB · 共 ${destinations.length} 个`
+                        : "默认 DuckDB · 去配置"}
+                    </button>
+                  </div>
                   <Select value={selectedDest?.id || ""} onValueChange={setDestinationId}>
-                    <SelectTrigger className="h-9 text-xs">
+                    <SelectTrigger className="h-8 w-full text-[13px]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       {destinations.map((d) => (
-                        <SelectItem key={d.id} value={d.id} className="text-xs">
+                        <SelectItem key={d.id} value={d.id}>
                           <span className="inline-flex items-center gap-2">
                             <DbIcon kind={d.kind} size="xs" />
-                            <span className="font-mono">{d.name}</span>
+                            <span>{d.name}</span>
+                            {d.isDefaultDestination && (
+                              <span className="text-[12px] text-muted-foreground">默认</span>
+                            )}
                           </span>
                         </SelectItem>
                       ))}
@@ -589,6 +634,20 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
                 </div>
               </div>
 
+              {streaming && (
+                <div className="space-y-2">
+                  <Label>CDC 复制账号（可选）</Label>
+                  <Input
+                    placeholder="默认沿用数据源账号"
+                    value={replicationUser}
+                    onChange={(e) => {
+                      setReplicationUser(e.target.value);
+                      setDryRunDone(false);
+                    }}
+                  />
+                  <p className="sub">试跑时模拟检查日志读取和复制权限。</p>
+                </div>
+              )}
               <div className="rounded-lg border p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium">同步摘要</span>
@@ -636,7 +695,9 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
             <Button
               size="sm"
               onClick={() => setStep((s) => s + 1)}
-              disabled={step === 1 && enabledStreams.length === 0}
+              disabled={
+                !selectedSource || !selectedDest || !name.trim() || (step === 1 && !enabledStreams.length)
+              }
             >
               下一步
             </Button>
@@ -647,6 +708,13 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
           )}
         </DialogFooter>
       </DialogContent>
+      {adding && (
+        <ConnectionDialog
+          purpose={scenario === "cdc_database" ? "cdc_database" : "single_table_batch"}
+          onClose={() => add(false)}
+          onSaved={(c) => setSourceId(c.id)}
+        />
+      )}
     </Dialog>
   );
 }

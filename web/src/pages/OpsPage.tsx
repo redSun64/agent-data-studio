@@ -35,12 +35,15 @@ export function OpsPage() {
   if (state.activePage === "schedule")
     return (
       <>
-        <Head title="调度任务">
+        <Head
+          title="调度任务"
+          description="本地模拟调度管理：保存计划后可立即执行，浏览器不会在后台定时运行。"
+        >
           <Button size="sm" variant="outline" onClick={() => go("runs")}>
             运行实例
           </Button>
         </Head>
-        <p className="sub mb-4">本地模拟 · 保存计划后可立即执行，浏览器不会在后台定时运行。</p>
+        <div className="overflow-hidden rounded-xl border bg-card px-4 py-1">
         {flows.map((f) => (
           <div key={f.id} className="line">
             <Button variant="link" onClick={() => go("flows", f.id)}>
@@ -143,11 +146,12 @@ export function OpsPage() {
             </div>
           );
         })}
+        </div>
       </>
     );
   return (
     <>
-      <Head title="运行实例">
+      <Head title="运行实例" description="查看同步、模型与工作流 DAG 的执行诊断，支持失败续跑与按日补数据。">
         <div>
           <Pick
             label="状态"
@@ -219,7 +223,7 @@ export function OpsPage() {
             {r.flow && (
               <>
                 <div className="h-72">
-                  <Graph steps={r.flow.steps} results={r.results} />
+                  <Graph slug={w.slug} steps={r.flow.steps} results={r.results} />
                 </div>
                 <div className="flex items-center gap-3">
                   <Input className="w-44" type="date" value={date} onChange={(e) => pick(e.target.value)} />

@@ -25,11 +25,26 @@ export function YamlPage() {
       kind: "WorkspaceBundle",
       metadata: { workspace: workspace.slug, name: workspace.name },
       storage: {
-        tier: workspace.storageTier,
         controlPlane: workspace.controlPlane,
         defaultEngine:
           workspace.connections.find((c) => c.role === "destination" && c.isDefaultDestination)?.name ||
           "local_duckdb",
+        duckdb: workspace.duckdbStorage ?? {
+          mode: "local",
+          localPath:
+            workspace.connections.find((c) => c.role === "destination" && c.kind === "duckdb")
+              ?.endpointLabel || `/data/${workspace.slug}/warehouse.duckdb`,
+          parquetDir: `/data/${workspace.slug}/parquet/`,
+        },
+        externalMedia: (workspace.externalEngines ?? [])
+          .filter((e) => e.category === "storage")
+          .map((e) => ({
+            name: e.name,
+            kind: e.kind,
+            endpoint: e.endpoint,
+            enabled: e.enabled,
+            authRef: e.authRef || undefined,
+          })),
       },
       agentPolicy: {
         autonomy: workspace.autonomyPolicy,
@@ -42,17 +57,20 @@ export function YamlPage() {
           kind: c.kind,
           dialect: c.dialect,
           endpoint: c.endpointLabel,
-          readOnly: c.readOnly ?? true,
+          readOnly: true,
+          allowDirectQuery: c.allowDirectQuery,
+          allowSync: c.allowSync,
           cdcSupported: c.cdcSupported,
           secretRef: `vault://${workspace.slug}/${c.id}`,
         })),
       pipelines: workspace.pipelines.map((p) => ({
-        id:p.id,
+        id: p.id,
         name: p.name,
         scenario: p.scenario || (p.modeSummary === "cdc" ? "cdc_database" : "single_table_batch"),
         source: connName(p.sourceId),
         destination: connName(p.destinationId),
         schedule: p.schedule,
+        replicationUser: p.replicationUser,
         microBatch: p.microBatchLabel,
         streams: p.streams.map((s) => ({
           source: `${s.sourceSchema}.${s.sourceTable}`,
@@ -75,9 +93,11 @@ export function YamlPage() {
             : undefined,
         })),
       })),
-      workflows:workspace.flows??[], schedules:workspace.schedules??{},
+      workflows: workspace.flows ?? [],
+      schedules: workspace.schedules ?? {},
       models: workspace.models.map((m) => ({
-        id:m.id,upstreamAssetIds:m.upstreamAssetIds,
+        id: m.id,
+        upstreamAssetIds: m.upstreamAssetIds,
         name: m.name,
         destination: connName(m.destinationId),
         dialect: m.dialect,
@@ -121,10 +141,13 @@ export function YamlPage() {
     };
 
     if (section === "sources") return YAML.stringify({ apiVersion: "ads.io/v1", sources: fullDoc.sources });
-    if (section === "pipelines") return YAML.stringify({ apiVersion: "ads.io/v1", pipelines: fullDoc.pipelines });
+    if (section === "pipelines")
+      return YAML.stringify({ apiVersion: "ads.io/v1", pipelines: fullDoc.pipelines });
     if (section === "models") return YAML.stringify({ apiVersion: "ads.io/v1", models: fullDoc.models });
-    if (section === "tools") return YAML.stringify({ apiVersion: "ads.io/v1", tools: fullDoc.tools, apps: fullDoc.apps });
-    if (section === "endpoints") return YAML.stringify({ apiVersion: "ads.io/v1", endpoints: fullDoc.endpoints });
+    if (section === "tools")
+      return YAML.stringify({ apiVersion: "ads.io/v1", tools: fullDoc.tools, apps: fullDoc.apps });
+    if (section === "endpoints")
+      return YAML.stringify({ apiVersion: "ads.io/v1", endpoints: fullDoc.endpoints });
     return YAML.stringify(fullDoc);
   }, [workspace, section]);
 
@@ -152,14 +175,27 @@ export function YamlPage() {
     <div className="space-y-5">
       <PageHeader
         title="YAML 配置"
-        description="整个 Agent Data Studio 工作空间的统一声明式 Spec（存储档位 + Agent 策略 + 数据源 + 同步管道 + SQL 加工 + 工具 + 视图 + 端点），Git 版本化与 Control MCP 共享同一份定义。"
+        description="整个 Agent Data Studio 工作空间的统一声明式 Spec（存储介质配置 + Agent 策略 + 数据源 + 同步管道 + SQL 加工 + 工具 + 视图 + 端点），Git 版本化与 Control MCP 共享同一份定义。"
         actions={
           <>
             <CopyButton text={text} label="复制 YAML" size="sm" />
-            <Button variant="outline" size="sm" className="gap-1.5" onClick={() => toast.success(`已导出 ${workspace.slug}-full-bundle.zip（含 HTML App 资产）`)}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => toast.success(`已导出 ${workspace.slug}-full-bundle.zip（含 HTML App 资产）`)}
+            >
               <FileArchive className="h-3.5 w-3.5" /> 导出 ZIP
             </Button>
-            <Button variant="outline" size="sm" className="gap-1.5" onClick={() => { setText(generatedYaml); toast.info("已同步最新工作空间草稿"); }}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => {
+                setText(generatedYaml);
+                toast.info("已同步最新工作空间草稿");
+              }}
+            >
               <Download className="h-3.5 w-3.5" /> 同步最新草稿
             </Button>
           </>
@@ -182,7 +218,13 @@ export function YamlPage() {
           <Button variant="outline" size="sm" className="h-8 text-2xs" onClick={handlePreview}>
             Preview 校验
           </Button>
-          <Button size="sm" className="h-8 gap-1.5 text-2xs" onClick={() => { handlePreview(); }}>
+          <Button
+            size="sm"
+            className="h-8 gap-1.5 text-2xs"
+            onClick={() => {
+              handlePreview();
+            }}
+          >
             <Upload className="h-3.5 w-3.5" /> 应用至草稿
           </Button>
         </div>
@@ -193,20 +235,25 @@ export function YamlPage() {
           <CardTitle className="flex flex-wrap items-center gap-2 font-mono text-sm">
             <FileCode2 className="h-4 w-4" />
             {workspace.slug}.{section === "all" ? "bundle" : section}.yaml
-            <Badge variant="outline" className="font-mono text-3xs">ads.io/v1</Badge>
+            <Badge variant="outline" className="font-mono text-3xs">
+              ads.io/v1
+            </Badge>
             <Badge variant="secondary" className="font-mono text-3xs">
-              {workspace.storageTier} / {workspace.controlPlane}
+              duckdb / {workspace.controlPlane}
             </Badge>
           </CardTitle>
           <CardDescription className="text-2xs">
-            源库凭据仅保留 <span className="font-mono">vault://</span> 占位符，永不导出明文密码；导入只作用于当前工作空间边界。
+            源库凭据仅保留 <span className="font-mono">vault://</span>{" "}
+            占位符，永不导出明文密码；导入只作用于当前工作空间边界。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           {previewOk && (
             <div className="flex items-center gap-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-2xs text-emerald-700 dark:text-emerald-300">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
-              全链路引用校验通过：{srcCount} 个数据源 · {workspace.pipelines.length} 条管道 · {workspace.models.length} 个 SQL 加工 · {workspace.tools.length} 个工具 · {workspace.apps.length} 个视图 · {workspace.endpoints.length} 个端点。
+              全链路引用校验通过：{srcCount} 个数据源 · {workspace.pipelines.length} 条管道 ·{" "}
+              {workspace.models.length} 个 SQL 加工 · {workspace.tools.length} 个工具 ·{" "}
+              {workspace.apps.length} 个视图 · {workspace.endpoints.length} 个端点。
             </div>
           )}
           <CodeEditor value={text} onChange={setText} language="yaml" height={480} />

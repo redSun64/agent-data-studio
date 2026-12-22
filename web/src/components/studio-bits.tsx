@@ -46,8 +46,8 @@ export function StatusDot({
     error: "异常",
   };
   return (
-    <span className="inline-flex items-center gap-1.5 text-2xs font-medium text-foreground whitespace-nowrap">
-      <span className={cn("h-2 w-2 rounded-full", colorMap[status] || "bg-zinc-400")} />
+    <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-foreground whitespace-nowrap">
+      <span className={cn("h-2 w-2 rounded-full shrink-0", colorMap[status] || "bg-zinc-400")} />
       {label ?? textMap[status] ?? status}
     </span>
   );
@@ -88,7 +88,12 @@ const SYNC_MODE_META: Record<SyncMode, { label: string; tone: string }> = {
 export function SyncModeBadge({ mode }: { mode: SyncMode }) {
   const meta = SYNC_MODE_META[mode];
   return (
-    <span className={cn("inline-flex items-center rounded-md border px-2 py-0.5 text-3xs font-medium whitespace-nowrap", meta.tone)}>
+    <span
+      className={cn(
+        "inline-flex h-5.5 items-center rounded-md border px-2 text-[12px] leading-[18px] font-medium whitespace-nowrap",
+        meta.tone,
+      )}
+    >
       {meta.label}
     </span>
   );
@@ -138,10 +143,12 @@ export function PageHeader({
   actions?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-start justify-between gap-4 border-b pb-4">
-      <div className="space-y-1">
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-        <p className="text-xs text-muted-foreground">{description}</p>
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b pb-3.5">
+      <div className="min-w-0 space-y-0.5">
+        <h1 className="text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-foreground">
+          {title}
+        </h1>
+        <p className="text-[13px] leading-[20px] font-normal text-muted-foreground">{description}</p>
       </div>
       {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
     </div>

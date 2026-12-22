@@ -7,6 +7,83 @@ export const labels = {
   ready: "数据就绪",
   query: "SQL 查询",
 };
+
+export function outputNameOf(slug: string, step: Pick<Step, "label" | "outputName" | "kind">) {
+  if (step.outputName) return step.outputName;
+  const suffix = step.kind === "check" ? `_check` : step.kind === "ready" ? "" : "";
+  return `${slug}.${step.label}${suffix}`;
+}
+
+export function parseSqlTables(sql: string): string[] {
+  const cleaned = sql
+    .replace(/--.*$/gm, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  const ctes = new Set(
+    [...cleaned.matchAll(/\b(?:WITH|,)\s*["`]?(\w+)["`]?\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()),
+  );
+  const found = new Set<string>();
+  for (const m of cleaned.matchAll(/\b(?:FROM|JOIN)\s+((?:["`]?\w+["`]?\.)?["`]?\w+["`]?)/gi)) {
+    const raw = m[1].replace(/["`]/g, "");
+    const table = raw.includes(".") ? raw.split(".").pop()! : raw;
+    if (table && !ctes.has(table.toLowerCase())) found.add(table);
+  }
+  return [...found];
+}
+
+export function resolveSqlOutputs(w: Workspace, steps: Step[], node: Step): {
+  outputNames: string[];
+  matchedNodeIds: string[];
+} {
+  if (node.kind !== "model" || node.autoParseDeps === false) {
+    return { outputNames: [], matchedNodeIds: [] };
+  }
+  const m = w.models.find((x) => x.id === node.ref);
+  if (!m) return { outputNames: [], matchedNodeIds: [] };
+  const parsed = new Set(parseSqlTables(m.sql).map((t) => t.toLowerCase()));
+  for (const aid of m.upstreamAssetIds) {
+    const a = w.assets.find((x) => x.id === aid);
+    if (a) parsed.add(a.name.toLowerCase());
+  }
+  const ignored = new Set(node.ignoredAutoDeps ?? []);
+  const outputNames: string[] = [];
+  const matchedNodeIds: string[] = [];
+  for (const t of parsed) {
+    const a = w.assets.find((x) => x.name.toLowerCase() === t);
+    const outName = `${w.slug}.${a?.name ?? t}`;
+    outputNames.push(outName);
+    if (ignored.has(outName)) continue;
+    const hit = steps.find(
+      (s) =>
+        s.id !== node.id &&
+        ((a && s.ref === a.id && (s.kind === "ready" || s.kind === "check")) ||
+          (a?.pipelineId && s.kind === "sync" && s.ref === a.pipelineId) ||
+          (a?.modelId && s.kind === "model" && s.ref === a.modelId) ||
+          outputNameOf(w.slug, s).toLowerCase() === outName.toLowerCase()),
+    );
+    if (hit && !matchedNodeIds.includes(hit.id)) matchedNodeIds.push(hit.id);
+  }
+  return { outputNames: [...new Set(outputNames)], matchedNodeIds };
+}
+
+export function allOutputCandidates(w: Workspace, currentFlowId?: string) {
+  const list: { outputName: string; label: string; source: string }[] = [];
+  const seen = new Set<string>();
+  const push = (outputName: string, label: string, source: string) => {
+    if (seen.has(outputName)) return;
+    seen.add(outputName);
+    list.push({ outputName, label, source });
+  };
+  for (const a of w.assets) push(`${w.slug}.${a.name}`, a.name, "数据资产");
+  for (const m of w.models) push(`${w.slug}.${m.name}`, m.name, "SQL 模型");
+  for (const p of w.pipelines) push(`${w.slug}.${p.name}`, p.name, "数据同步");
+  for (const fl of w.flows ?? []) {
+    if (fl.id === currentFlowId) continue;
+    for (const s of fl.steps) {
+      push(outputNameOf(w.slug, s), s.label, `跨流程 · ${fl.name}`);
+    }
+  }
+  return list;
+}
 export function options(w: Workspace) {
   return [
     ...w.pipelines
@@ -26,7 +103,19 @@ export function suggest(w: Workspace, key?: string): Flow {
     if (existing) return existing.id;
     const item = list.find((s) => s.kind === kind && s.ref === ref);
     if (!item) throw Error("缺少依赖，请检查上游");
-    const node = { ...item, id: id(), parents, x: 0, y: 0, min: 1 };
+    const node: Step = {
+      ...item,
+      id: id(),
+      parents,
+      outputName: outputNameOf(w.slug, item),
+      autoParseDeps: kind === "model" ? true : undefined,
+      autoParents: kind === "model" ? [...parents] : undefined,
+      ignoredAutoDeps: kind === "model" ? [] : undefined,
+      externalDeps: [],
+      x: 0,
+      y: 0,
+      min: 1,
+    };
     steps.push(node);
     return node.id;
   }
@@ -60,9 +149,9 @@ export function layout(steps: Step[]) {
     const d = Math.max(0, ...s.parents.map((p) => depths.get(p)! + 1));
     depths.set(s.id, d);
     counts[d] = (counts[d] ?? 0) + 1;
-    sorted.push({ ...s, x: d * 240, y: (counts[d] - 1) * 108 });
+    sorted.push({ ...s, x: d * 296, y: (counts[d] - 1) * 116 });
   }
-  return sorted.map((s) => ({ ...s, y: s.y + (Math.max(...counts) - counts[s.x / 240]) * 54 }));
+  return sorted.map((s) => ({ ...s, y: s.y + (Math.max(...counts) - counts[s.x / 296]) * 58 }));
 }
 export function validate(w: Workspace, f: Flow) {
   if (!f.name.trim() || !f.steps.length) throw Error("请填写名称并添加节点");

@@ -1,4 +1,3 @@
-export type StorageTier = "L0" | "L1" | "L2";
 export type ControlPlaneKind = "sqlite" | "postgres";
 export type AutonomyPolicy = "review_required" | "safe_auto_apply" | "sandbox_auto";
 
@@ -64,6 +63,11 @@ export interface Connection {
   poolSize?: number;
   queryTimeoutSec?: number;
   sshTunnel?: boolean;
+  username?: string;
+  sshHost?: string;
+  bridgeUrl?: string;
+  jdbcDriver?: string;
+  httpAuth?: string;
   isDefaultDestination?: boolean;
   tierLabel?: string;
   compressionRatio?: string;
@@ -129,6 +133,7 @@ export interface DlqRecord {
 }
 
 export interface Pipeline {
+  replicationUser?: string;
   id: string;
   name: string;
   description: string;
@@ -151,6 +156,8 @@ export interface Pipeline {
 }
 
 export interface DataAsset {
+  description?: string;
+  folder?: string;
   id: string;
   name: string;
   schema: string;
@@ -202,6 +209,7 @@ export interface SqlModel {
   id: string;
   name: string;
   description: string;
+  folder?: string;
   destinationId: string;
   dialect: SqlDialect;
   materialization: "table" | "view" | "incremental";
@@ -225,6 +233,15 @@ export interface ToolParam {
   description: string;
 }
 
+export interface ToolOutputConfig {
+  maxRows?: number;
+  uiMaxRows?: number;
+  selectedFields?: string[];
+  includeStructured?: boolean;
+  summaryMode?: "full" | "compact";
+  includeQuery?: boolean;
+}
+
 export interface ToolDef {
   id: string;
   name: string;
@@ -237,12 +254,35 @@ export interface ToolDef {
   params: ToolParam[];
   hasApp: boolean;
   appUri?: string;
+  outputConfig?: ToolOutputConfig;
+  uiConfig?: McpAppVisualConfig;
   readOnlyGuard?: boolean;
   status: "published" | "draft" | "modified";
   revision: number;
   callsToday: number;
   avgLatencyMs: number;
   createdBy: "human" | "agent";
+}
+
+export type AppChartType = "row" | "bar" | "line" | "pie" | "funnel" | "kpi" | "progress" | "table";
+export type AppAggKind = "sum" | "avg" | "count" | "raw";
+export type AppValueFormat = "plain" | "number" | "currency" | "percent";
+export type AppPaletteKey = "teal" | "blue" | "emerald" | "slate";
+
+export interface McpAppVisualConfig {
+  chartType: AppChartType;
+  sourceAssetId?: string;
+  xField: string;
+  yField: string;
+  agg: AppAggKind;
+  sort: "desc" | "asc" | "none";
+  limit: number;
+  format: AppValueFormat;
+  palette: AppPaletteKey;
+  title: string;
+  showTitle: boolean;
+  showValues: boolean;
+  subLabel?: string;
 }
 
 export interface McpAppAsset {
@@ -255,6 +295,8 @@ export interface McpAppAsset {
   permissions: string;
   prefersBorder: boolean;
   isPrebuilt?: boolean;
+  mode?: "visual" | "html";
+  visual?: McpAppVisualConfig;
   html: string;
   updatedAt: string;
 }
@@ -357,6 +399,12 @@ export interface Step {
   y: number;
   min?: number;
   sql?: string;
+  outputName?: string;
+  autoParseDeps?: boolean;
+  autoParents?: string[];
+  ignoredAutoDeps?: string[];
+  externalDeps?: string[];
+  dependsOnPrev?: boolean;
 }
 export interface Flow {
   id: string;
@@ -372,15 +420,52 @@ export interface StepResult {
   detail: string;
   ms: number;
 }
+export type ExternalEngineKind =
+  | "flink"
+  | "spark"
+  | "clickhouse"
+  | "s3_parquet"
+  | "postgres"
+  | "dbt"
+  | "dagster"
+  | "custom";
+
+export interface ExternalEngineConfig {
+  id: string;
+  name: string;
+  kind: ExternalEngineKind;
+  category: "compute" | "storage" | "orchestrator";
+  endpoint: string;
+  description: string;
+  enabled: boolean;
+  status: "connected" | "standby" | "warning";
+  authRef?: string;
+  paramsYaml?: string;
+  lastCheckedAt: string;
+}
+
+export interface DuckdbStorageConfig {
+  mode: "local" | "s3";
+  localPath: string;
+  parquetDir: string;
+  s3Endpoint?: string;
+  s3BucketPrefix?: string;
+  s3Region?: string;
+  s3PathStyle?: boolean;
+  s3AuthRef?: string;
+}
+
 export interface Workspace {
   flows?: Flow[];
   queries?: { name: string; sql: string; connectionId: string }[];
   schedules?: Record<string, { time: string; enabled: boolean }>;
+  assetFolders?: string[];
+  duckdbStorage?: DuckdbStorageConfig;
+  externalEngines?: ExternalEngineConfig[];
   id: string;
   slug: string;
   name: string;
   description: string;
-  storageTier: StorageTier;
   controlPlane: ControlPlaneKind;
   autonomyPolicy: AutonomyPolicy;
   connections: Connection[];
