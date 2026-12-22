@@ -64,7 +64,7 @@ export function Head({
   return (
     <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b pb-3.5">
       <div className="min-w-0 space-y-0.5">
-        <h1 className="text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-foreground">
+        <h1 className="text-[22px] leading-[30px] font-semibold tracking-[-0.02em] text-foreground 2xl:text-[24px] 2xl:leading-[32px]">
           {title}
         </h1>
         {description ? <p className="text-[13px] leading-[20px] font-normal text-muted-foreground">{description}</p> : null}

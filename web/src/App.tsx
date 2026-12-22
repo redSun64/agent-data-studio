@@ -405,8 +405,8 @@ function StudioShell() {
           </div>
         </header>
 
-        <main className="min-w-0 flex-1 p-5 lg:p-6">
-          <div className="mx-auto max-w-[1440px]">
+        <main className="min-w-0 flex-1 p-5 lg:p-6 2xl:px-8 2xl:py-7">
+          <div className="mx-auto min-w-0 w-full max-w-[2400px]">
             <PageErrorBoundary
               resetKey={`${workspace.id}:${state.activePage}`}
               onReset={() => {

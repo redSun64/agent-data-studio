@@ -59,29 +59,31 @@ export function OverviewPage() {
         </Badge>
       </Head>
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 2xl:gap-4">
         {actions.map((x) => (
           <button
             key={x.name}
             onClick={x.run}
-            className="group rounded-xl border bg-card p-4 text-left transition-colors hover:border-teal-600/45 hover:bg-muted/30"
+            className="group rounded-xl border bg-card p-4 text-left transition-colors hover:border-teal-600/45 hover:bg-muted/30 2xl:p-5"
           >
             <div className="mb-3 flex items-center justify-between">
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-600/10 text-teal-700 dark:text-teal-300">
-                <x.icon className="h-4 w-4" />
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-600/10 text-teal-700 dark:text-teal-300 2xl:h-10 2xl:w-10">
+                <x.icon className="h-4 w-4 2xl:h-[18px] 2xl:w-[18px]" />
               </span>
               <ArrowUpRight className="h-4 w-4 text-muted-foreground transition-colors group-hover:text-teal-600" />
             </div>
-            <div className="text-[14px] font-semibold text-foreground">{x.name}</div>
-            <div className="mt-1 text-[12px] leading-[18px] text-muted-foreground">{x.desc}</div>
+            <div className="text-[14px] font-semibold text-foreground 2xl:text-[15px]">{x.name}</div>
+            <div className="mt-1 text-[12px] leading-[18px] text-muted-foreground 2xl:text-[13px] 2xl:leading-[20px]">
+              {x.desc}
+            </div>
           </button>
         ))}
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-[1.55fr_1fr]">
+      <div className="grid gap-5 2xl:gap-6 lg:grid-cols-[1.55fr_1fr]">
         <section className="rounded-xl border bg-card">
-          <div className="flex items-center justify-between border-b px-4 py-3">
-            <h2 className="text-[14px] font-semibold">最近运行</h2>
+          <div className="flex items-center justify-between border-b px-4 py-3 2xl:px-5 2xl:py-3.5">
+            <h2 className="text-[14px] font-semibold 2xl:text-[15px]">最近运行</h2>
             <Button size="xs" variant="ghost" onClick={() => go("runs")}>
               全部实例 →
             </Button>
@@ -90,12 +92,12 @@ export function OverviewPage() {
             {w.runInstances.slice(0, 6).map((r) => (
               <button
                 key={r.id}
-                className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[13px] transition-colors hover:bg-muted/40"
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[13px] transition-colors hover:bg-muted/40 2xl:px-5 2xl:py-3 2xl:text-[14px]"
                 onClick={() => go("runs", r.id)}
               >
                 <Activity className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                 <span className="min-w-0 flex-1 truncate font-medium">{r.targetName}</span>
-                <span className="text-[12px] text-muted-foreground tabular-nums">{r.bizDate}</span>
+                <span className="text-[12px] text-muted-foreground tabular-nums 2xl:text-[13px]">{r.bizDate}</span>
                 <StatusDot
                   status={
                     r.status === "failed"
@@ -119,8 +121,8 @@ export function OverviewPage() {
         </section>
 
         <section className="rounded-xl border bg-card">
-          <div className="flex items-center justify-between border-b px-4 py-3">
-            <h2 className="text-[14px] font-semibold">数据资产</h2>
+          <div className="flex items-center justify-between border-b px-4 py-3 2xl:px-5 2xl:py-3.5">
+            <h2 className="text-[14px] font-semibold 2xl:text-[15px]">数据资产</h2>
             <Button size="xs" variant="ghost" onClick={() => go("assets")}>
               查看全部 →
             </Button>
@@ -129,7 +131,7 @@ export function OverviewPage() {
             {w.assets.slice(0, 5).map((a) => (
               <button
                 key={a.id}
-                className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[13px] transition-colors hover:bg-muted/40"
+                className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[13px] transition-colors hover:bg-muted/40 2xl:px-5 2xl:py-3 2xl:text-[14px]"
                 onClick={() => go("assets", a.id)}
               >
                 <Table2 className="h-3.5 w-3.5 shrink-0 text-teal-600" />
