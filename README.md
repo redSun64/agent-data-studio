@@ -2,11 +2,11 @@
 
 面向 FDE（驻场部署工程师）与内部数据开发的轻量级、可扩展、Agent-First 一体化数据工作台。
 
-**交付与开发文档**　[一期交付与自测报告](docs/PHASE1_REPORT.md) · [CDC 设计与一期压测报告](docs/reports/CDC_REPORT.md) · [依赖与容器验证](docs/reports/DEPS_REPORT.md) · [实施清单与 TODO](docs/TODO.md)
+[一期修复与独立复验](docs/reports/phase1-fix/README.md) · **交付与开发文档**　[一期交付与自测报告](docs/PHASE1_REPORT.md) · [CDC 设计与一期压测报告](docs/reports/CDC_REPORT.md) · [依赖与容器验证](docs/reports/DEPS_REPORT.md) · [实施清单与 TODO](docs/TODO.md)
 
 [工作台设计与演示路径](docs/WORKBENCH.md) · [技术栈与复用决策](docs/TECH_STACK.md) · [三期开发与验收方案](docs/DEVELOPMENT.md) · [架构背景](docs/HANDOVER.md) · [CDC 设计](docs/CDC.md)
 
-## 当前阶段（一期已实现，待 Codex 独立复验）
+## 当前阶段（一期已实现，复验范围见报告）
 
 一期已将高保真前端原型落地为真实可部署的单容器服务：
 

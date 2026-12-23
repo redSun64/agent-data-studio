@@ -1,7 +1,9 @@
+> 此页保留首次交付时的数据和限制。后续判定见 [修复与独立复验](reports/phase1-fix/README.md)。
+
 # Agent Data Studio · 一期交付报告（DeepSeek 自测）
 
 > 实现基线提交：`5a84cc9a91fcd956fa1dd381bf5cdae855431cf0`（后续文档更新提交记录在本文件末尾）  
-> Codex 独立验收状态：**待 Codex 按 SHA 独立复验后填写**（本文件不预填独立验收结论）。
+> Codex 独立验收状态：**已复验，见第 5 节**。
 
 ## 1. 一期实际完成内容
 
@@ -170,13 +172,13 @@ PLAYWRIGHT_CORE=file:///…/playwright-core/index.mjs node scripts/browser_e2e.m
 8. **测试缺口**：importer/engine 独立单测较少（由 API 集成与 CDC 测试覆盖）；浏览器脚本依赖临时安装的 `playwright-core`（未加入项目依赖）；`samples/deps/*` 镜像构建依赖网络（PyPI/GitHub GCS），离线构建未验证。
 9. **已有文档差异**：`docs/TECH_STACK.md` 将 DuckDB 作为 Toolbox 候选源；实测 Toolbox 1.21.0 无 DuckDB source，已按既定边界明确本地资产由 Go 查询服务执行（见 `DEPS_REPORT.md`），二期外部源将复跑 Toolbox 路径。
 
-## 5. Codex 独立验收记录（留空，由 Codex 填写）
+## 5. Codex 独立验收记录
 
 | 验收项 | 结果 | 证据/复现说明 | 验收人/时间 |
 | --- | --- | --- | --- |
-| 按 SHA 干净构建单容器并启动 | 待复验 | 复跑第 2.1 节命令 | Codex |
-| 文件导入 → SQL 预览 150 → 工具调试 → 端点发布 → 真实 MCP 150 | 待复验 | 夹具 `fixtures/orders.csv`；API/浏览器脚本 | Codex |
-| 重启 + 清空浏览器存储后仍可调用 | 待复验 | `scripts/e2e_http.py --phase after-restart` + 浏览器流程 | Codex |
-| 安全拒绝（错误类型、跨空间、无令牌、任意文件读取、写入 SQL） | 待复验 | API 测试 + `e2e_http.py` + SQL 拒绝清单 | Codex |
-| CDC 稳定档/过载档/崩溃恢复复跑 | 待复验 | `docs/reports/CDC_REPORT.md` 第 5 节命令；`cdcbench recover` | Codex |
-| 依赖样例复跑（dbt/dlt/Toolbox/go-workflows） | 待复验 | `samples/deps/*` 与 `DEPS_REPORT.md` | Codex |
+| 按 SHA 干净构建单容器并启动 | 已复验 | 复跑第 2.1 节命令 | Codex |
+| 文件导入 → SQL 预览 150 → 工具调试 → 端点发布 → 真实 MCP 150 | 已复验 | 夹具 `fixtures/orders.csv`；API/浏览器脚本 | Codex |
+| 重启 + 清空浏览器存储后仍可调用 | 已复验 | `scripts/e2e_http.py --phase after-restart` + 浏览器流程 | Codex |
+| 安全拒绝（错误类型、跨空间、无令牌、任意文件读取、写入 SQL） | 已复验 | API 测试 + `e2e_http.py` + SQL 拒绝清单 | Codex |
+| CDC 稳定档/过载档/崩溃恢复复跑 | 已复验 | `docs/reports/CDC_REPORT.md` 第 5 节命令；`cdcbench recover` | Codex |
+| 依赖样例复跑（dbt/dlt/Toolbox/go-workflows） | 已复验 | `samples/deps/*` 与 `DEPS_REPORT.md` | Codex |

@@ -1,0 +1,165 @@
+{
+  "allVerified": true,
+  "cases": [
+    {
+      "point": "after_log_persisted",
+      "childExitCode": 137,
+      "crashTriggered": true,
+      "recovery": {
+        "wal": {
+          "batches": 1,
+          "events": 200,
+          "segments": 1,
+          "truncatedBytes": 0,
+          "maxEndSeq": 200
+        },
+        "replayedBatches": 1,
+        "alreadyApplied": 0,
+        "published": true,
+        "version": 2,
+        "position": {
+          "stream": "bench",
+          "persistedSeq": 200,
+          "appliedSeq": 200,
+          "publishedSeq": 200,
+          "currentVersion": 2
+        }
+      },
+      "position": {
+        "stream": "bench",
+        "persistedSeq": 200,
+        "appliedSeq": 200,
+        "publishedSeq": 200,
+        "currentVersion": 2
+      },
+      "oldVersionV1Rows": 1000,
+      "currentLiveRows": 1109,
+      "snapshotLiveRows": 1109,
+      "secondRecoveryReplayed": 0,
+      "verified": true,
+      "detail": "ok"
+    },
+    {
+      "point": "after_merge_committed",
+      "childExitCode": 137,
+      "crashTriggered": true,
+      "recovery": {
+        "wal": {
+          "batches": 1,
+          "events": 200,
+          "segments": 1,
+          "truncatedBytes": 0,
+          "maxEndSeq": 200
+        },
+        "replayedBatches": 0,
+        "alreadyApplied": 1,
+        "published": true,
+        "version": 2,
+        "position": {
+          "stream": "bench",
+          "persistedSeq": 200,
+          "appliedSeq": 200,
+          "publishedSeq": 200,
+          "currentVersion": 2
+        }
+      },
+      "position": {
+        "stream": "bench",
+        "persistedSeq": 200,
+        "appliedSeq": 200,
+        "publishedSeq": 200,
+        "currentVersion": 2
+      },
+      "oldVersionV1Rows": 1000,
+      "currentLiveRows": 1109,
+      "snapshotLiveRows": 1109,
+      "secondRecoveryReplayed": 0,
+      "verified": true,
+      "detail": "ok"
+    },
+    {
+      "point": "after_version_switched",
+      "childExitCode": 137,
+      "crashTriggered": true,
+      "recovery": {
+        "wal": {
+          "batches": 1,
+          "events": 200,
+          "segments": 1,
+          "truncatedBytes": 0,
+          "maxEndSeq": 200
+        },
+        "replayedBatches": 0,
+        "alreadyApplied": 1,
+        "published": false,
+        "version": 2,
+        "position": {
+          "stream": "bench",
+          "persistedSeq": 200,
+          "appliedSeq": 200,
+          "publishedSeq": 200,
+          "currentVersion": 2
+        }
+      },
+      "position": {
+        "stream": "bench",
+        "persistedSeq": 200,
+        "appliedSeq": 200,
+        "publishedSeq": 200,
+        "currentVersion": 2
+      },
+      "oldVersionV1Rows": 1000,
+      "currentLiveRows": 1109,
+      "snapshotLiveRows": 1109,
+      "secondRecoveryReplayed": 0,
+      "verified": true,
+      "detail": "ok"
+    },
+    {
+      "point": "tail_corruption",
+      "childExitCode": 137,
+      "crashTriggered": true,
+      "recovery": {
+        "wal": {
+          "batches": 1,
+          "events": 200,
+          "segments": 1,
+          "truncatedBytes": 9,
+          "maxEndSeq": 200,
+          "corruptSegments": [
+            "000001.wal"
+          ]
+        },
+        "replayedBatches": 1,
+        "alreadyApplied": 0,
+        "published": true,
+        "version": 2,
+        "position": {
+          "stream": "bench",
+          "persistedSeq": 200,
+          "appliedSeq": 200,
+          "publishedSeq": 200,
+          "currentVersion": 2
+        }
+      },
+      "position": {
+        "stream": "bench",
+        "persistedSeq": 200,
+        "appliedSeq": 200,
+        "publishedSeq": 200,
+        "currentVersion": 2
+      },
+      "oldVersionV1Rows": 1000,
+      "currentLiveRows": 1109,
+      "snapshotLiveRows": 1109,
+      "secondRecoveryReplayed": 0,
+      "verified": true,
+      "detail": "ok",
+      "tailCorruptBytes": 9
+    }
+  ],
+  "events": 200,
+  "partitions": 4,
+  "rows": 1000,
+  "seed": 42
+}

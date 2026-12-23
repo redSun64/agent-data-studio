@@ -1,3 +1,5 @@
+> 此页保留首次交付时的数据和限制。后续判定见 [修复与独立复验](phase1-fix/README.md)。
+
 # 一期 CDC 专项性能验证报告
 
 > 被测代码：见仓库一期实现提交（提交 SHA 记录在 `docs/PHASE1_REPORT.md` / `docs/TODO.md`）。所有 JSON 原始数据在 `docs/reports/cdc/`，可用脚本独立复跑。  
