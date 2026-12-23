@@ -16,7 +16,7 @@
 
 | 阶段 | 交付范围 | DeepSeek 提交与自测 | Codex 独立复验 |
 | --- | --- | --- | --- |
-| 一期 | 单容器、文件入仓、查询、真实 MCP 消费、依赖验证与 [CDC 压测](CDC.md) | 已自测通过，提交 `__IMPLEMENTATION_COMMIT__`；报告 [PHASE1_REPORT.md](PHASE1_REPORT.md)、[CDC_REPORT.md](reports/CDC_REPORT.md)、[DEPS_REPORT.md](reports/DEPS_REPORT.md) | 待复验（未填写） |
+| 一期 | 单容器、文件入仓、查询、真实 MCP 消费、依赖验证与 [CDC 压测](CDC.md) | 已自测通过，提交 `5a84cc9a91fcd956fa1dd381bf5cdae855431cf0`；报告 [PHASE1_REPORT.md](PHASE1_REPORT.md)、[CDC_REPORT.md](reports/CDC_REPORT.md)、[DEPS_REPORT.md](reports/DEPS_REPORT.md) | 待复验（未填写） |
 | 二期 | 只读直连、dlt 增量、dbt 建模、质量与资产版本、S3 | 未开始 | 未验证 |
 | 三期 | 持久 DAG、补数恢复、Control MCP、升级与回归 | 未开始 | 未验证 |
 

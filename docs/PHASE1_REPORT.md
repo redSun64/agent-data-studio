@@ -1,6 +1,6 @@
 # Agent Data Studio · 一期交付报告（DeepSeek 自测）
 
-> 实现基线提交：`__IMPLEMENTATION_COMMIT__`（后续文档更新提交记录在本文件末尾）  
+> 实现基线提交：`5a84cc9a91fcd956fa1dd381bf5cdae855431cf0`（后续文档更新提交记录在本文件末尾）  
 > Codex 独立验收状态：**待 Codex 按 SHA 独立复验后填写**（本文件不预填独立验收结论）。
 
 ## 1. 一期实际完成内容
