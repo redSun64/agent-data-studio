@@ -49,7 +49,7 @@ export function OverviewPage() {
   const { production } = useStudio();
   const actions = [
     { icon: FileUp, name: "导入文件", desc: "上传 Excel 或 CSV 快速建表", disabled: false, run: () => go("import") },
-    { icon: Database, name: "连接数据源", desc: production ? "二期开放：只读直连与同步入仓" : "直连只读查询，或同步入库 DuckDB", disabled: production, run: () => go("connections", "new") },
+    { icon: Database, name: "连接数据源", desc: "直连只读查询，或同步入库 DuckDB", disabled: false, run: () => go("connections", "new") },
     { icon: SquareTerminal, name: "SQL 开发", desc: "按目录浏览资产并加工建模", disabled: false, run: () => go("sql") },
     { icon: Workflow, name: "编排工作流", desc: production ? "三期开放：持久 DAG 与调度" : "通过任务 DAG 配置依赖与调度", disabled: production, run: () => go("flows") },
   ];

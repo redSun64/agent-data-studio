@@ -27,7 +27,9 @@ try {
   await page.goto(BASE + "/", { waitUntil: "networkidle" });
   const body0 = await page.locator("body").innerText();
   assert.ok(body0.includes("生产模式"), "production mode marker missing");
-  assert.ok(await page.getByRole("button", { name: /连接数据源/ }).first().isDisabled(), "unconnected data-source action should be disabled");
+  await page.getByRole("button", { name: /连接数据源/ }).first().click();
+  await page.getByRole("dialog").first().waitFor({state:"visible",timeout:5000});
+  await page.goto(BASE + "/", { waitUntil: "networkidle" });
   summary.emptyWorkspace = body0.includes("导入第一张表");
 
   // 1) Import CSV through real backend preview + type correction UI.
