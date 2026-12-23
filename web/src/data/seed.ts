@@ -838,8 +838,8 @@ GROUP BY 1, 2`,
   order_count,
   gmv_yuan
 FROM main.mart_daily_sales
-WHERE region = :region
-  AND sale_date >= CURRENT_DATE - CAST(:days AS INTEGER)
+WHERE sale_date >= CURRENT_DATE - CAST(:days AS INTEGER)
+  {{if .region}} AND region = :region {{end}}
 ORDER BY sale_date DESC, gmv_yuan DESC
 LIMIT 50;`,
       },

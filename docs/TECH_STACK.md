@@ -15,6 +15,7 @@ Go 模块化单体内嵌 Web。标准容器随附锁版的 Python 环境，Go �
 | 控制面 | SQLite、sqlc、goose | 多实例切 PostgreSQL | 已定待实现 |
 | 分析面 | duckdb-go、DuckDB、Parquet、本地目录 | RustFS/S3 同一资产接口 | 已定待实现 |
 | 数据集成 | DuckDB 文件读取、Excelize、dlt 数据库与 API 抽取 | Airbyte 只通过落地数据互通 | 已定待实现 |
+| CDC | Go 微批、持久日志、DuckDB MERGE、分区快照 | 后续原生采集与 ClickHouse / PostgreSQL Sink | [一期压测](CDC.md)待执行 |
 | 转换与测试 | 临时 SQL 用 DuckDB，模型用 dbt Core + dbt-duckdb 和 dbt Tests | uv 锁定 Python 环境 | 已定待实现 |
 | 调度执行 | robfig/cron + go-workflows | Dagster 外部适配 | 已定待实现 |
 | 数据服务 | MCP Toolbox 参数工具、官方 MCP Go SDK、MCP Apps SDK | 本地资产由 Go 查询服务持有连接 | 已定待实现 |

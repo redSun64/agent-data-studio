@@ -34,10 +34,8 @@
 
 ### 2.2 CDC 与无 Kafka 缓冲原则
 - **原生 CDC**：MySQL（`go-mysql`, MIT）与 PostgreSQL（`pglogrepl`, MIT）直接订阅 Binlog / WAL，不依赖 Debezium + Kafka + JVM；国产库（达梦/金仓/Oracle）先走 `jdbc-bridge` 只读直连 + 水位线增量。
-- **无 Kafka 三层缓冲**：① Go 有界内存队列（微批 2s / 10,000 行 + 背压防 OOM）→ ② 可选本地临时 Parquet / WAL Spill → ③ 幂等写入目标端成功后再原子推进 Checkpoint 位点。按至少一次投递设计，结合幂等写入与故障恢复，不承诺跨库恰好一次。
-- **连接用途开关（不硬拆两套数据源）**：每个外部数据源统一录入，通过两个开关控制下游自动过滤：
-  - `allowDirectQuery`：允许直连查询 → 出现在 `工具与调试`（默认开启只读 SQL/命令护栏）
-  - `allowSync`：允许数据同步 → 出现在 `同步管道` 源端（开启后才展开 CDC 预检与可选 `separateCdcAccount` 独立复制账号）
+- [CDC 设计与一期压测](CDC.md) 统一规定缓冲、归并、发布与位点恢复。原生采集留作扩展，一期使用合成事件驱动真实存储路径。
+- 外部连接用途互斥。分析直连仅允许只读 SQL 与工具，数据集成仅选同步用途连接。复制账号和 CDC 预检归同步任务管理。
 
 ### 2.3 开源协议红线
 - **允许复用/组合**：`Apache-2.0` / `MIT` / `BSD` / `MPL-2.0`（不改源码），如 `Conduit`、`OLake`、`Bento`、`go-mysql`、`pglogrepl`、`DuckDB`、`ClickHouse`、`River`。

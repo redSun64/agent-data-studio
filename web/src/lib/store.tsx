@@ -1079,8 +1079,15 @@ function normalizeWorkspace(ws: Workspace): Workspace {
     models,
     tools: (ws.tools ?? seedMatch.tools).map((t) => {
       const seedTool = seedMatch.tools.find((st) => st.id === t.id);
+      // Only upgrade the unedited v4 demo. Preserve saved statements and release snapshots.
+      const oldSalesSql = seedTool?.content.replace(
+        "WHERE sale_date >= CURRENT_DATE - CAST(:days AS INTEGER)\n  {{if .region}} AND region = :region {{end}}",
+        "WHERE region = :region\n  AND sale_date >= CURRENT_DATE - CAST(:days AS INTEGER)",
+      );
       return {
         ...t,
+        content: seedTool && t.id === "tool-daily-trend" && t.revision === 4 && t.content === oldSalesSql
+          ? seedTool.content : t.content,
         params: t.params ?? [],
         outputConfig: t.outputConfig ?? seedTool?.outputConfig ?? { maxRows: 50, includeStructured: true, summaryMode: "full" },
         uiConfig: t.uiConfig ?? seedTool?.uiConfig,

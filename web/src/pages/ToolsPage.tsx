@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import {parseToolSql, renderToolSql} from "@/lib/tool-sql";
+import { useRef, useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   BarChartHorizontal,
@@ -150,9 +151,10 @@ export function ToolsPage() {
   useEffect(() => {
     setDraft(activeTool);
     if (activeTool) {
-      const defaults: Record<string, string> = {};
+      const defaults: Record<string, string> = Object.create(null);
       for (const p of activeTool.params) defaults[p.name] = p.defaultValue || "";
-      setParamValues(defaults);
+      setParamValues({});
+      setParamJsonMode(false);
       setParamJsonText(JSON.stringify(defaults, null, 2));
     }
     setDebugResult(null);
@@ -285,6 +287,21 @@ export function ToolsPage() {
   const directSources = queryableConnections.filter((c) => c.role === "source");
   const storageTargets = queryableConnections.filter((c) => c.role === "destination");
 
+  const wrapCondition=useRef<((name:string)=>void) | null>(null);
+  const parsed=useMemo(()=>{
+    if(draft?.kind!=="sql") return;
+    try { return {...parseToolSql(draft.content,draft.params),error:""}; }
+    catch(e){return {missing:[],controls:[],error:(e as Error).message};}
+  },[draft?.kind,draft?.content,draft?.params]);
+  const templateError=parsed?.error || (parsed?.missing.length ? "缺少参数定义 "+parsed.missing.join(", ") : "");
+  const preview=useMemo(()=>{
+    if(draft?.kind!=="sql") return;
+    try {
+      const values=paramJsonMode?JSON.parse(paramJsonText):paramValues;
+      return {result:renderToolSql(draft.content,draft.params,values)};
+    }catch(e){return {error:(e as Error).message};}
+  },[draft,paramJsonMode,paramJsonText,paramValues]);
+  useEffect(()=>{setDebugResult(null)},[draft?.content,draft?.connectionId,draft?.params,paramJsonMode,paramJsonText,paramValues]);
   const handleSave = () => {
     if (!draft) return false;
     if (
@@ -295,6 +312,7 @@ export function ToolsPage() {
       toast.error("请填写唯一工具名与查询内容");
       return false;
     }
+    if(templateError){toast.error(templateError);return false;}
     const next: ToolDef = {
       ...draft,
       status: draft.status === "published" ? "modified" : draft.status,
@@ -350,19 +368,10 @@ export function ToolsPage() {
     if (draft.kind === "sql") {
       setDebugResult(null);
       try {
-        const values = paramJsonMode ? JSON.parse(paramJsonText) : paramValues;
-        const bindings: Record<string, string | number> = {};
-        let renderedSql = draft.content;
-        for (const p of draft.params) {
-          const v = values[p.name] ?? p.defaultValue;
-          if (p.required && String(v).trim() === "") throw Error("请填写 " + p.name);
-          if (p.type === "number" && !Number.isFinite(Number(v))) throw Error("请填写数字 " + p.name);
-          bindings[p.name] = p.type === "number" ? Number(v) : String(v);
-          const literal = p.type === "number" ? String(Number(v)) : `'${String(v).replaceAll("'", "''")}'`;
-          renderedSql = renderedSql.replaceAll(`:${p.name}`, literal);
-        }
+        if (!preview?.result) throw Error(preview?.error || "请检查参数");
+        const {sql, renderedSql, bindings}=preview.result;
         const start = performance.now();
-        const r = await query(workspace, draft.connectionId, draft.content, bindings);
+        const r = await query(workspace, draft.connectionId, sql, bindings);
         const rows = r.rows;
         setDebugResult({
           latencyMs: Math.round(performance.now() - start),
@@ -1057,16 +1066,39 @@ export function ToolsPage() {
                         ? "Redis / Valkey 命令模板"
                         : `参数化 SQL 模板（statement · ${draft.dialect}）`}
                   </Label>
-                  <span className="font-mono text-3xs text-muted-foreground">
-                    {draft.kind === "sql" ? "使用 :param 命名占位符绑定参数" : "使用 {{param}} 模板变量"}
-                  </span>
+                  {draft.kind === "sql" ? <div className="flex items-center gap-2">
+                    <span className="text-3xs text-muted-foreground">用 <code>:name</code> 绑定值</span>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="outline" size="sm" className="h-7 gap-1 text-xs"><Filter className="size-3"/>插入条件<ChevronDown className="size-3"/></Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="w-[352px] max-w-[90vw]">
+                        <DropdownMenuLabel>选中 SQL 后包裹条件，或在光标处插入筛选</DropdownMenuLabel>
+                        {draft.params.length===0 && <DropdownMenuItem disabled>请先添加参数</DropdownMenuItem>}
+                        {draft.params.map((p,i)=><DropdownMenuItem key={i} disabled={!/^[A-Za-z_]\w*$/.test(p.name)} onSelect={()=>wrapCondition.current?.(p.name)}>
+                          <code>{"{{if ."+p.name+"}}"}</code><span className="ml-auto text-muted-foreground">{p.type==="boolean"?"为真":p.type==="number"?"非零":"非空"}</span>
+                        </DropdownMenuItem>)}
+                        <DropdownMenuSeparator/>
+                        <div className="px-2 py-1.5 text-xs text-muted-foreground">也可手写比较条件和分支</div>
+                        <pre className="whitespace-pre-wrap px-2 pb-2 text-xs">{'{{if eq .sort "sales"}} ORDER BY sales DESC\n{{else}} ORDER BY id {{end}}'}</pre>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div> : <span className="text-xs text-muted-foreground">使用 {"{{param}}"} 模板变量</span>}
                 </div>
                 <CodeEditor
+                  onWrapReady={(wrap)=>{wrapCondition.current=wrap;}}
                   value={draft.content}
                   onChange={(val) => setDraft({ ...draft, content: val })}
                   language={draft.kind === "sql" ? "sql" : "plaintext"}
                   height={250}
                 />
+                {parsed && (templateError ? <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
+                  {templateError}
+                  {!!parsed.missing.length && <Button variant="outline" size="sm" className="h-6" onClick={()=>setDraft({...draft,params:[...draft.params,...parsed.missing.map(name=>({name,type:"string" as const,required:false,defaultValue:"",description:""}))]})}>补齐参数</Button>}
+                </div> : parsed.controls.length>0 && <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  条件参数 <code>{parsed.controls.join(", ")}</code>
+                  <Button variant="link" size="sm" className="h-6 px-1 text-xs" onClick={()=>setPlaygroundOpen(true)}>预览条件 SQL</Button>
+                </div>)}
               </div>
 
               {/* Row 4: Clean Table Parameter Definition (matching Studio!) */}
@@ -1075,8 +1107,7 @@ export function ToolsPage() {
                   <div>
                     <div className="text-xs font-medium">入参定义与参数绑定 ({draft.params.length})</div>
                     <div className="text-3xs text-muted-foreground">
-                      使用 <span className="font-mono">{"{name}"}</span> /{" "}
-                      <span className="font-mono">:name</span> 自动与查询占位符对齐。
+                      {draft.kind==="sql"?"条件与占位符共用入参。未传时使用默认值，显式清空可跳过非空条件。":"按模板中的变量名称定义入参。"}
                     </div>
                   </div>
                   <Button variant="outline" size="sm" className="h-7 gap-1 text-2xs" onClick={addParam}>
@@ -1384,7 +1415,13 @@ export function ToolsPage() {
                 <button
                   onClick={() => {
                     if (!paramJsonMode) {
-                      setParamJsonText(JSON.stringify(paramValues, null, 2));
+                      setParamJsonText(JSON.stringify(Object.fromEntries((draft?.params??[]).map(p=>[p.name,paramValues[p.name]??p.defaultValue])), null, 2));
+                    }else{
+                      try{
+                        const raw=JSON.parse(paramJsonText);
+                        if(!raw||typeof raw!=="object"||Array.isArray(raw)) throw Error();
+                        setParamValues(Object.fromEntries(Object.entries(raw).map(([k,v])=>[k,String(v??"")])));
+                      }catch{toast.error("请输入 JSON 对象");return;}
                     }
                     setParamJsonMode((v) => !v);
                   }}
@@ -1407,7 +1444,7 @@ export function ToolsPage() {
                         <span className="font-mono text-3xs text-muted-foreground">{p.type}</span>
                       </div>
                       <Input
-                        value={paramValues[p.name] ?? ""}
+                        aria-label={p.name} value={paramValues[p.name] ?? p.defaultValue ?? ""}
                         onChange={(e) => setParamValues({ ...paramValues, [p.name]: e.target.value })}
                         placeholder={p.description}
                         className="h-8 font-mono text-xs"
@@ -1417,7 +1454,12 @@ export function ToolsPage() {
                 </div>
               )}
 
-              <Button className="w-full gap-1.5" onClick={() => void runDebug()}>
+              {preview?.error && <div role="alert" className="text-xs text-destructive">{preview.error}</div>}
+              {preview?.result && preview.result.total>0 && <section className="rounded-md border bg-muted/30 p-3 text-xs">
+                <div className="mb-2 flex justify-between font-medium">条件展开预览<span className="text-muted-foreground">命中 {preview.result.hits} / {preview.result.total}</span></div>
+                <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words font-mono leading-5">{preview.result.sql.trim()}</pre>
+              </section>}
+              <Button disabled={!!preview?.error} className="w-full gap-1.5" onClick={() => void runDebug()}>
                 <Play className="h-3.5 w-3.5" /> 运行 Tool 测试
               </Button>
             </div>

@@ -2,7 +2,7 @@
 
 面向 FDE（驻场部署工程师）与内部数据开发的轻量级、云原生、Agent-First 数据工作台（原型阶段）。
 
-**开发入口**　[DeepSeek 实施与 Codex 验收方案](docs/DEVELOPMENT.md) · [阶段进度](docs/TODO.md)
+**开发入口**　[DeepSeek 任务提示词](docs/DEEPSEEK.md) · [CDC 设计与一期压测](docs/CDC.md) · [DeepSeek 实施与 Codex 验收方案](docs/DEVELOPMENT.md) · [阶段进度](docs/TODO.md)
 
 [工作台设计与演示路径](docs/WORKBENCH.md) · [技术栈与复用决策](docs/TECH_STACK.md) · [架构背景](docs/HANDOVER.md)
 
