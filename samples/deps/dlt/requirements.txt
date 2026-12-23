@@ -1,2 +1,4 @@
-dlt[parquet]==1.34.0
+dlt[parquet,s3]==1.34.0
+sqlalchemy==2.0.44
+psycopg2-binary==2.9.11
 duckdb==1.4.4

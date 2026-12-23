@@ -19,60 +19,72 @@ var openapiYAML []byte
 var slugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
 type builtinConnection struct {
-	ID                   string           `json:"id"`
-	Name                 string           `json:"name"`
-	Role                 string           `json:"role"`
-	Kind                 string           `json:"kind"`
-	Dialect              string           `json:"dialect"`
-	EndpointLabel        string           `json:"endpointLabel"`
-	Database             string           `json:"database"`
-	Schema               string           `json:"schema"`
-	Status               string           `json:"status"`
-	CDCSupported         bool             `json:"cdcSupported"`
-	ReadOnly             bool             `json:"readOnly"`
-	AllowDirectQuery     bool             `json:"allowDirectQuery"`
-	AllowSync            bool             `json:"allowSync"`
-	IsDefaultDestination bool             `json:"isDefaultDestination"`
-	TierLabel            string           `json:"tierLabel"`
-	LastCheckedAt        string           `json:"lastCheckedAt"`
-	Tables               []any            `json:"tables"`
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	Role                 string `json:"role"`
+	Kind                 string `json:"kind"`
+	Dialect              string `json:"dialect"`
+	EndpointLabel        string `json:"endpointLabel"`
+	Host                 string `json:"host,omitempty"`
+	Port                 int    `json:"port,omitempty"`
+	Database             string `json:"database"`
+	Schema               string `json:"schema"`
+	Username             string `json:"username,omitempty"`
+	SecretRef            string `json:"secretRef,omitempty"`
+	Purpose              string `json:"purpose,omitempty"`
+	SSLMode              string `json:"sslMode,omitempty"`
+	QueryTimeoutSec      int    `json:"queryTimeoutSec,omitempty"`
+	PoolSize             int    `json:"poolSize,omitempty"`
+	Revision             int    `json:"revision,omitempty"`
+	StatusMessage        string `json:"statusMessage,omitempty"`
+	Status               string `json:"status"`
+	CDCSupported         bool   `json:"cdcSupported"`
+	ReadOnly             bool   `json:"readOnly"`
+	AllowDirectQuery     bool   `json:"allowDirectQuery"`
+	AllowSync            bool   `json:"allowSync"`
+	IsDefaultDestination bool   `json:"isDefaultDestination"`
+	TierLabel            string `json:"tierLabel"`
+	LastCheckedAt        string `json:"lastCheckedAt"`
+	Tables               []any  `json:"tables"`
 }
 
 type workspaceState struct {
 	model.Workspace
-	Connections    []builtinConnection    `json:"connections"`
-	Assets         []model.Asset          `json:"assets"`
-	Models         []any                  `json:"models"`
-	Pipelines      []any                  `json:"pipelines"`
-	DLQRecords     []any                  `json:"dlqRecords"`
-	RunInstances   []model.Run            `json:"runInstances"`
-	Tools          []model.Tool           `json:"tools"`
-	Apps           []any                  `json:"apps"`
-	Endpoints      []model.Endpoint       `json:"endpoints"`
-	Releases       []model.Release        `json:"releases"`
-	ChangeRequests []any                  `json:"changeRequests"`
-	AuditEvents    []model.AuditEvent     `json:"auditEvents"`
-	APIKeys        []model.APIKey         `json:"apiKeys"`
-	Queries        []any                  `json:"queries"`
-	Flows          []any                  `json:"flows"`
-	Schedules      map[string]any         `json:"schedules"`
-	ExternalEngines []any                 `json:"externalEngines"`
+	Connections     []builtinConnection `json:"connections"`
+	Assets          []model.Asset       `json:"assets"`
+	Models          []any               `json:"models"`
+	Pipelines       []any               `json:"pipelines"`
+	DLQRecords      []any               `json:"dlqRecords"`
+	RunInstances    []model.Run         `json:"runInstances"`
+	Tools           []model.Tool        `json:"tools"`
+	Apps            []any               `json:"apps"`
+	Endpoints       []model.Endpoint    `json:"endpoints"`
+	Releases        []model.Release     `json:"releases"`
+	ChangeRequests  []any               `json:"changeRequests"`
+	AuditEvents     []model.AuditEvent  `json:"auditEvents"`
+	APIKeys         []model.APIKey      `json:"apiKeys"`
+	SyncJobs        []model.SyncJob     `json:"syncJobs"`
+	Queries         []any               `json:"queries"`
+	Flows           []any               `json:"flows"`
+	Schedules       map[string]any      `json:"schedules"`
+	ExternalEngines []any               `json:"externalEngines"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"mode":        "production",
-		"version":     s.cfg.Version,
-		"commit":      s.cfg.BuildCommit,
+		"status":       "ok",
+		"mode":         "production",
+		"version":      s.cfg.Version,
+		"commit":       s.cfg.BuildCommit,
 		"controlPlane": "sqlite",
-		"engine":      "duckdb",
+		"engine":       "duckdb",
 		"capabilities": map[string]any{
-			"fileImport":       true,
-			"sqlQuery":         true,
-			"sqlModelMaterialization": false,
-			"externalConnections": false,
-			"workflows":        false,
+			"fileImport":              true,
+			"sqlQuery":                true,
+			"sqlModelMaterialization": true,
+			"externalConnections":     true,
+			"dltSync":                 true,
+			"workflows":               false,
 		},
 	})
 }
@@ -169,10 +181,41 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 		CDCSupported: false, ReadOnly: false, AllowDirectQuery: false, AllowSync: true,
 		IsDefaultDestination: true, TierLabel: "默认", LastCheckedAt: model.NowISO(), Tables: []any{},
 	}
+	connections := []builtinConnection{conn}
+	extConns, err := s.store.ListConnections(ctx, ws.ID)
+	if err != nil {
+		return workspaceState{}, err
+	}
+	for _, c := range extConns {
+		tables := make([]any, 0, len(c.Tables))
+		for _, t := range c.Tables {
+			tables = append(tables, t)
+		}
+		connections = append(connections, builtinConnection{
+			ID: c.ID, Name: c.Name, Role: "source", Kind: c.Kind, Dialect: c.Dialect,
+			EndpointLabel: c.EndpointLabel, Host: c.Host, Port: c.Port, Database: c.Database, Schema: c.Schema,
+			Username: c.Username, SecretRef: c.SecretRef, Purpose: c.Purpose, SSLMode: c.SSLMode,
+			QueryTimeoutSec: c.QueryTimeoutSec, PoolSize: c.PoolSize, Revision: c.Revision, StatusMessage: c.StatusMessage, Status: c.Status,
+			CDCSupported: c.CDCSupported, ReadOnly: true, AllowDirectQuery: c.AllowDirectQuery, AllowSync: c.AllowSync,
+			LastCheckedAt: c.LastCheckedAt, Tables: tables,
+		})
+	}
+	modelsList, err := s.store.ListModels(ctx, ws.ID)
+	if err != nil {
+		return workspaceState{}, err
+	}
+	syncJobs, err := s.store.ListSyncJobs(ctx, ws.ID)
+	if err != nil {
+		return workspaceState{}, err
+	}
+	modelsAny := make([]any, 0, len(modelsList))
+	for _, m := range modelsList {
+		modelsAny = append(modelsAny, m)
+	}
 	return workspaceState{
-		Workspace: ws, Connections: []builtinConnection{conn}, Assets: assets, Models: []any{}, Pipelines: []any{},
+		Workspace: ws, Connections: connections, Assets: assets, Models: modelsAny, Pipelines: []any{},
 		DLQRecords: []any{}, RunInstances: runs, Tools: tools, Apps: []any{}, Endpoints: endpoints, Releases: releases,
-		ChangeRequests: []any{}, AuditEvents: audit, APIKeys: keys, Queries: []any{}, Flows: []any{},
+		ChangeRequests: []any{}, AuditEvents: audit, APIKeys: keys, SyncJobs: syncJobs, Queries: []any{}, Flows: []any{},
 		Schedules: map[string]any{}, ExternalEngines: []any{},
 	}, nil
 }

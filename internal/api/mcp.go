@@ -19,10 +19,10 @@ import (
 )
 
 type mcpReqCtx struct {
-	ws        model.Workspace
-	release   model.Release
-	endpoint  model.ReleaseEndpoint
-	actor     string
+	ws           model.Workspace
+	release      model.Release
+	endpoint     model.ReleaseEndpoint
+	actor        string
 	toolVersions []model.ToolVersion
 }
 
@@ -188,7 +188,7 @@ func (s *Server) callMCPTool(ctx context.Context, mc *mcpReqCtx, tv model.ToolVe
 		ID: tv.ToolID, Name: tv.Name, Description: tv.Description, SourceMode: tv.SourceMode, ConnectionID: tv.ConnectionID,
 		Dialect: tv.Dialect, Kind: tv.Kind, Content: tv.Content, Params: tv.Params, OutputConfig: tv.OutputConfig,
 	}
-	res, err := s.executeToolConfig(ctx, pins, cfg, input)
+	res, err := s.executeToolConfig(ctx, mc.ws.ID, pins, cfg, input)
 	dur := time.Since(start).Milliseconds()
 	if err != nil {
 		s.recordToolRun(ctx, mc.ws.ID, mc.actor, tv.ToolID, tv.Name, "failed", 0, dur, err.Error())

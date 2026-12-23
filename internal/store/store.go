@@ -163,9 +163,8 @@ func NewID(prefix string) string {
 
 // ---------- assets ----------
 
-const assetCols = `a.id, a.workspace_id, a.name, a.schema_name, a.connection_id, a.storage_engine, a.dialect, a.origin, a.description, a.folder, a.current_version_id,
+const assetCols = `a.id, a.workspace_id, a.model_id, a.source_job_id, a.name, a.schema_name, a.connection_id, a.storage_engine, a.dialect, a.origin, a.description, a.folder, a.current_version_id,
 COALESCE(v.version, 0), COALESCE(v.row_count, 0), COALESCE(v.size_bytes, 0), COALESCE(v.columns_json, '[]'), COALESCE(v.sample_rows_json, '[]'), a.created_at, a.updated_at`
-
 
 func (s *Store) ListAssets(ctx context.Context, wsID string) ([]model.Asset, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+assetCols+` FROM assets a LEFT JOIN asset_versions v ON v.id = a.current_version_id WHERE a.workspace_id = ? ORDER BY a.created_at DESC`, wsID)
@@ -178,7 +177,7 @@ func (s *Store) ListAssets(ctx context.Context, wsID string) ([]model.Asset, err
 		var a model.Asset
 		var cols, samples string
 		var size int64
-		if err := rows.Scan(&a.ID, &a.WorkspaceID, &a.Name, &a.Schema, &a.ConnectionID, &a.StorageEngine, &a.Dialect, &a.Origin, &a.Description, &a.Folder, &a.CurrentVersionID,
+		if err := rows.Scan(&a.ID, &a.WorkspaceID, &a.ModelID, &a.SourceJobID, &a.Name, &a.Schema, &a.ConnectionID, &a.StorageEngine, &a.Dialect, &a.Origin, &a.Description, &a.Folder, &a.CurrentVersionID,
 			&a.CurrentVersion, &a.RowCount, &size, &cols, &samples, &a.CreatedAt, &a.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -203,7 +202,7 @@ func (s *Store) GetAsset(ctx context.Context, wsID, assetID string) (model.Asset
 	var a model.Asset
 	var cols, samples string
 	var size int64
-	err := row.Scan(&a.ID, &a.WorkspaceID, &a.Name, &a.Schema, &a.ConnectionID, &a.StorageEngine, &a.Dialect, &a.Origin, &a.Description, &a.Folder, &a.CurrentVersionID,
+	err := row.Scan(&a.ID, &a.WorkspaceID, &a.ModelID, &a.SourceJobID, &a.Name, &a.Schema, &a.ConnectionID, &a.StorageEngine, &a.Dialect, &a.Origin, &a.Description, &a.Folder, &a.CurrentVersionID,
 		&a.CurrentVersion, &a.RowCount, &size, &cols, &samples, &a.CreatedAt, &a.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
@@ -243,10 +242,11 @@ func (s *Store) FindAssetByName(ctx context.Context, wsID, schema, name string) 
 func (s *Store) GetAssetVersion(ctx context.Context, versionID string) (model.AssetVersion, error) {
 	var v model.AssetVersion
 	var cols, samples string
+	var files, manifest, inputVersions, definition string
 	err := s.db.QueryRowContext(ctx, `SELECT v.id, v.asset_id, v.workspace_id, v.version, v.storage_path, v.row_count, v.size_bytes, v.columns_json, v.sample_rows_json, v.created_at, v.published_at,
-		CASE WHEN a.current_version_id = v.id THEN 1 ELSE 0 END, a.name, a.schema_name
+		CASE WHEN a.current_version_id = v.id THEN 1 ELSE 0 END, a.name, a.schema_name, v.files_json, v.manifest_json, v.model_id, v.input_versions_json, v.storage_kind, v.definition_json
 		FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE v.id = ?`, versionID).Scan(
-		&v.ID, &v.AssetID, &v.WorkspaceID, &v.Version, &v.StoragePath, &v.RowCount, &v.SizeBytes, &cols, &samples, &v.CreatedAt, &v.PublishedAt, &v.IsCurrent, &v.AssetName, &v.SchemaName)
+		&v.ID, &v.AssetID, &v.WorkspaceID, &v.Version, &v.StoragePath, &v.RowCount, &v.SizeBytes, &cols, &samples, &v.CreatedAt, &v.PublishedAt, &v.IsCurrent, &v.AssetName, &v.SchemaName, &files, &manifest, &v.ModelID, &inputVersions, &v.StorageKind, &definition)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -255,12 +255,20 @@ func (s *Store) GetAssetVersion(ctx context.Context, versionID string) (model.As
 	}
 	_ = json.Unmarshal([]byte(cols), &v.Columns)
 	_ = json.Unmarshal([]byte(samples), &v.SampleRows)
+	_ = json.Unmarshal([]byte(files), &v.Files)
+	_ = json.Unmarshal([]byte(inputVersions), &v.InputVersions)
+	if manifest != "" {
+		v.Manifest = json.RawMessage(manifest)
+	}
+	if definition != "" {
+		v.Definition = json.RawMessage(definition)
+	}
 	return v, nil
 }
 
 func (s *Store) ListAssetVersions(ctx context.Context, wsID, assetID string) ([]model.AssetVersion, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT v.id, v.asset_id, v.workspace_id, v.version, v.storage_path, v.row_count, v.size_bytes, v.columns_json, v.sample_rows_json, v.created_at, v.published_at,
-		CASE WHEN a.current_version_id = v.id THEN 1 ELSE 0 END, a.name, a.schema_name
+		CASE WHEN a.current_version_id = v.id THEN 1 ELSE 0 END, a.name, a.schema_name, v.files_json, v.manifest_json, v.model_id, v.input_versions_json, v.storage_kind, v.definition_json
 		FROM asset_versions v JOIN assets a ON a.id = v.asset_id WHERE a.workspace_id = ? AND v.asset_id = ? ORDER BY v.version DESC`, wsID, assetID)
 	if err != nil {
 		return nil, err
@@ -269,12 +277,20 @@ func (s *Store) ListAssetVersions(ctx context.Context, wsID, assetID string) ([]
 	out := []model.AssetVersion{}
 	for rows.Next() {
 		var v model.AssetVersion
-		var cols, samples string
-		if err := rows.Scan(&v.ID, &v.AssetID, &v.WorkspaceID, &v.Version, &v.StoragePath, &v.RowCount, &v.SizeBytes, &cols, &samples, &v.CreatedAt, &v.PublishedAt, &v.IsCurrent, &v.AssetName, &v.SchemaName); err != nil {
+		var cols, samples, files, manifest, inputVersions, definition string
+		if err := rows.Scan(&v.ID, &v.AssetID, &v.WorkspaceID, &v.Version, &v.StoragePath, &v.RowCount, &v.SizeBytes, &cols, &samples, &v.CreatedAt, &v.PublishedAt, &v.IsCurrent, &v.AssetName, &v.SchemaName, &files, &manifest, &v.ModelID, &inputVersions, &v.StorageKind, &definition); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(cols), &v.Columns)
 		_ = json.Unmarshal([]byte(samples), &v.SampleRows)
+		_ = json.Unmarshal([]byte(files), &v.Files)
+		_ = json.Unmarshal([]byte(inputVersions), &v.InputVersions)
+		if manifest != "" {
+			v.Manifest = json.RawMessage(manifest)
+		}
+		if definition != "" {
+			v.Definition = json.RawMessage(definition)
+		}
 		out = append(out, v)
 	}
 	return out, rows.Err()
@@ -297,22 +313,30 @@ func (s *Store) CreateAssetWithVersion(ctx context.Context, a model.Asset, v mod
 	v.AssetID, v.WorkspaceID, v.Version, v.CreatedAt, v.PublishedAt = a.ID, a.WorkspaceID, 1, now, now
 	cols, _ := json.Marshal(v.Columns)
 	samples, _ := json.Marshal(v.SampleRows)
+	files, _ := json.Marshal(v.Files)
+	inputVersions, _ := json.Marshal(v.InputVersions)
+	if v.StorageKind == "" {
+		v.StorageKind = "local"
+	}
+	if v.ModelID == "" {
+		v.ModelID = a.ModelID
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return a, err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `INSERT INTO assets (id, workspace_id, name, schema_name, connection_id, storage_engine, dialect, origin, description, folder, current_version_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 'local-duckdb', 'duckdb', 'duckdb', ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.WorkspaceID, a.Name, a.Schema, a.Origin, a.Description, a.Folder, v.ID, now, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO assets (id, workspace_id, name, schema_name, connection_id, storage_engine, dialect, origin, description, folder, current_version_id, model_id, source_job_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'local-duckdb', 'duckdb', 'duckdb', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.WorkspaceID, a.Name, a.Schema, a.Origin, a.Description, a.Folder, v.ID, a.ModelID, a.SourceJobID, now, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return a, ErrConflict
 		}
 		return a, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO asset_versions (id, asset_id, workspace_id, version, storage_path, row_count, size_bytes, columns_json, sample_rows_json, created_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		v.ID, v.AssetID, v.WorkspaceID, v.Version, v.StoragePath, v.RowCount, v.SizeBytes, string(cols), string(samples), now, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO asset_versions (id, asset_id, workspace_id, version, storage_path, row_count, size_bytes, columns_json, sample_rows_json, files_json, manifest_json, model_id, input_versions_json, storage_kind, definition_json, created_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		v.ID, v.AssetID, v.WorkspaceID, v.Version, v.StoragePath, v.RowCount, v.SizeBytes, string(cols), string(samples), string(files), string(v.Manifest), v.ModelID, string(inputVersions), v.StorageKind, string(v.Definition), now, now)
 	if err != nil {
 		return a, err
 	}
@@ -342,13 +366,18 @@ func (s *Store) AddAssetVersion(ctx context.Context, assetID string, v model.Ass
 	v.AssetID, v.Version, v.CreatedAt, v.PublishedAt = assetID, next, now, now
 	cols, _ := json.Marshal(v.Columns)
 	samples, _ := json.Marshal(v.SampleRows)
+	files, _ := json.Marshal(v.Files)
+	inputVersions, _ := json.Marshal(v.InputVersions)
+	if v.StorageKind == "" {
+		v.StorageKind = "local"
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return v, err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `INSERT INTO asset_versions (id, asset_id, workspace_id, version, storage_path, row_count, size_bytes, columns_json, sample_rows_json, created_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		v.ID, v.AssetID, v.WorkspaceID, v.Version, v.StoragePath, v.RowCount, v.SizeBytes, string(cols), string(samples), now, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO asset_versions (id, asset_id, workspace_id, version, storage_path, row_count, size_bytes, columns_json, sample_rows_json, files_json, manifest_json, model_id, input_versions_json, storage_kind, definition_json, created_at, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		v.ID, v.AssetID, v.WorkspaceID, v.Version, v.StoragePath, v.RowCount, v.SizeBytes, string(cols), string(samples), string(files), string(v.Manifest), v.ModelID, string(inputVersions), v.StorageKind, string(v.Definition), now, now)
 	if err != nil {
 		return v, err
 	}

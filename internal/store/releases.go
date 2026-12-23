@@ -59,7 +59,7 @@ func (s *Store) CreateRelease(ctx context.Context, in ReleaseInput) (model.Relea
 		if err != nil {
 			return model.Release{}, fmt.Errorf("asset %s: %w", a.Name, err)
 		}
-		pins = append(pins, model.AssetPin{AssetID: a.ID, Name: a.Name, Schema: a.Schema, Version: ver.Version, VersionID: ver.ID, Path: ver.StoragePath, Columns: ver.Columns})
+		pins = append(pins, model.AssetPin{AssetID: a.ID, Name: a.Name, Schema: a.Schema, Version: ver.Version, VersionID: ver.ID, Path: ver.StoragePath, Files: ver.Files, Columns: ver.Columns})
 	}
 
 	snapshot := model.ReleaseSnapshot{Version: version, Endpoints: []model.ReleaseEndpoint{}, ToolVersions: map[string]string{}, CreatedAt: model.NowISO()}
@@ -160,7 +160,7 @@ func (s *Store) listAssetsTx(ctx context.Context, tx *sql.Tx, wsID string) ([]mo
 		var a model.Asset
 		var cols, samples string
 		var size int64
-		if err := rows.Scan(&a.ID, &a.WorkspaceID, &a.Name, &a.Schema, &a.ConnectionID, &a.StorageEngine, &a.Dialect, &a.Origin, &a.Description, &a.Folder, &a.CurrentVersionID,
+		if err := rows.Scan(&a.ID, &a.WorkspaceID, &a.ModelID, &a.SourceJobID, &a.Name, &a.Schema, &a.ConnectionID, &a.StorageEngine, &a.Dialect, &a.Origin, &a.Description, &a.Folder, &a.CurrentVersionID,
 			&a.CurrentVersion, &a.RowCount, &size, &cols, &samples, &a.CreatedAt, &a.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -171,9 +171,9 @@ func (s *Store) listAssetsTx(ctx context.Context, tx *sql.Tx, wsID string) ([]mo
 
 func (s *Store) getVersionByIDTx(ctx context.Context, tx *sql.Tx, id string) (model.AssetVersion, error) {
 	var v model.AssetVersion
-	var cols, samples string
-	err := tx.QueryRowContext(ctx, `SELECT id, asset_id, workspace_id, version, storage_path, row_count, size_bytes, columns_json, sample_rows_json, created_at, published_at FROM asset_versions WHERE id = ?`, id).Scan(
-		&v.ID, &v.AssetID, &v.WorkspaceID, &v.Version, &v.StoragePath, &v.RowCount, &v.SizeBytes, &cols, &samples, &v.CreatedAt, &v.PublishedAt)
+	var cols, samples, files, manifest, inputVersions, definition string
+	err := tx.QueryRowContext(ctx, `SELECT id, asset_id, workspace_id, version, storage_path, row_count, size_bytes, columns_json, sample_rows_json, created_at, published_at, files_json, manifest_json, model_id, input_versions_json, storage_kind, definition_json FROM asset_versions WHERE id = ?`, id).Scan(
+		&v.ID, &v.AssetID, &v.WorkspaceID, &v.Version, &v.StoragePath, &v.RowCount, &v.SizeBytes, &cols, &samples, &v.CreatedAt, &v.PublishedAt, &files, &manifest, &v.ModelID, &inputVersions, &v.StorageKind, &definition)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -182,6 +182,14 @@ func (s *Store) getVersionByIDTx(ctx context.Context, tx *sql.Tx, id string) (mo
 	}
 	_ = json.Unmarshal([]byte(cols), &v.Columns)
 	_ = json.Unmarshal([]byte(samples), &v.SampleRows)
+	_ = json.Unmarshal([]byte(files), &v.Files)
+	_ = json.Unmarshal([]byte(inputVersions), &v.InputVersions)
+	if manifest != "" {
+		v.Manifest = json.RawMessage(manifest)
+	}
+	if definition != "" {
+		v.Definition = json.RawMessage(definition)
+	}
 	return v, nil
 }
 

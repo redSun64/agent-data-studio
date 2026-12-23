@@ -3,9 +3,10 @@ info:
   title: Agent Data Studio API
   version: 0.1.0
   description: |
-    Phase 1 API for file-to-tool workflow: workspace-scoped SQLite control
-    plane, DuckDB read-only SQL, versioned Parquet assets, SQL tool drafts and
-    immutable release snapshots exposed via MCP Streamable HTTP.
+    Phase 1+2 API: workspace-scoped SQLite control plane, DuckDB read-only SQL,
+    versioned Parquet assets, external PostgreSQL connections (direct vs sync
+    purpose), dlt full/incremental sync batches, dbt-duckdb model build/test/
+    publish, SQL tools and immutable release snapshots exposed via MCP.
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -323,6 +324,199 @@ paths:
       summary: Register credential reference (env: or secret:// only)
       responses:
         "201": { description: Created }
+  /api/workspaces/{ws}/connections:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List external connections (direct and sync)
+      responses:
+        "200": { description: Connections }
+    post:
+      summary: Create external PostgreSQL connection (purpose direct or sync, secretRef only)
+      responses:
+        "201": { description: Created }
+        "409": { description: Name conflict }
+        "422": { description: Validation error }
+  /api/workspaces/{ws}/connections/test:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Test unsaved connection configuration without persisting anything
+      responses:
+        "200": { description: Test result and read-only table metadata }
+        "422": { description: Connection failed }
+  /api/workspaces/{ws}/connections/{connectionId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: connectionId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get connection
+      responses:
+        "200": { description: Connection }
+    patch:
+      summary: Edit connection preserving id and purpose exclusivity
+      responses:
+        "200": { description: Updated }
+        "409": { description: In use or revision conflict }
+    delete:
+      summary: Delete connection when no tools or sync jobs reference it
+      responses:
+        "200": { description: Deleted }
+        "409": { description: In use }
+  /api/workspaces/{ws}/connections/{connectionId}/test:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: connectionId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Test saved connection and refresh read-only table metadata
+      responses:
+        "200": { description: Connected with tables }
+        "422": { description: Connection failed }
+  /api/workspaces/{ws}/sync-jobs:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List dlt sync jobs
+      responses:
+        "200": { description: Sync jobs }
+    post:
+      summary: Create sync job bound to a sync-purpose connection (local or S3 storage)
+      responses:
+        "201": { description: Created }
+        "422": { description: Validation error }
+  /api/workspaces/{ws}/sync-jobs/{jobId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: jobId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get sync job
+      responses:
+        "200": { description: Sync job }
+    patch:
+      summary: Update sync job
+      responses:
+        "200": { description: Updated }
+    delete:
+      summary: Delete sync job
+      responses:
+        "200": { description: Deleted }
+  /api/workspaces/{ws}/sync-jobs/{jobId}/run:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: jobId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Run dlt full/incremental sync with idempotent runKey and publish raw asset after staging
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                runKey: { type: string }
+      responses:
+        "200": { description: Outcome with job, batch, published asset/version }
+        "422": { description: Sync or publish failed }
+  /api/workspaces/{ws}/sync-jobs/{jobId}/batches:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: jobId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: List sync batches with staging manifests, watermarks and errors
+      responses:
+        "200": { description: Batches }
+  /api/workspaces/{ws}/models:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List SQL models
+      responses:
+        "200": { description: Models }
+    post:
+      summary: Create SQL model draft with revision, materialization, params and tests
+      responses:
+        "201": { description: Created }
+        "409": { description: Name conflict }
+        "422": { description: Validation error }
+  /api/workspaces/{ws}/models/preview:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Compile safe model Jinja (ref/source/var) and preview against current immutable assets
+      responses:
+        "200": { description: Bounded preview rows and compiled SQL }
+        "422": { description: Compile or query error }
+  /api/workspaces/{ws}/models/{modelId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: modelId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get model
+      responses:
+        "200": { description: Model }
+    patch:
+      summary: Update model draft with revision conflict detection
+      responses:
+        "200": { description: Updated }
+        "409": { description: revision_conflict }
+    delete:
+      summary: Delete model
+      responses:
+        "200": { description: Deleted }
+  /api/workspaces/{ws}/models/{modelId}/build:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: modelId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Run isolated dbt-duckdb build/tests; publish immutable model assets only after tests pass
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                runKey: { type: string }
+      responses:
+        "200": { description: Published build with manifest/run_results and compiled SQL }
+        "422": { description: Build/test failure, breaking change or publish blocked; old version stays readable }
+  /api/workspaces/{ws}/model-builds:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List model build runs (optional modelId query filter)
+      responses:
+        "200": { description: Builds }
+  /api/workspaces/{ws}/model-builds/{buildId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: buildId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get build diagnostics, manifest/run_results summary and compiled SQL
+      responses:
+        "200": { description: Build detail }
   /mcp/{wsSlug}/{slug}:
     post:
       summary: MCP Streamable HTTP endpoint (stateless JSON responses)

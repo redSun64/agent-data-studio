@@ -17,11 +17,14 @@ import { Head, useDesk } from "@/components/workbench";
 import { SpecDrawer, StatusDot } from "@/components/studio-bits";
 import { toConnectionSpec } from "@/lib/spec";
 import { catalog, makeTool, quote } from "@/lib/query";
+import { api } from "@/lib/api";
+import { useStudio } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import type { Connection } from "@/types/studio";
 type SourceGroup = "analytics" | "sync";
 export function ConnectionsPage() {
   const { w: workspace, go, dispatch, state } = useDesk();
+  const { production, refreshWorkspace } = useStudio();
   const allSources = workspace.connections.filter((c) => c.role === "source");
   const all = catalog(workspace);
   const analyticsSources = allSources.filter((c) => c.allowDirectQuery === true);
@@ -259,6 +262,19 @@ export function ConnectionsPage() {
                           <DropdownMenuItem onClick={() => view(c.id)}>连接详情</DropdownMenuItem>
                           <DropdownMenuItem
                             onClick={() => {
+                              if (production) {
+                                void (async () => {
+                                  try {
+                                    const res = await api.testSavedConnection(workspace.id, c.id);
+                                    await refreshWorkspace(workspace.id);
+                                    toast.success(res.message || "连接测试通过");
+                                  } catch (e) {
+                                    toast.error(e instanceof Error ? e.message : String(e));
+                                    await refreshWorkspace(workspace.id).catch(() => undefined);
+                                  }
+                                })();
+                                return;
+                              }
                               dispatch({
                                 type: "UPDATE_CONNECTION",
                                 connection: { ...c, status: "connected", lastCheckedAt: "刚刚" },
@@ -272,8 +288,20 @@ export function ConnectionsPage() {
                           <DropdownMenuItem
                             onClick={() => {
                               if (used) return toast.error("请先移除关联的任务、工具或保存查询");
-                              if (confirm("删除连接 " + c.name + "？"))
-                                dispatch({ type: "DELETE_CONNECTION", id: c.id });
+                              if (!confirm("删除连接 " + c.name + "？")) return;
+                              if (production) {
+                                void (async () => {
+                                  try {
+                                    await api.deleteConnection(workspace.id, c.id);
+                                    await refreshWorkspace(workspace.id);
+                                    toast.success("连接已删除");
+                                  } catch (e) {
+                                    toast.error(e instanceof Error ? e.message : String(e));
+                                  }
+                                })();
+                                return;
+                              }
+                              dispatch({ type: "DELETE_CONNECTION", id: c.id });
                             }}
                           >
                             删除连接

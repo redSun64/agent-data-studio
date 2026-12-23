@@ -14,7 +14,7 @@ func (s *Store) CurrentAssetPins(ctx context.Context, wsID string) ([]model.Asse
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.name, a.schema_name, v.id, v.version, v.storage_path, v.columns_json
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.name, a.schema_name, v.id, v.version, v.storage_path, v.columns_json, v.files_json
 		FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.workspace_id = ?`, wsID)
 	if err != nil {
 		return nil, nil, err
@@ -23,11 +23,12 @@ func (s *Store) CurrentAssetPins(ctx context.Context, wsID string) ([]model.Asse
 	pins := []model.AssetPin{}
 	for rows.Next() {
 		var p model.AssetPin
-		var cols string
-		if err := rows.Scan(&p.AssetID, &p.Name, &p.Schema, &p.VersionID, &p.Version, &p.Path, &cols); err != nil {
+		var cols, files string
+		if err := rows.Scan(&p.AssetID, &p.Name, &p.Schema, &p.VersionID, &p.Version, &p.Path, &cols, &files); err != nil {
 			return nil, nil, err
 		}
 		_ = json.Unmarshal([]byte(cols), &p.Columns)
+		_ = json.Unmarshal([]byte(files), &p.Files)
 		pins = append(pins, p)
 	}
 	return pins, assets, rows.Err()

@@ -1,0 +1,27 @@
+{
+  "models": [
+    {
+      "name": "stg_orders",
+      "description": "清洗订单：类型修正、主键唯一与同水位增量",
+      "materialization": "incremental",
+      "sqlFile": "stg_orders.sql",
+      "tests": [
+        { "type": "unique", "column": "order_id" },
+        { "type": "not_null", "column": "order_id" },
+        { "type": "not_null", "column": "store" },
+        { "type": "not_null", "column": "amount" }
+      ]
+    },
+    {
+      "name": "mart_store_sales",
+      "description": "门店已支付金额汇总视图",
+      "materialization": "view",
+      "sqlFile": "mart_store_sales.sql",
+      "tests": [
+        { "type": "unique", "column": "store" },
+        { "type": "not_null", "column": "store" },
+        { "type": "not_null", "column": "gmv" }
+      ]
+    }
+  ]
+}

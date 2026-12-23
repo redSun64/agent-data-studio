@@ -23,13 +23,13 @@ import (
 )
 
 type Server struct {
-	cfg    config.Config
-	store  *store.Store
-	engine *engine.Engine
-	hub    *Hub
-	webFS  fs.FS
-	mux    http.Handler
-	mcpHTTP http.Handler
+	cfg      config.Config
+	store    *store.Store
+	engine   *engine.Engine
+	hub      *Hub
+	webFS    fs.FS
+	mux      http.Handler
+	mcpHTTP  http.Handler
 	importMu sync.Mutex
 }
 
@@ -59,6 +59,30 @@ func (s *Server) routes() http.Handler {
 			ws.Get("/", s.handleGetWorkspace)
 			ws.Patch("/", s.handlePatchWorkspace)
 			ws.Get("/events", s.handleEvents)
+			ws.Get("/connections", s.handleListConnections)
+			ws.Post("/connections", s.handleCreateConnection)
+			ws.Post("/connections/test", s.handleTestConnection)
+			ws.Get("/connections/{connectionId}", s.handleGetConnection)
+			ws.Patch("/connections/{connectionId}", s.handleUpdateConnection)
+			ws.Delete("/connections/{connectionId}", s.handleDeleteConnection)
+			ws.Post("/connections/{connectionId}/test", s.handleTestSavedConnection)
+			ws.Get("/sync-jobs", s.handleListSyncJobs)
+			ws.Post("/sync-jobs", s.handleCreateSyncJob)
+			ws.Get("/sync-jobs/{jobId}", s.handleGetSyncJob)
+			ws.Patch("/sync-jobs/{jobId}", s.handleUpdateSyncJob)
+			ws.Delete("/sync-jobs/{jobId}", s.handleDeleteSyncJob)
+			ws.Post("/sync-jobs/{jobId}/run", s.handleRunSyncJob)
+			ws.Get("/sync-jobs/{jobId}/batches", s.handleListSyncBatches)
+			ws.Get("/models", s.handleListModels)
+			ws.Post("/models", s.handleCreateModel)
+			ws.Post("/models/preview", s.handlePreviewModel)
+			ws.Get("/models/{modelId}", s.handleGetModel)
+			ws.Patch("/models/{modelId}", s.handleUpdateModel)
+			ws.Delete("/models/{modelId}", s.handleDeleteModel)
+			ws.Post("/models/{modelId}/build", s.handleBuildModel)
+			ws.Get("/models/{modelId}/builds", s.handleListModelBuilds)
+			ws.Get("/model-builds", s.handleListModelBuilds)
+			ws.Get("/model-builds/{buildId}", s.handleGetModelBuild)
 			ws.Get("/assets", s.handleListAssets)
 			ws.Get("/assets/{assetId}", s.handleGetAsset)
 			ws.Patch("/assets/{assetId}", s.handlePatchAsset)

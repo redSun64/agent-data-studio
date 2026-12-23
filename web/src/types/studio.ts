@@ -70,6 +70,10 @@ export interface Connection {
   httpAuth?: string;
   isDefaultDestination?: boolean;
   tierLabel?: string;
+  purpose?: "direct" | "sync";
+  secretRef?: string;
+  statusMessage?: string;
+  revision?: number;
   compressionRatio?: string;
   lastCheckedAt: string;
   tables: TableSchema[];
@@ -168,6 +172,7 @@ export interface DataAsset {
   pipelineId?: string;
   modelId?: string;
   rowCount: number;
+  currentVersion?: number;
   rawSizeMb: number;
   compressedSizeMb: number;
   freshnessLabel: string;
@@ -205,6 +210,11 @@ export interface SqlModelParam {
   source: "auto_parsed" | "manual";
 }
 
+export interface ModelTest {
+  type: "unique" | "not_null";
+  column: string;
+}
+
 export interface SqlModel {
   id: string;
   name: string;
@@ -223,6 +233,86 @@ export interface SqlModel {
   lastDurationMs: number;
   rowCount: number;
   revision: number;
+  tests?: ModelTest[];
+  publishedAssetId?: string;
+  lastBuildId?: string;
+  error?: string;
+}
+
+export interface SyncJobDef {
+  id: string;
+  workspaceId?: string;
+  connectionId: string;
+  name: string;
+  description: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetTable: string;
+  primaryKey: string;
+  cursorField: string;
+  mode: "full" | "incremental";
+  storageMode: "local" | "s3";
+  s3Endpoint?: string;
+  s3Bucket?: string;
+  s3Prefix?: string;
+  s3Region?: string;
+  s3PathStyle?: boolean;
+  s3AccessRef?: string;
+  s3SecretRef?: string;
+  status: string;
+  lastRunAt: string;
+  lastError: string;
+  confirmedWatermark: string;
+  currentAssetId: string;
+  revision: number;
+}
+
+export interface SyncBatchDef {
+  id: string;
+  jobId: string;
+  runKey: string;
+  status: string;
+  stagingPath: string;
+  storageMode: string;
+  files: { path?: string; key?: string; sizeBytes: number }[];
+  manifestPath: string;
+  watermarkStart: string;
+  watermarkEnd: string;
+  rowCount: number;
+  assetVersionId?: string;
+  dltStatePath: string;
+  logText: string;
+  error: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ModelDiagnostic {
+  uniqueId?: string;
+  resource?: string;
+  kind?: string;
+  status?: string;
+  message?: string;
+  file?: string;
+}
+
+export interface ModelBuildDef {
+  id: string;
+  modelId: string;
+  runKey: string;
+  status: string;
+  exitCode: number;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs: number;
+  logText: string;
+  compiledSql: string;
+  error?: string;
+  candidateDir?: string;
+  outputFiles: string[];
+  inputVersions: Record<string, string>;
+  publishedVersionIds: Record<string, string>;
+  publishedAt?: string;
 }
 
 export interface ToolParam {
@@ -484,6 +574,7 @@ export interface Workspace {
   changeRequests: ChangeRequest[];
   auditEvents: AuditEvent[];
   apiKeys: WorkspaceApiKey[];
+  syncJobs?: SyncJobDef[];
 }
 
 export type NavPageId =

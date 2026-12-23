@@ -281,7 +281,7 @@ func (s *Server) handleCreateRelease(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusUnprocessableEntity, "validation_error", "端点 "+ep.Slug+" 引用的工具不存在: "+toolID)
 				return
 			}
-			if err := validateTool(t); err != nil {
+			if err := s.validateTool(r.Context(), ws.ID, t); err != nil {
 				writeError(w, http.StatusUnprocessableEntity, "validation_error", "工具 "+t.Name+" 无法发布: "+err.Error())
 				return
 			}

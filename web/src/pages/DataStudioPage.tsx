@@ -53,7 +53,8 @@ import {
 } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import { useStudio } from "@/lib/store";
-import type { DataAsset, SqlModel } from "@/types/studio";
+import { api } from "@/lib/api";
+import type { DataAsset, ModelTest, SqlModel } from "@/types/studio";
 
 type StudioTab = "sql" | "table";
 
@@ -73,7 +74,7 @@ const ORIGIN_LABEL: Record<DataAsset["origin"], string> = {
 
 export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" }) {
   const { w, go, dispatch, state, patch, isCurrent } = useDesk();
-  const { production } = useStudio();
+  const { production, refreshWorkspace } = useStudio();
   const all = catalog(w);
   const allAssets = w.assets;
   const defaultStore = w.connections.find((x) => x.isDefaultDestination);
@@ -149,6 +150,9 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
       (firstModel?.params ?? []).filter((p) => !p.value.startsWith("$")).map((p) => [p.name, p.value]),
     ),
   );
+  const [tests, setTests] = useState<ModelTest[]>(firstModel?.tests ?? []);
+  const [newTestCol, setNewTestCol] = useState("");
+  const [newTestType, setNewTestType] = useState<ModelTest["type"]>("not_null");
 
   // Sync when focus/page changes inside the merged view
   useEffect(() => {
@@ -250,6 +254,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     rename(n);
     edit(m);
     type(m?.materialization ?? "table");
+    setTests(m?.tests ?? []);
     const existingAsset = m ? allAssets.find((a) => a.modelId === m.id) : undefined;
     setOutputFolder(m?.folder || existingAsset?.folder || UNGROUPED_KEY);
     if (existingAsset) setOpenedAssetId(existingAsset.id);
@@ -277,12 +282,24 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function moveAssetToFolder(assetId: string, folderKey: string) {
-    if (production) {
-      toast.error("目录管理将在后续版本开放");
-      return;
-    }
     const nextFolder = folderKey === UNGROUPED_KEY ? undefined : folderKey;
     const targetAsset = allAssets.find((x) => x.id === assetId);
+    if (production) {
+      void (async () => {
+        try {
+          await api.patchAsset(w.id, assetId, { folder: nextFolder ?? "" });
+          if (targetAsset?.modelId) {
+            const linked = w.models.find((m) => m.id === targetAsset.modelId);
+            if (linked) await api.updateModel(w.id, linked.id, { ...linked, folder: nextFolder, revision: linked.revision + 1 });
+          }
+          await refreshWorkspace(w.id);
+          toast.success(nextFolder ? `已移至目录「${nextFolder}」` : "已移至未分组");
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : String(e));
+        }
+      })();
+      return;
+    }
     patch({
       assets: allAssets.map((x) => (x.id === assetId ? { ...x, folder: nextFolder } : x)),
       models: targetAsset?.modelId
@@ -297,13 +314,21 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function moveCurrentModelFolder(folderKey: string) {
-    if (production) {
-      toast.error("目录管理将在后续版本开放");
-      return;
-    }
     setOutputFolder(folderKey);
     if (!model) return;
     const nextFolder = folderKey === UNGROUPED_KEY ? undefined : folderKey;
+    if (production) {
+      void (async () => {
+        try {
+          const saved = (await api.updateModel(w.id, model.id, { ...model, folder: nextFolder, revision: model.revision + 1 })) as unknown as SqlModel;
+          await refreshWorkspace(w.id);
+          edit(saved);
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : String(e));
+        }
+      })();
+      return;
+    }
     edit({ ...model, folder: nextFolder });
     patch({
       models: w.models.map((m) => (m.id === model.id ? { ...m, folder: nextFolder } : m)),
@@ -312,13 +337,24 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function handleAddFolder() {
-    if (production) {
-      toast.error("目录管理将在后续版本开放");
-      return;
-    }
     const trimmed = newFolderName.trim();
     if (!trimmed) return toast.error("请输入目录名称");
     if (trimmed === UNGROUPED_LABEL || folders.includes(trimmed)) return toast.error("目录已存在");
+    if (production) {
+      void (async () => {
+        try {
+          await api.patchWorkspace(w.id, { assetFolders: [...folders, trimmed] });
+          await refreshWorkspace(w.id);
+          setOpenFolders((prev) => [...prev, trimmed]);
+          setNewFolderName("");
+          setNewFolderOpen(false);
+          toast.success(`已创建目录「${trimmed}」`);
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : String(e));
+        }
+      })();
+      return;
+    }
     patch({ assetFolders: [...folders, trimmed] });
     setOpenFolders((prev) => [...prev, trimmed]);
     setNewFolderName("");
@@ -328,7 +364,15 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
 
   function handleRemoveEmptyFolder(folder: string) {
     if (production) {
-      toast.error("目录管理将在后续版本开放");
+      void (async () => {
+        try {
+          await api.patchWorkspace(w.id, { assetFolders: folders.filter((f) => f !== folder) });
+          await refreshWorkspace(w.id);
+          toast.success(`已删除空目录「${folder}」`);
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : String(e));
+        }
+      })();
       return;
     }
     patch({ assetFolders: folders.filter((f) => f !== folder) });
@@ -339,10 +383,6 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     dispatch({ type: "CREATE_TOOL_AND_OPEN", tool: makeTool(asset) });
 
   function openSaveModelDialog(fromCurrent: boolean, presetFolder?: string) {
-    if (production) {
-      toast.error("SQL Model 物化将在二期通过 dbt-duckdb 接入，当前可预览 SQL 并创建工具");
-      return;
-    }
     const suggested = fromCurrent ? name || "new_sql_model" : "new_sql_model";
     setDraftModelFromCurrent(fromCurrent);
     setDraftModelName(suggested);
@@ -352,11 +392,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     setModelDialogOpen(true);
   }
 
-  function handleSaveModelDraft() {
-    if (production) {
-      toast.error("SQL Model 物化将在二期通过 dbt-duckdb 接入");
-      return;
-    }
+  async function handleSaveModelDraft() {
     const mName = draftModelName.trim();
     if (!validName(mName)) {
       toast.error("模型名需以字母或下划线开头，仅含字母/数字/下划线");
@@ -366,7 +402,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
       toast.error(`已存在同名 SQL 模型「${mName}」`);
       return;
     }
-    const targetConn = isSource ? defaultStore?.id ?? "" : conn;
+    const targetConn = defaultStore?.id ?? "local-duckdb";
     const targetObj = w.connections.find((x) => x.id === targetConn);
     if (!targetObj) {
       toast.error("缺少可用的目标存储介质");
@@ -388,12 +424,33 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
       materialization: draftModelKind,
       triggerMode: "manual",
       params: [],
+      tests,
       revision: 1,
-      lastBuiltAt: "待物化",
+      lastBuiltAt: "",
       lastDurationMs: 0,
       rowCount: 0,
       status: "draft",
     };
+    if (production) {
+      try {
+        const saved = (await api.createModel(w.id, newModel)) as unknown as SqlModel;
+        await refreshWorkspace(w.id);
+        write(nextSql);
+        connect(targetConn);
+        rename(mName);
+        edit(saved);
+        type(draftModelKind);
+        setOutputFolder(draftModelFolder);
+        setResult(undefined);
+        fail("");
+        setTab("sql");
+        setModelDialogOpen(false);
+        toast.success(`已保存 SQL 模型草稿「${mName}」`);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
     dispatch({ type: "ADD_MODEL", model: newModel });
     if (resolvedFolder) setOpenFolders((prev) => (prev.includes(resolvedFolder) ? prev : [...prev, resolvedFolder]));
     write(nextSql);
@@ -412,17 +469,74 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   async function run(action: "preview" | "build" | "tool") {
-    if (production && action === "build") {
-      fail("SQL Model 物化将在二期通过 dbt-duckdb 接入，当前可执行查询预览或创建工具");
-      toast.error("SQL Model 物化将在二期开放，当前仅支持查询预览与创建工具");
-      return;
-    }
     setTab("sql");
     wait(true);
     fail("");
     setResult(undefined);
     try {
       const start = performance.now();
+      if (production && action === "preview" && (model || /\{\{|\{%/.test(sql))) {
+        const pvars = Object.fromEntries(variables.map((k) => [k, values[k]]));
+        const pr = await api.previewModel(w.id, {
+          modelId: model?.id,
+          sql,
+          params: Object.entries(pvars).map(([n, v]) => ({ name: n, value: String(v ?? ""), source: "manual" })),
+          bindings: pvars,
+          maxRows: 200,
+        });
+        if (!isCurrent()) return;
+        setResult({ columns: pr.columns, rows: pr.rows, inputs: pr.inputs });
+        return;
+      }
+      if (production && action === "build") {
+        if (!validName(name) || w.models.some((x) => x.id !== model?.id && x.name.toLowerCase() === name.toLowerCase()))
+          throw Error("请使用唯一的模型名，以字母或下划线开头");
+        const resolvedFolder = outputFolder === UNGROUPED_KEY ? "" : outputFolder;
+        const payload = {
+          ...(model ?? {}),
+          id: model?.id,
+          name,
+          description: model?.description || name,
+          folder: resolvedFolder || undefined,
+          destinationId: "local-duckdb",
+          dialect: "duckdb",
+          materialization: kind,
+          sql,
+          triggerMode: model?.triggerMode ?? "manual",
+          params: variables.map((k) => ({ name: k, value: values[k], source: "manual" })),
+          tests,
+          revision: (model?.revision ?? 0) + 1,
+          status: model?.status ?? "draft",
+        };
+        const saved = (model
+          ? await api.updateModel(w.id, model.id, payload)
+          : await api.createModel(w.id, payload)) as unknown as SqlModel;
+        try {
+          await api.buildModel(w.id, saved.id, undefined);
+        } catch (e) {
+          await refreshWorkspace(w.id).catch(() => undefined);
+          const msg = e instanceof Error ? e.message : String(e);
+          fail(msg);
+          toast.error(msg);
+          return;
+        }
+        const ws2 = await refreshWorkspace(w.id);
+        const updatedModel = ws2?.models.find((m) => m.id === saved.id);
+        if (updatedModel) edit(updatedModel);
+        const builtAsset = ws2?.assets.find((a) => a.modelId === saved.id);
+        if (builtAsset) {
+          setOpenedAssetId(builtAsset.id);
+          setTab("table");
+        }
+        try {
+          const qr = await api.query(w.id, `SELECT * FROM main.${quote(name)} LIMIT 100`);
+          setResult({ columns: qr.columns, rows: qr.rows, inputs: qr.inputs });
+        } catch {
+          // query result is optional after publish; table detail shows sample rows.
+        }
+        toast.success(`dbt 构建并发布成功：${name}`);
+        return;
+      }
       const r = await query(w, conn, sql, values);
       if (!isCurrent()) return;
       setResult(r);
@@ -521,13 +635,85 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     ? w.tools.filter((t) => t.connectionId === activeAsset.connectionId && t.content.includes(activeAsset.name))
     : [];
 
+  async function createExampleModels() {
+    const raw = w.assets.find((a) => a.origin === "pipeline") ?? w.assets[0];
+    if (!raw) {
+      toast.error("请先导入或同步一张源表");
+      return;
+    }
+    wait(true);
+    try {
+      const stgSql = `{{ config(materialized='incremental', unique_key='order_id', incremental_strategy='delete+insert') }}\nselect\n  cast(order_id as bigint) as order_id,\n  cast(order_date as date) as order_date,\n  cast(store as varchar) as store,\n  cast(amount as bigint) as amount,\n  cast(status as varchar) as status,\n  cast(updated_at as timestamp) as updated_at\nfrom {{ source('assets', '${raw.name}') }}\n{% if is_incremental() %}\nwhere cast(updated_at as timestamp) >= (select coalesce(max(updated_at), timestamp '1970-01-01') from {{ this }})\n{% endif %}`;
+      const martSql = `select store, sum(amount) as gmv, count(*) as order_cnt\nfrom {{ ref('stg_orders') }}\nwhere status = 'paid'\ngroup by 1`;
+      const base = {
+        destinationId: "local-duckdb",
+        dialect: "duckdb",
+        params: [],
+        upstreamAssetIds: [],
+        triggerMode: "manual",
+        status: "draft",
+      };
+      const existingStg = w.models.find((m) => m.name.toLowerCase() === "stg_orders");
+      const stgPayload = {
+        ...base,
+        ...(existingStg ?? {}),
+        name: "stg_orders",
+        description: "清洗订单：类型修正与主键唯一",
+        materialization: "incremental",
+        sql: stgSql,
+        tests: [
+          { type: "unique", column: "order_id" },
+          { type: "not_null", column: "order_id" },
+          { type: "not_null", column: "store" },
+          { type: "not_null", column: "amount" },
+        ],
+        revision: (existingStg?.revision ?? 0) + 1,
+      };
+      const savedStg = (existingStg
+        ? await api.updateModel(w.id, existingStg.id, stgPayload)
+        : await api.createModel(w.id, stgPayload)) as unknown as SqlModel;
+      const existingMart = w.models.find((m) => m.name.toLowerCase() === "mart_store_sales");
+      const martPayload = {
+        ...base,
+        ...(existingMart ?? {}),
+        name: "mart_store_sales",
+        description: "门店支付金额汇总",
+        materialization: "view",
+        sql: martSql,
+        tests: [
+          { type: "unique", column: "store" },
+          { type: "not_null", column: "store" },
+          { type: "not_null", column: "gmv" },
+        ],
+        revision: (existingMart?.revision ?? 0) + 1,
+      };
+      await (existingMart
+        ? api.updateModel(w.id, existingMart.id, martPayload)
+        : api.createModel(w.id, martPayload));
+      await refreshWorkspace(w.id);
+      loadSql(stgSql, "local-duckdb", "stg_orders", savedStg);
+      setTests(stgPayload.tests as ModelTest[]);
+      toast.success("已创建示例模型 stg_orders（增量）与 mart_store_sales（视图）");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      wait(false);
+    }
+  }
+
   return (
     <>
       <Head
         title="资产与 SQL"
-        description={production ? "统一目录管理工作空间表资产；真实 DuckDB 只读查询与基于资产创建参数工具（SQL Model 物化二期开放）。" : "统一目录管理工作空间表资产（默认 DuckDB），同时支持表预览、血缘查看与 SQL 建模。"}
+        description={production ? "统一目录管理工作空间资产；真实 DuckDB / 外部直连只读查询，dbt-duckdb 模型构建、测试与发布。" : "统一目录管理工作空间表资产（默认 DuckDB），同时支持表预览、血缘查看与 SQL 建模。"}
       >
-        <Button size="sm" variant="outline" disabled={production} onClick={() => setNewFolderOpen(true)}>
+        {production && allAssets.length > 0 && (
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void createExampleModels()}>
+            <Sparkles />
+            示例模型（清洗+门店汇总）
+          </Button>
+        )}
+        <Button size="sm" variant="outline" onClick={() => setNewFolderOpen(true)}>
           <FolderPlus />
           新建目录
         </Button>
@@ -607,18 +793,16 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                 {!isSource && (
                   <div className="flex items-center gap-0.5">
                     <button
-                      disabled={production}
                       onClick={() => setNewFolderOpen(true)}
-                      title={production ? "目录管理将在后续版本开放" : "新建目录"}
-                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
+                      title="新建目录"
+                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                     >
                       <FolderPlus className="h-3.5 w-3.5" />
                     </button>
                     <button
-                      disabled={production}
                       onClick={() => openSaveModelDialog(false)}
-                      title={production ? "SQL 模型物化将在二期开放" : "新建 SQL 模型"}
-                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
+                      title="新建 SQL 模型"
+                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
@@ -998,8 +1182,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!name || !sql || production}
-                title={production ? "已存查询将在后续版本开放" : undefined}
+                disabled={!name || !sql}
                 onClick={() => {
                   patch({
                     queries: [{ name, sql, connectionId: conn }, ...queries.filter((x) => x.name !== name)],
@@ -1080,6 +1263,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                         options={[
                           ["table", "数据表"],
                           ["view", "视图"],
+                          ["incremental", "增量表"],
                         ]}
                         onChange={(v) => type(v as typeof kind)}
                       />
@@ -1087,6 +1271,50 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                   </>
                 )}
               </div>
+
+              {!isSource && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-[12px] text-muted-foreground">
+                  <span className="font-medium text-foreground">模型测试</span>
+                  {tests.map((t) => (
+                    <Badge
+                      key={t.column + t.type}
+                      variant="secondary"
+                      className="cursor-pointer"
+                      title="点击移除"
+                      onClick={() => setTests((prev) => prev.filter((x) => !(x.column === t.column && x.type === t.type)))}
+                    >
+                      {t.type}({t.column}) ×
+                    </Badge>
+                  ))}
+                  <Input
+                    className="h-7 w-32 text-[12px]"
+                    placeholder="字段名"
+                    value={newTestCol}
+                    onChange={(e) => setNewTestCol(e.target.value)}
+                  />
+                  <select
+                    className="h-7 rounded-md border bg-background px-1.5 text-[12px]"
+                    value={newTestType}
+                    onChange={(e) => setNewTestType(e.target.value as ModelTest["type"])}
+                  >
+                    <option value="not_null">not_null</option>
+                    <option value="unique">unique</option>
+                  </select>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      const col = newTestCol.trim();
+                      if (!col) return toast.error("请输入测试字段名");
+                      if (tests.some((t) => t.column === col && t.type === newTestType)) return;
+                      setTests((prev) => [...prev, { type: newTestType, column: col }]);
+                      setNewTestCol("");
+                    }}
+                  >
+                    添加测试
+                  </Button>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2">
                 {!isSource && (
@@ -1112,7 +1340,9 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
             </div>
 
             <div className="text-[12px] text-muted-foreground">
-              SQLite 本地样本模拟 · 单连接查询 · 跨库请先同步 · 视图以快照预览
+              {production
+                ? "平台 DuckDB / 外部只读直连真实查询；模型保存后由 dbt-duckdb 隔离构建并测试，通过后发布不可变版本。"
+                : "SQLite 本地样本模拟 · 单连接查询 · 跨库请先同步 · 视图以快照预览"}
             </div>
 
             {busy && <div className="text-[12px] text-muted-foreground">正在执行查询…</div>}
@@ -1385,6 +1615,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                   options={[
                     ["table", "数据表"],
                     ["view", "视图"],
+                    ["incremental", "增量表"],
                   ]}
                   onChange={(v) => setDraftModelKind(v as SqlModel["materialization"])}
                 />

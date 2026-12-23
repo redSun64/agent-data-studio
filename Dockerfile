@@ -27,17 +27,29 @@ RUN CGO_ENABLED=1 go build -trimpath -tags embedweb \
 
 # ---- Runtime (lightweight Debian slim + CA certs + libstdc++ for DuckDB static bindings) ----
 FROM debian:bookworm-slim
+ARG TOOLBOX_VERSION=1.21.0
+COPY requirements-runtime.txt /tmp/requirements-runtime.txt
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 python3 python3-venv curl \
  && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/ads-venv \
+ && /opt/ads-venv/bin/pip install --no-cache-dir --default-timeout=180 --retries=5 -r /tmp/requirements-runtime.txt \
+ && rm -f /tmp/requirements-runtime.txt \
+ && curl -fsSL -o /usr/local/bin/toolbox \
+      "https://storage.googleapis.com/mcp-toolbox-for-databases/v${TOOLBOX_VERSION}/linux/amd64/toolbox" \
+ && chmod +x /usr/local/bin/toolbox \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin ads \
  && mkdir -p /data \
  && chown -R ads:ads /data
 COPY --from=gobuild /out/ads /usr/local/bin/ads
 USER ads
-ENV ADS_ADDR=:8080 \
+ENV PATH=/opt/ads-venv/bin:$PATH \
+    ADS_ADDR=:8080 \
     ADS_DATA_DIR=/data \
-    ADS_MAX_UPLOAD_MB=20
+    ADS_MAX_UPLOAD_MB=20 \
+    ADS_DBT_BIN=/opt/ads-venv/bin/dbt \
+    ADS_PYTHON_BIN=/opt/ads-venv/bin/python3 \
+    ADS_TOOLBOX_BIN=/usr/local/bin/toolbox
 VOLUME ["/data"]
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/ads"]

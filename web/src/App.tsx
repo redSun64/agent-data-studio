@@ -78,13 +78,13 @@ const TOP_ITEM: NavItem = { id: "overview", title: "工作台", icon: LayoutDash
 const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   {
     label: "数据管理",
-    items: [{ id: "connections", title: "数据源", phase: "二期", icon: Database }],
+    items: [{ id: "connections", title: "数据源", icon: Database }],
   },
   {
     label: "数据开发",
     items: [
       { id: "sql", title: "资产与 SQL", icon: Layers },
-      { id: "pipelines", title: "数据集成", phase: "二期", icon: GitBranch },
+      { id: "pipelines", title: "数据集成", icon: GitBranch },
       { id: "flows", title: "工作流", phase: "三期", icon: Workflow },
     ],
   },
@@ -105,7 +105,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   },
 ];
 
-const PHASE_PAGES = new Set<NavPageId>(["connections", "pipelines", "flows", "schedule", "runs", "apps", "agent", "settings", "logs", "yaml"]);
+const PHASE_PAGES = new Set<NavPageId>(["flows", "schedule", "runs", "apps", "agent", "settings", "logs", "yaml"]);
 
 function ProductionPlaceholder({ title }: { title: string }) {
   return (
@@ -165,7 +165,6 @@ function StudioShell() {
       return;
     }
     if (production) {
-      toast.error("外部同步与 CDC 管道将在二期开放");
       return;
     }
     setWizardScenario(scenario);

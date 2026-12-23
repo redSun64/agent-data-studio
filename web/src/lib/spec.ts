@@ -17,7 +17,7 @@ export function toConnectionSpec(conn: Connection): string {
       allowSync: conn.allowSync,
       viaJdbcBridge: conn.viaBridge ?? false,
       cdcCapable: conn.cdcSupported,
-      secretRef: `vault://workspace/${conn.id}`,
+      secretRef: conn.secretRef || `vault://workspace/${conn.id}`,
     },
   });
 }

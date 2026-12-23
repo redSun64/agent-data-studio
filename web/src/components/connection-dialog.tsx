@@ -15,6 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { Pick } from "@/components/workbench";
 import { DbIcon } from "@/components/db-icon";
 import { useStudio } from "@/lib/store";
+import { api } from "@/lib/api";
 import { id } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import type { Connection, ConnectorKind, SqlDialect } from "@/types/studio";
@@ -453,7 +454,7 @@ function Form({
   onClose,
   back,
 }: Props & { driver: Driver; back: () => void }) {
-  const { workspace: w, dispatch } = useStudio();
+  const { workspace: w, dispatch, production, refreshWorkspace } = useStudio();
   const http = d.kind === "http";
   const sql = !d.directOnly;
   const initialMode: "direct" | "sync" = c
@@ -484,6 +485,10 @@ function Form({
     [jar, setJar] = useState(c?.jdbcDriver ?? "");
   const [auth, setAuth] = useState(c?.httpAuth ?? "bearer"),
     [tested, test] = useState(false);
+  const [secretRef, setSecretRef] = useState(c?.secretRef ?? (c ? "" : "env:ADS_PG_PASSWORD"));
+  const [password, setPassword] = useState("");
+  const [testedTables, setTestedTables] = useState<Connection["tables"]>(c?.tables ?? []);
+  const [testing, setTesting] = useState(false);
   const direct = mode === "direct";
   const sync = mode === "sync";
   const tools = w.tools.filter((t) => t.connectionId === c?.id),
@@ -540,26 +545,55 @@ function Form({
       sslMode: ssl,
       poolSize: +pool,
       queryTimeoutSec: +timeout,
+      secretRef: secretRef.trim() || undefined,
+      purpose: direct ? "direct" : "sync",
       tables:
-        c?.tables ??
-        (sql
-          ? [
-              {
-                name: "demo_records",
-                schema: tableSchema,
-                rowCountEstimate: 24680,
-                sizeMb: 18,
-                columns: [
-                  { name: "id", type: "bigint", nullable: false, primaryKey: true },
-                  { name: "code", type: "varchar", nullable: false },
-                  { name: "amount", type: "decimal", nullable: false },
-                  { name: "updated_at", type: "timestamp", nullable: false },
-                ],
-                sampleRows: [{ id: 1001, code: "REC-01", amount: 1280.5, updated_at: "2026-12-22 10:55:00" }],
-              },
-            ]
-          : []),
+        production
+          ? testedTables
+          : c?.tables ??
+            (sql
+              ? [
+                  {
+                    name: "demo_records",
+                    schema: tableSchema,
+                    rowCountEstimate: 24680,
+                    sizeMb: 18,
+                    columns: [
+                      { name: "id", type: "bigint", nullable: false, primaryKey: true },
+                      { name: "code", type: "varchar", nullable: false },
+                      { name: "amount", type: "decimal", nullable: false },
+                      { name: "updated_at", type: "timestamp", nullable: false },
+                    ],
+                    sampleRows: [{ id: 1001, code: "REC-01", amount: 1280.5, updated_at: "2026-12-22 10:55:00" }],
+                  },
+                ]
+              : []),
     };
+    if (production) {
+      void (async () => {
+        try {
+          if (!secretRef.trim()) {
+            toast.error("请填写凭据引用（env: 或 secret://）");
+            return;
+          }
+          const payload = {
+            ...next,
+            host: host.trim(),
+            port: +port,
+            password,
+          };
+          if (c) await api.updateConnection(w.id, c.id, payload);
+          else await api.createConnection(w.id, payload);
+          await refreshWorkspace(w.id);
+          toast.success(c ? "连接已更新" : "已添加 " + next.name);
+          onSaved?.(next);
+          onClose();
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : String(e));
+        }
+      })();
+      return;
+    }
     if (
       !tested &&
       (!c ||
@@ -647,16 +681,37 @@ function Form({
                 用户名
                 <Input
                   autoComplete="off"
-                  placeholder="演示账号"
+                  placeholder="只读账号"
                   value={user}
                   onChange={(e) => setUser(e.target.value)}
                 />
               </label>
               <label>
-                密码
-                <Input type="password" autoComplete="new-password" placeholder="仅测试，不保存" />
+                密码（仅测试，不保存）
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    test(false);
+                  }}
+                  placeholder="仅测试，不保存"
+                />
               </label>
             </div>
+            <label>
+              凭据引用（env: 变量名 或 secret://路径，服务端仅保存引用）
+              <Input
+                className="font-mono text-[12px]"
+                value={secretRef}
+                onChange={(e) => {
+                  setSecretRef(e.target.value);
+                  test(false);
+                }}
+                placeholder="env:ADS_PG_PASSWORD"
+              />
+            </label>
           </>
         )}
         {http && auth !== "none" && (
@@ -751,9 +806,47 @@ function Form({
         )}
         <Button
           variant="outline"
+          disabled={testing}
           onClick={() => {
             const msg = validate();
             if (msg) return toast.error(msg);
+            if (production) {
+              setTesting(true);
+              void (async () => {
+                try {
+                  const tableSchema = schema.trim() || db.trim() || (direct ? "public" : "demo_db");
+                  const res = await api.testConnection(w.id, {
+                    id: c?.id,
+                    name: name.trim(),
+                    kind: d.kind,
+                    dialect: d.dialect,
+                    host: host.trim(),
+                    port: +port,
+                    endpointLabel: http ? host.trim() : host.trim() + ":" + port,
+                    database: db.trim(),
+                    schema: tableSchema,
+                    username: user.trim(),
+                    secretRef: secretRef.trim(),
+                    password,
+                    purpose: direct ? "direct" : "sync",
+                    allowDirectQuery: direct,
+                    allowSync: sync,
+                    sslMode: ssl,
+                    queryTimeoutSec: +timeout,
+                    poolSize: +pool,
+                  });
+                  setTestedTables((res.tables || []) as unknown as Connection["tables"]);
+                  test(true);
+                  toast.success(res.message || "连接测试通过");
+                } catch (e) {
+                  test(false);
+                  toast.error(e instanceof Error ? e.message : String(e));
+                } finally {
+                  setTesting(false);
+                }
+              })();
+              return;
+            }
             test(true);
           }}
         >

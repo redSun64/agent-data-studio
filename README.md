@@ -1,6 +1,6 @@
 # Agent Data Studio
 
-一期已验收。当前只开发二期，见 [二期实施方案](docs/DEVELOPMENT.md#二期--外部连接到可验证的模型) 和 [DeepSeek 交接提示词](docs/DEEPSEEK.md)。
+一期已验收。二期（外部直连 / dlt 同步 / dbt-duckdb 模型）已实现并提交，见 [二期实施方案](docs/DEVELOPMENT.md#二期--外部连接到可验证的模型) 与 [二期交付说明](docs/PHASE2_REPORT.md)；集成验收待 Codex 复测。
 
 面向 FDE（驻场部署工程师）与内部数据开发的轻量级、可扩展、Agent-First 一体化数据工作台。
 
@@ -8,7 +8,34 @@
 
 [工作台设计与演示路径](docs/WORKBENCH.md) · [技术栈与复用决策](docs/TECH_STACK.md) · [三期开发与验收方案](docs/DEVELOPMENT.md) · [架构背景](docs/HANDOVER.md) · [CDC 设计](docs/CDC.md)
 
-## 当前阶段（一期已实现，复验范围见报告）
+## 二期新增（外部连接到可验证模型）
+
+- **PostgreSQL 连接**：数据源页新建/编辑/测试连接，服务端强制 `direct`（分析直连）与 `sync`（同步入仓）用途互斥，连接只保存 `env:` / `secret://` 凭据引用，明文密码仅用于瞬时测试不落库；未保存配置测试不写库。
+- **直连工具走 Toolbox**：参数化 SQL 工具绑定直连连接后由 MCP Toolbox CLI 执行，发布与 MCP 调用复用一期快照、鉴权、端点与参数/输出契约；零同步时可调用且外部表不登记为平台资产。
+- **dlt 同步**：数据集成页选择同步连接创建任务，手动运行 `dlt` 全量/水位增量同步；批次先落独立暂存目录并记录文件清单、dlt 状态，发布原始层资产版本成功后才推进已确认水位；增量以 `updated_at >= 水位` 取数并按主键 overlay 合并，支持本地 Parquet 与 S3 兼容存储。
+- **dbt-duckdb 模型**：资产与 SQL 页可新建/编辑模型（表/视图/增量）、唯一/非空测试、参数、目录；预览走受控 Jinja 编译与当前不可变输入快照；"保存并物化" 生成隔离 dbt 项目（临时 DuckDB、profiles、models、tests）执行 `dbt build`，失败保留旧版本与诊断，测试通过后发布不可变资产版本；兼容字段变更直接生效，破坏性字段变更阻断并提示受影响工具；提供一键创建 `stg_orders`（增量清洗）+ `mart_store_sales`（门店汇总视图）示例模型。
+- **容器依赖**：运行镜像内置锁定 Python venv（dbt-duckdb 1.12.0、dlt 1.34.0、sqlalchemy、psycopg2-binary）与 Toolbox 1.21.0，无需常驻 Python 服务，按需由 Go 拉起子进程并清理进程树。
+
+### 二期 PostgreSQL / 模型初始化命令
+
+```bash
+# 1) 启动 PostgreSQL 样例库（已有库可跳过）并初始化 3 行验收夹具
+export PG_PASSWORD='<你的本机样例密码>'          # 不要写入仓库
+docker run -d --name ads-pg -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB=ads -p 127.0.0.1:5432:5432 postgres:16
+DATABASE_URL="postgresql://postgres:${PG_PASSWORD}@127.0.0.1:5432/ads" scripts/pg_fixtures.sh init
+export ADS_PG_PASSWORD="$PG_PASSWORD"
+# 2) 启动服务（SQLite 0002 迁移自动应用）
+ADS_DATA_DIR=./data go run ./cmd/ads   # 或使用下方 Docker 镜像
+# 3) 页面操作：数据源新建两个 PostgreSQL 连接（直连/同步各一个，secretRef=env:ADS_PG_PASSWORD）→ 同步任务运行首批 → 资产与 SQL 点击「示例模型（清洗+门店汇总）」并按需保存并物化 → 追加数据后再同步：
+DATABASE_URL="postgresql://postgres:${PG_PASSWORD}@127.0.0.1:5432/ads" scripts/pg_fixtures.sh append
+```
+
+- 验证失败/修复：`scripts/pg_fixtures.sh inject_duplicate` 后重建模型应被 unique 测试阻断且旧版本仍可读；`scripts/pg_fixtures.sh fix_duplicate` 后追加同步重放应仍得 175。
+- 迟到同水位低主键：`scripts/pg_fixtures.sh late_same_watermark_low_pk`。
+- S3 兼容存储：运行环境提供 `ADS_S3_ACCESS_KEY` / `ADS_S3_SECRET_KEY`（同步任务凭据引用 `env:...`），在同步任务中填写 Endpoint/Bucket/Prefix。
+- 模型示例源文件：`fixtures/models/stg_orders.sql`、`fixtures/models/mart_store_sales.sql`、`fixtures/models/models.json`。
+
+## 一期功能（已验收）
 
 一期已将高保真前端原型落地为真实可部署的单容器服务：
 
@@ -18,7 +45,7 @@
 - **生产模式与原型隔离**：由 Go 服务托管时自动进入生产模式，空工作空间启动；未接通的页面与动作明确禁用，不回退到模拟数据。
 - **专项验证**：10M 行 CDC 压测（100–50,000 事件/秒阶梯、混合/追加/更新分布、并发查询、崩溃恢复、逐键对账）与 dbt / dlt / Toolbox / go-workflows 最小样例，见上述报告。
 
-二期将接入外部只读直连与同步连接、dlt 全量/增量、dbt-duckdb 模型与资产版本；三期接入持久 DAG、调度、Control MCP 与升级恢复。详细边界见 [DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+二期已接入外部只读直连与同步连接、dlt 全量/增量、dbt-duckdb 模型与资产版本（见 [PHASE2_REPORT.md](docs/PHASE2_REPORT.md)）；三期将接入持久 DAG、调度、Control MCP 与升级恢复。详细边界见 [DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ## 快速启动（Linux 容器）
 

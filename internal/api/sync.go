@@ -1,0 +1,301 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/redSun64/agent-data-studio/internal/model"
+	"github.com/redSun64/agent-data-studio/internal/store"
+	"github.com/redSun64/agent-data-studio/internal/sync"
+)
+
+func validSQLIdent(s string) bool {
+	if s == "" || len(s) > 63 {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_') {
+				return false
+			}
+		} else if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSyncJob(j model.SyncJob) error {
+	if strings.TrimSpace(j.Name) == "" || len(j.Name) > 96 {
+		return errors.New("请填写同步任务名称（不超过 96 个字符）")
+	}
+	if !validSQLIdent(j.SourceTable) {
+		return errors.New("源表名必须是合法标识符")
+	}
+	if j.SourceSchema == "" {
+		j.SourceSchema = "public"
+	}
+	if !validSQLIdent(j.SourceSchema) {
+		return errors.New("源 Schema 必须是合法标识符")
+	}
+	if !validSQLIdent(j.TargetTable) {
+		return errors.New("目标表名必须是合法标识符")
+	}
+	if !validSQLIdent(j.PrimaryKey) {
+		return errors.New("主键字段必须是合法标识符")
+	}
+	if j.Mode != "full" && j.Mode != "incremental" {
+		return errors.New("同步模式必须是 full 或 incremental")
+	}
+	if j.Mode == "incremental" {
+		if !validSQLIdent(j.CursorField) {
+			return errors.New("增量模式必须指定合法的水位游标字段")
+		}
+	}
+	if j.StorageMode == "" {
+		j.StorageMode = "local"
+	}
+	if j.StorageMode != "local" && j.StorageMode != "s3" {
+		return errors.New("存储模式必须是 local 或 s3")
+	}
+	if j.StorageMode == "s3" {
+		if strings.TrimSpace(j.S3Bucket) == "" {
+			return errors.New("S3 存储必须填写桶名")
+		}
+		if j.S3AccessRef == "" || j.S3SecretRef == "" {
+			return errors.New("S3 存储必须提供访问凭据引用")
+		}
+	}
+	for _, ref := range []string{j.S3AccessRef, j.S3SecretRef} {
+		if ref != "" && !strings.HasPrefix(ref, "env:") && !strings.HasPrefix(ref, "secret://") {
+			return errors.New("S3 凭据只能保存 env: 或 secret:// 引用")
+		}
+	}
+	return nil
+}
+
+func (s *Server) syncRunner() *sync.Runner {
+	return &sync.Runner{Store: s.store, Engine: s.engine, DataDir: s.cfg.DataDir}
+}
+
+func (s *Server) handleListSyncJobs(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	jobs, err := s.store.ListSyncJobs(r.Context(), ws.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"syncJobs": jobs})
+}
+
+func (s *Server) handleGetSyncJob(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	j, err := s.store.GetSyncJob(r.Context(), ws.ID, chi.URLParam(r, "jobId"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, j)
+}
+
+func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	var j model.SyncJob
+	if err := decodeJSON(r, &j); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	j.WorkspaceID = ws.ID
+	j.ID = ""
+	if j.SourceSchema == "" {
+		j.SourceSchema = "public"
+	}
+	if j.Mode == "" {
+		j.Mode = "incremental"
+	}
+	if j.TargetTable == "" {
+		j.TargetTable = j.SourceTable
+	}
+	if j.Name == "" {
+		j.Name = j.TargetTable + "_sync"
+	}
+	if err := validateSyncJob(j); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务引用的连接不存在")
+		return
+	}
+	if conn.Purpose != "sync" || !conn.AllowSync || conn.AllowDirectQuery {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务只能使用同步入仓用途的连接（分析直连连接禁止同步）")
+		return
+	}
+	if conn.Kind != "postgres" {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "当前同步仅支持 PostgreSQL")
+		return
+	}
+	saved, err := s.store.CreateSyncJob(r.Context(), j)
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "conflict", "同步任务名称已存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	s.audit(ws.ID, "admin", "info", principalFrom(r).Actor, "create_sync_job", saved.Name, 0, "新建同步任务 "+saved.SourceSchema+"."+saved.SourceTable)
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+func (s *Server) handleUpdateSyncJob(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	id := chi.URLParam(r, "jobId")
+	existing, err := s.store.GetSyncJob(r.Context(), ws.ID, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	var j model.SyncJob
+	if err := decodeJSON(r, &j); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	j.ID, j.WorkspaceID = id, ws.ID
+	if j.Name == "" {
+		j.Name = existing.Name
+	}
+	if j.ConnectionID == "" {
+		j.ConnectionID = existing.ConnectionID
+	}
+	if j.SourceSchema == "" {
+		j.SourceSchema = existing.SourceSchema
+	}
+	if j.SourceTable == "" {
+		j.SourceTable = existing.SourceTable
+	}
+	if j.TargetTable == "" {
+		j.TargetTable = existing.TargetTable
+	}
+	if j.PrimaryKey == "" {
+		j.PrimaryKey = existing.PrimaryKey
+	}
+	if j.Mode == "" {
+		j.Mode = existing.Mode
+	}
+	if j.StorageMode == "" {
+		j.StorageMode = existing.StorageMode
+	}
+	if j.CursorField == "" {
+		j.CursorField = existing.CursorField
+	}
+	if j.S3Endpoint == "" {
+		j.S3Endpoint = existing.S3Endpoint
+	}
+	if j.S3Bucket == "" {
+		j.S3Bucket = existing.S3Bucket
+	}
+	if j.S3Prefix == "" {
+		j.S3Prefix = existing.S3Prefix
+	}
+	if j.S3Region == "" {
+		j.S3Region = existing.S3Region
+	}
+	if j.S3AccessRef == "" {
+		j.S3AccessRef = existing.S3AccessRef
+	}
+	if j.S3SecretRef == "" {
+		j.S3SecretRef = existing.S3SecretRef
+	}
+	if !j.S3PathStyle {
+		j.S3PathStyle = existing.S3PathStyle
+	}
+	if j.Revision > 0 && j.Revision < existing.Revision {
+		writeError(w, http.StatusConflict, "revision_conflict", "同步任务已被更新，请刷新后重试")
+		return
+	}
+	if err := validateSyncJob(j); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
+	if err != nil || conn.Purpose != "sync" || !conn.AllowSync || conn.AllowDirectQuery {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务只能使用同步入仓用途的连接")
+		return
+	}
+	j.Status, j.LastRunAt, j.LastError = existing.Status, existing.LastRunAt, existing.LastError
+	j.ConfirmedWatermark, j.CurrentAssetID = existing.ConfirmedWatermark, existing.CurrentAssetID
+	saved, err := s.store.UpdateSyncJob(r.Context(), j)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleDeleteSyncJob(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	if err := s.store.DeleteSyncJob(r.Context(), ws.ID, chi.URLParam(r, "jobId")); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleRunSyncJob(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	jobID := chi.URLParam(r, "jobId")
+	var req sync.RunRequest
+	_ = decodeJSON(r, &req)
+	outcome, err := s.syncRunner().Run(r.Context(), ws.ID, jobID, req.RunKey)
+	if err != nil {
+		if outcome.Batch.ID != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error": map[string]any{"code": "sync_failed", "message": err.Error()},
+				"job":   outcome.Job, "batch": outcome.Batch,
+			})
+			return
+		}
+		status := http.StatusUnprocessableEntity
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, "sync_failed", err.Error())
+		return
+	}
+	s.audit(ws.ID, "sync", "info", principalFrom(r).Actor, "run_sync_job", outcome.Job.Name, 0,
+		"同步完成 runKey="+outcome.Batch.RunKey+" rows="+itoa(int(outcome.Batch.RowCount)))
+	s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": outcome.Job.ID, "runKey": outcome.Batch.RunKey, "status": outcome.Batch.Status})
+	writeJSON(w, http.StatusOK, outcome)
+}
+
+func (s *Server) handleListSyncBatches(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	jobID := chi.URLParam(r, "jobId")
+	if _, err := s.store.GetSyncJob(r.Context(), ws.ID, jobID); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+		return
+	}
+	batches, err := s.store.ListSyncBatches(r.Context(), jobID, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"batches": batches})
+}

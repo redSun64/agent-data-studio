@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/redSun64/agent-data-studio/internal/direct"
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/store"
@@ -21,23 +22,23 @@ import (
 var safeIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 
 type toolPayload struct {
-	ID            string          `json:"id"`
-	Name          string          `json:"name"`
-	Description   string          `json:"description"`
-	SourceMode    string          `json:"sourceMode"`
-	ConnectionID  string          `json:"connectionId"`
-	Dialect       string          `json:"dialect"`
-	Kind          string          `json:"kind"`
-	Content       string          `json:"content"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Description   string            `json:"description"`
+	SourceMode    string            `json:"sourceMode"`
+	ConnectionID  string            `json:"connectionId"`
+	Dialect       string            `json:"dialect"`
+	Kind          string            `json:"kind"`
+	Content       string            `json:"content"`
 	Params        []model.ToolParam `json:"params"`
-	HasApp        bool            `json:"hasApp"`
-	AppURI        string          `json:"appUri"`
-	OutputConfig  json.RawMessage `json:"outputConfig"`
-	UIConfig      json.RawMessage `json:"uiConfig"`
-	ReadOnlyGuard *bool           `json:"readOnlyGuard"`
-	Status        string          `json:"status"`
-	Revision      int             `json:"revision"`
-	CreatedBy     string          `json:"createdBy"`
+	HasApp        bool              `json:"hasApp"`
+	AppURI        string            `json:"appUri"`
+	OutputConfig  json.RawMessage   `json:"outputConfig"`
+	UIConfig      json.RawMessage   `json:"uiConfig"`
+	ReadOnlyGuard *bool             `json:"readOnlyGuard"`
+	Status        string            `json:"status"`
+	Revision      int               `json:"revision"`
+	CreatedBy     string            `json:"createdBy"`
 }
 
 func payloadFromTool(t model.Tool) toolPayload {
@@ -87,7 +88,7 @@ func toolFromPayload(p toolPayload, wsID string, existing *model.Tool) model.Too
 	return t
 }
 
-func validateTool(t model.Tool) error {
+func (s *Server) validateTool(ctx context.Context, wsID string, t model.Tool) error {
 	if strings.TrimSpace(t.Name) == "" || len(t.Name) > 96 {
 		return fmt.Errorf("请填写工具名（不超过 96 个字符）")
 	}
@@ -97,11 +98,30 @@ func validateTool(t model.Tool) error {
 	if t.Kind != "sql" {
 		return fmt.Errorf("当前阶段仅支持 SQL 工具，HTTP/Redis 工具将在后续版本开放")
 	}
-	if t.ConnectionID != model.LocalConnectionID {
-		return fmt.Errorf("当前阶段仅支持内置 DuckDB 数据资产，外部连接将在二期开放")
-	}
 	if t.SourceMode != "" && t.SourceMode != "warehouse" && t.SourceMode != "direct" {
 		return fmt.Errorf("不支持的 sourceMode: %s", t.SourceMode)
+	}
+	if t.SourceMode == "direct" {
+		if t.ConnectionID == "" || t.ConnectionID == model.LocalConnectionID {
+			return fmt.Errorf("直连工具必须绑定外部分析直连数据源")
+		}
+		conn, err := s.store.GetConnection(ctx, wsID, t.ConnectionID)
+		if err != nil {
+			return fmt.Errorf("直连工具引用的外部连接不存在")
+		}
+		if conn.Purpose != "direct" || !conn.AllowDirectQuery || conn.AllowSync {
+			return fmt.Errorf("连接 %s 不是分析直连用途（同步连接禁止创建直连工具）", conn.Name)
+		}
+		if conn.Kind != "postgres" {
+			return fmt.Errorf("当前直连工具仅支持 PostgreSQL 外部连接")
+		}
+		if t.Dialect == "" || t.Dialect == "duckdb" {
+			t.Dialect = conn.Dialect
+		}
+	} else {
+		if t.ConnectionID != model.LocalConnectionID {
+			return fmt.Errorf("warehouse 工具只能绑定内置 DuckDB 平台资产；外部连接请使用 direct")
+		}
 	}
 	seen := map[string]bool{}
 	for _, p := range t.Params {
@@ -157,9 +177,36 @@ type toolExecResult struct {
 	LatencyMs   int64          `json:"latencyMs"`
 }
 
-func (s *Server) executeToolConfig(ctx context.Context, pins []model.AssetPin, cfg toolPayload, input map[string]any) (toolExecResult, error) {
+func (s *Server) executeToolConfig(ctx context.Context, wsID string, pins []model.AssetPin, cfg toolPayload, input map[string]any) (toolExecResult, error) {
 	if input == nil {
 		input = map[string]any{}
+	}
+	maxRows := maxRowsForTool(cfg.OutputConfig)
+	if cfg.SourceMode == "direct" {
+		conn, err := s.store.GetConnection(ctx, wsID, cfg.ConnectionID)
+		if err != nil {
+			return toolExecResult{}, fmt.Errorf("直连数据源不存在")
+		}
+		if conn.Purpose != "direct" || !conn.AllowDirectQuery || conn.AllowSync {
+			return toolExecResult{}, fmt.Errorf("连接 %s 不是分析直连用途", conn.Name)
+		}
+		password, err := direct.ResolveSecret(conn.SecretRef, s.cfg.DataDir, "")
+		if err != nil {
+			return toolExecResult{}, err
+		}
+		res, err := direct.ExecuteToolbox(ctx, conn, password, cfg.Name, cfg.Content, cfg.Params, input, s.cfg.DataDir)
+		if err != nil {
+			return toolExecResult{}, err
+		}
+		if len(res.Rows) > maxRows {
+			res.Rows = res.Rows[:maxRows]
+			res.RowCount = len(res.Rows)
+			res.Truncated = true
+		}
+		return toolExecResult{
+			QueryResult: res.QueryResult, RenderedSQL: res.RenderedSQL, SQL: res.SQL, Bindings: res.Bindings,
+			Hits: res.Hits, Total: res.Total, LatencyMs: res.LatencyMs,
+		}, nil
 	}
 	rendered, err := tools.RenderSQL(cfg.Content, cfg.Params, input)
 	if err != nil {
@@ -168,7 +215,6 @@ func (s *Server) executeToolConfig(ctx context.Context, pins []model.AssetPin, c
 	if err := engine.ValidateSQL(rendered.ExecSQL); err != nil {
 		return toolExecResult{}, err
 	}
-	maxRows := maxRowsForTool(cfg.OutputConfig)
 	start := time.Now()
 	res, err := s.engine.ExecutePrepared(ctx, pins, rendered.ExecSQL, rendered.ExecArgs, rendered.ExecSQL, engine.QueryOptions{
 		MaxRows: maxRows, Truncate: true, Timeout: 8 * time.Second,
@@ -241,9 +287,14 @@ func (s *Server) handleCreateTool(w http.ResponseWriter, r *http.Request) {
 	if t.ID == "" {
 		t.ID = store.NewID("tool")
 	}
-	if err := validateTool(t); err != nil {
+	if err := s.validateTool(r.Context(), ws.ID, t); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
+	}
+	if t.SourceMode == "direct" {
+		if c, err := s.store.GetConnection(r.Context(), ws.ID, t.ConnectionID); err == nil {
+			t.Dialect = c.Dialect
+		}
 	}
 	if t.Status != "draft" && t.Status != "modified" {
 		t.Status = "draft"
@@ -281,9 +332,14 @@ func (s *Server) handleUpdateTool(w http.ResponseWriter, r *http.Request) {
 	}
 	p.ID = toolID
 	t := toolFromPayload(p, ws.ID, &existing)
-	if err := validateTool(t); err != nil {
+	if err := s.validateTool(r.Context(), ws.ID, t); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
+	}
+	if t.SourceMode == "direct" {
+		if c, err := s.store.GetConnection(r.Context(), ws.ID, t.ConnectionID); err == nil {
+			t.Dialect = c.Dialect
+		}
 	}
 	saved, err := s.store.UpdateTool(r.Context(), t)
 	if errors.Is(err, store.ErrConflict) {
@@ -330,9 +386,14 @@ func (s *Server) handleDebugToolGeneric(w http.ResponseWriter, r *http.Request) 
 	}
 	cfg := *req.Tool
 	t := toolFromPayload(cfg, ws.ID, nil)
-	if err := validateTool(t); err != nil {
+	if err := s.validateTool(r.Context(), ws.ID, t); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
+	}
+	if t.SourceMode == "direct" {
+		if c, err := s.store.GetConnection(r.Context(), ws.ID, t.ConnectionID); err == nil {
+			t.Dialect = c.Dialect
+		}
 	}
 	cfg = payloadFromTool(t)
 	pins, _, err := s.store.CurrentAssetPins(r.Context(), ws.ID)
@@ -364,9 +425,14 @@ func (s *Server) handleDebugTool(w http.ResponseWriter, r *http.Request) {
 	if req.Tool != nil {
 		cfg = *req.Tool
 		t := toolFromPayload(cfg, ws.ID, &existing)
-		if err := validateTool(t); err != nil {
+		if err := s.validateTool(r.Context(), ws.ID, t); err != nil {
 			writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 			return
+		}
+		if t.SourceMode == "direct" {
+			if c, err := s.store.GetConnection(r.Context(), ws.ID, t.ConnectionID); err == nil {
+				t.Dialect = c.Dialect
+			}
 		}
 		cfg = payloadFromTool(t)
 	} else {
@@ -385,7 +451,7 @@ func (s *Server) debugAndRespond(w http.ResponseWriter, r *http.Request, ws mode
 		input = map[string]any{}
 	}
 	start := time.Now()
-	res, err := s.executeToolConfig(r.Context(), pins, cfg, input)
+	res, err := s.executeToolConfig(r.Context(), ws.ID, pins, cfg, input)
 	actor := principalFrom(r).Actor
 	if err != nil {
 		s.recordToolRun(r.Context(), ws.ID, actor, toolID, cfg.Name, "failed", 0, time.Since(start).Milliseconds(), err.Error())

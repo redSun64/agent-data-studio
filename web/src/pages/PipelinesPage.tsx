@@ -76,6 +76,7 @@ import {
 } from "@/components/studio-bits";
 import { toPipelineSpec } from "@/lib/spec";
 import { useStudio } from "@/lib/store";
+import { SyncPanel } from "@/pages/SyncPanel";
 import type {
   ColumnMapping,
   Pipeline,
@@ -96,7 +97,13 @@ const TRIGGER_LABEL: Record<RunInstance["trigger"], string> = {
   agent: "Agent",
 };
 
-export function PipelinesPage({
+export function PipelinesPage(props: { onOpenWizard: (scenario?: PipelineScenario) => void }) {
+  const { production } = useStudio();
+  if (production) return <SyncPanel />;
+  return <PrototypePipelinesPage {...props} />;
+}
+
+function PrototypePipelinesPage({
   onOpenWizard,
 }: {
   onOpenWizard: (scenario?: PipelineScenario) => void;

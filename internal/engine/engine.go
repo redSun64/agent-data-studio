@@ -27,12 +27,12 @@ type QueryOptions struct {
 }
 
 type QueryResult struct {
-	Columns     []model.Column `json:"columns"`
-	Rows        []model.Row    `json:"rows"`
-	Inputs      []string       `json:"inputs"`
-	RowCount    int            `json:"rowCount"`
-	Truncated   bool           `json:"truncated"`
-	DurationMs  int64          `json:"durationMs"`
+	Columns    []model.Column `json:"columns"`
+	Rows       []model.Row    `json:"rows"`
+	Inputs     []string       `json:"inputs"`
+	RowCount   int            `json:"rowCount"`
+	Truncated  bool           `json:"truncated"`
+	DurationMs int64          `json:"durationMs"`
 }
 
 func New(dataDir string) *Engine {
@@ -335,7 +335,15 @@ func (e *Engine) ExecutePrepared(ctx context.Context, pins []model.AssetPin, exe
 			}
 			schemas[strings.ToLower(p.Schema)] = true
 		}
-		createSQL := `CREATE TABLE ` + quoteIdent(p.Schema) + `.` + quoteIdent(p.Name) + ` AS SELECT * FROM read_parquet(` + quoteString(p.Path) + `)`
+		readExpr := `read_parquet(` + quoteString(p.Path) + `)`
+		if len(p.Files) > 0 {
+			quoted := make([]string, len(p.Files))
+			for n, f := range p.Files {
+				quoted[n] = quoteString(f)
+			}
+			readExpr = `read_parquet([` + strings.Join(quoted, ",") + `], union_by_name=true)`
+		}
+		createSQL := `CREATE TABLE ` + quoteIdent(p.Schema) + `.` + quoteIdent(p.Name) + ` AS SELECT * FROM ` + readExpr
 		if _, err := db.ExecContext(queryCtx, createSQL); err != nil {
 			return QueryResult{}, fmt.Errorf("加载已发布数据版本失败: %w", err)
 		}

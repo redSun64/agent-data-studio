@@ -191,4 +191,87 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
+
+  listConnections: (ws: string) =>
+    request<{ connections: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/connections`),
+  createConnection: (ws: string, conn: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/connections`, {
+      method: "POST",
+      body: JSON.stringify(conn),
+    }),
+  updateConnection: (ws: string, id: string, conn: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/connections/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(conn),
+    }),
+  deleteConnection: (ws: string, id: string) =>
+    request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(ws)}/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testConnection: (ws: string, conn: unknown) =>
+    request<{ ok: boolean; message: string; tables: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/connections/test`,
+      { method: "POST", body: JSON.stringify(conn) },
+    ),
+  testSavedConnection: (ws: string, id: string) =>
+    request<{ ok: boolean; message: string; connection: Record<string, unknown>; tables: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/connections/${encodeURIComponent(id)}/test`,
+      { method: "POST" },
+    ),
+
+  listSyncJobs: (ws: string) =>
+    request<{ syncJobs: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs`),
+  createSyncJob: (ws: string, job: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs`, {
+      method: "POST",
+      body: JSON.stringify(job),
+    }),
+  updateSyncJob: (ws: string, id: string, job: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(job),
+    }),
+  deleteSyncJob: (ws: string, id: string) =>
+    request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runSyncJob: (ws: string, id: string, runKey?: string) =>
+    request<{ job: Record<string, unknown>; batch: Record<string, unknown>; asset?: Record<string, unknown>; version?: Record<string, unknown>; reused: boolean }>(
+      `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/run`,
+      { method: "POST", body: JSON.stringify({ runKey: runKey || undefined }) },
+    ),
+  listSyncBatches: (ws: string, jobId: string) =>
+    request<{ batches: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(jobId)}/batches`,
+    ),
+
+  listModels: (ws: string) =>
+    request<{ models: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/models`),
+  createModel: (ws: string, model: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/models`, {
+      method: "POST",
+      body: JSON.stringify(model),
+    }),
+  updateModel: (ws: string, id: string, model: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/models/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(model),
+    }),
+  deleteModel: (ws: string, id: string) =>
+    request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(ws)}/models/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  previewModel: (ws: string, req: unknown) =>
+    request<{
+      columns: { name: string; type: string; nullable: boolean }[];
+      rows: Record<string, string | number | boolean | null>[];
+      inputs: string[];
+      rowCount: number;
+      durationMs: number;
+      truncated?: boolean;
+      compiledSql?: string;
+    }>(`/workspaces/${encodeURIComponent(ws)}/models/preview`, { method: "POST", body: JSON.stringify(req) }),
+  buildModel: (ws: string, id: string, runKey?: string) =>
+    request<{ build: Record<string, unknown>; diagnostics: Record<string, unknown>[]; compiledSql: string }>(
+      `/workspaces/${encodeURIComponent(ws)}/models/${encodeURIComponent(id)}/build`,
+      { method: "POST", body: JSON.stringify({ runKey: runKey || undefined }) },
+    ),
+  listModelBuilds: (ws: string, modelId?: string) =>
+    request<{ builds: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/model-builds${modelId ? `?modelId=${encodeURIComponent(modelId)}` : ""}`,
+    ),
 };
