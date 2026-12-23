@@ -1,5 +1,7 @@
 # Agent Data Studio
 
+一期已验收。当前只开发二期，见 [二期实施方案](docs/DEVELOPMENT.md#二期--外部连接到可验证的模型) 和 [DeepSeek 交接提示词](docs/DEEPSEEK.md)。
+
 面向 FDE（驻场部署工程师）与内部数据开发的轻量级、可扩展、Agent-First 一体化数据工作台。
 
 [一期修复与独立复验](docs/reports/phase1-fix/README.md) · **交付与开发文档**　[一期交付与自测报告](docs/PHASE1_REPORT.md) · [CDC 设计与一期压测报告](docs/reports/CDC_REPORT.md) · [依赖与容器验证](docs/reports/DEPS_REPORT.md) · [实施清单与 TODO](docs/TODO.md)
