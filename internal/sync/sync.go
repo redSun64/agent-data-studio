@@ -27,9 +27,11 @@ import (
 var dltRunnerScript string
 
 type Runner struct {
-	Store   *store.Store
-	Engine  *engine.Engine
-	DataDir string
+	Snapshot  *model.SyncJob
+	SecretDir string
+	Store     *store.Store
+	Engine    *engine.Engine
+	DataDir   string
 }
 
 type RunRequest struct {
@@ -93,11 +95,11 @@ func (r *Runner) resolveS3(ctx context.Context, job model.SyncJob) (*storage.S3S
 	if job.StorageMode != "s3" {
 		return nil, nil
 	}
-	access, err := direct.ResolveSecret(job.S3AccessRef, r.DataDir, "")
+	access, err := direct.ResolveSecret(job.S3AccessRef, r.secrets(), "")
 	if err != nil {
 		return nil, err
 	}
-	secret, err := direct.ResolveSecret(job.S3SecretRef, r.DataDir, "")
+	secret, err := direct.ResolveSecret(job.S3SecretRef, r.secrets(), "")
 	if err != nil {
 		return nil, err
 	}
@@ -151,6 +153,9 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	job, err := r.Store.GetSyncJob(ctx, wsID, jobID)
 	if err != nil {
 		return RunOutcome{}, err
+	}
+	if r.Snapshot != nil {
+		job = *r.Snapshot
 	}
 	conn, err := r.Store.GetConnection(ctx, wsID, job.ConnectionID)
 	if err != nil {
@@ -207,7 +212,7 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		}
 	}
 
-	password, err := direct.ResolveSecret(conn.SecretRef, r.DataDir, "")
+	password, err := direct.ResolveSecret(conn.SecretRef, r.secrets(), "")
 	if err != nil {
 		r.failBatch(ctx, job, batch, "failed", err.Error(), "")
 		return RunOutcome{}, err
@@ -220,12 +225,12 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 			r.failBatch(ctx, job, batch, "failed", err.Error(), "")
 			return RunOutcome{}, err
 		}
-		access, err := direct.ResolveSecret(job.S3AccessRef, r.DataDir, "")
+		access, err := direct.ResolveSecret(job.S3AccessRef, r.secrets(), "")
 		if err != nil {
 			r.failBatch(ctx, job, batch, "failed", err.Error(), "")
 			return RunOutcome{}, err
 		}
-		secret, err := direct.ResolveSecret(job.S3SecretRef, r.DataDir, "")
+		secret, err := direct.ResolveSecret(job.S3SecretRef, r.secrets(), "")
 		if err != nil {
 			r.failBatch(ctx, job, batch, "failed", err.Error(), "")
 			return RunOutcome{}, err
@@ -482,6 +487,25 @@ func (r *Runner) publishStaged(ctx context.Context, job model.SyncJob, conn mode
 	if exists && existing.Origin != "pipeline" && existing.Origin != "file" {
 		return r.finishFailed(ctx, job, batch, "failed", fmt.Sprintf("目标表 %s 已被 %s 来源占用，请更换目标表名", job.TargetTable, existing.Origin), batch.LogText, jobRoot)
 	}
+	// Crash recovery: if a previous attempt already published the immutable
+	// version for this run key but died before confirming the batch, reuse it
+	// instead of creating a duplicate version.
+	if exists && runKey != "" {
+		if existingVer, verr := r.Store.FindAssetVersionByRunKey(ctx, job.WorkspaceID, existing.ID, runKey); verr == nil {
+			watermark := job.ConfirmedWatermark
+			if job.Mode == "incremental" && batch.WatermarkEnd != "" && batch.WatermarkEnd != "<nil>" {
+				watermark = batch.WatermarkEnd
+			}
+			batch.Status = "confirmed"
+			batch.Error = ""
+			batch.AssetVersionID = existingVer.ID
+			batch.RowCount = existingVer.RowCount
+			batch, _ = r.Store.UpsertSyncBatch(ctx, batch)
+			_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, "success", model.NowISO(), "", watermark, existing.ID)
+			job, _ = r.Store.GetSyncJob(ctx, job.WorkspaceID, job.ID)
+			return RunOutcome{Job: job, Batch: batch, Asset: &existing, Version: &existingVer, Reused: true}, nil
+		}
+	}
 	assetID := ""
 	if exists {
 		assetID = existing.ID
@@ -673,4 +697,11 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (r *Runner) secrets() string {
+	if r.SecretDir != "" {
+		return r.SecretDir
+	}
+	return r.DataDir
 }

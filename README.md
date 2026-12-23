@@ -1,12 +1,22 @@
 # Agent Data Studio
 
-一期已验收。二期（外部直连 / dlt 同步 / dbt-duckdb 模型）已实现并提交，见 [二期实施方案](docs/DEVELOPMENT.md#二期--外部连接到可验证的模型) 与 [二期交付说明](docs/PHASE2_REPORT.md)；集成验收待 Codex 复测。
+一期已验收，二期已实现并完成核心流程复验。三期（可恢复的生产工作流：持久 DAG、调度/补跑/重试/取消、运行快照、崩溃幂等恢复、日志、受审 Control MCP/YAML、运维）已实现，见 [三期交付说明](docs/PHASE3_REPORT.md) 与 [开发验收方案](docs/DEVELOPMENT.md#三期--可恢复的生产工作流)；Linux 全量测试与验收待复测。
 
 面向 FDE（驻场部署工程师）与内部数据开发的轻量级、可扩展、Agent-First 一体化数据工作台。
 
 [一期修复与独立复验](docs/reports/phase1-fix/README.md) · **交付与开发文档**　[一期交付与自测报告](docs/PHASE1_REPORT.md) · [CDC 设计与一期压测报告](docs/reports/CDC_REPORT.md) · [依赖与容器验证](docs/reports/DEPS_REPORT.md) · [实施清单与 TODO](docs/TODO.md)
 
-[工作台设计与演示路径](docs/WORKBENCH.md) · [技术栈与复用决策](docs/TECH_STACK.md) · [三期开发与验收方案](docs/DEVELOPMENT.md) · [架构背景](docs/HANDOVER.md) · [CDC 设计](docs/CDC.md)
+[工作台设计与演示路径](docs/WORKBENCH.md) · [技术栈与复用决策](docs/TECH_STACK.md) · [三期开发与验收方案](docs/DEVELOPMENT.md) · [架构背景](docs/HANDOVER.md) · [CDC 设计](docs/CDC.md) · [依赖许可清单](docs/LICENSES.md)
+
+## 三期新增（可恢复的生产工作流）
+
+- **持久工作流 DAG**：`/api/workspaces/{ws}/workflows` 保存工作流与 revision 历史；节点支持 `sync`/`model`/`ready`/`check`/`query`，服务端拓扑排序/环检测/资源引用与 `ads.io/v1` 校验；同一模型由工作流托管时关闭其独立 cron 触发。
+- **调度/补跑/重试/取消**：`robfig/cron/v3` 按工作流时区计算触发；创建运行固定定义版本、输入快照（资产版本映射/模型/同步任务）、时区、业务日与幂等键；重复触发同一业务日/定义版本只生效一次，补昨天不覆盖今天；`POST /runs/{id}/retry` 复用成功节点从失败节点续跑；`POST /runs/{id}/cancel` 终止 dbt/dlt 子进程树。
+- **崩溃幂等恢复**：SQLite `runs/run_steps/run_logs` 持久状态；进程重启自动将未完成运行重新排队并从断点续跑；模型/同步发布按 `runKey` 检查既有不可变版本并逐个候选写检查点，避免重复发布；旧版本仍可查询。
+- **日志与 SSE**：节点级/运行级持久日志落盘前脱敏；SSE 事件带 ID，支持 `Last-Event-ID`/`after` 断线重放，前端生产模式自动重连并回源刷新。
+- **受审 Control MCP / YAML / 变更队列**：`/control-mcp/{wsSlug}` 使用工作空间 API Key（与业务 Endpoint Token 隔离），提供上下文/目录/样本/validate/dry-run/upsert draft/提交变更/查看 diff/运行状态等工具；Agent 不能直接发布或批准。UI/YAML/Control MCP 共用 `ads.io/v1` 校验、revision 冲突检测、dry-run、人工审批与审计；`GET /api/workspaces/{ws}/yaml`、`/yaml/validate`、`/yaml/apply`。
+- **运维**：`/api/system/info` 返回版本/schema/配额/许可摘要；`/api/system/backup` 提供 SQLite 一致性快照；`scripts/backup.sh`/`restore.sh`；配额环境变量 `ADS_MAX_CONCURRENT_RUNS`、`ADS_RUN_HISTORY_LIMIT`、`ADS_MAX_UPLOAD_MB`；许可清单见 [docs/LICENSES.md](docs/LICENSES.md)。
+- **前端**：工作流、调度任务、运行实例、运行日志、YAML 配置、AI 协同与变更审核队列均已接入真实后端 API。
 
 ## 二期新增（外部连接到可验证模型）
 

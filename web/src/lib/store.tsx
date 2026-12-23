@@ -3,7 +3,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { SEED_WORKSPACES } from "@/data/seed";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { api, setProductionMode, setAccessToken, rememberAccessToken, restoreAccessToken } from "@/lib/api";
+import { api, eventsUrl, setProductionMode, setAccessToken, rememberAccessToken, restoreAccessToken } from "@/lib/api";
 import type {
   AutonomyPolicy,
   ChangeRequest,
@@ -1254,6 +1254,35 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
     avgLatencyMs: Number(ep.avgLatencyMs || 0),
     publishedVersion: ep.publishedVersion || "未发布",
   }));
+  const mapFlow = (raw: any) => {
+    const steps = (Array.isArray(raw?.steps) ? raw.steps : []).map((s: any) => ({
+      ...s,
+      id: String(s.id || ""),
+      kind: s.kind || "query",
+      ref: String(s.ref || ""),
+      label: String(s.label || s.id || ""),
+      parents: Array.isArray(s.parents) ? s.parents : [],
+      x: Number(s.x || 0),
+      y: Number(s.y || 0),
+    }));
+    const cron = String(raw?.cron || "");
+    const time = String(raw?.time || "03:00");
+    return {
+      ...raw,
+      id: String(raw?.id || ""),
+      name: String(raw?.name || "未命名工作流"),
+      steps,
+      time,
+      cron,
+      timezone: raw?.timezone || "Asia/Shanghai",
+      enabled: Boolean(raw?.enabled),
+      status: raw?.status || (raw?.enabled ? "published" : "draft"),
+      revision: Number(raw?.revision || 1),
+      createdAt: raw?.createdAt || "",
+      updatedAt: raw?.updatedAt || "",
+      lastRunAt: raw?.lastRunAt || "",
+    };
+  };
   const runInstances = (Array.isArray(r.runInstances) ? r.runInstances : []).map((run: any) => ({
     ...run,
     targetType: run.targetType || "tool",
@@ -1266,6 +1295,29 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
     rowsWritten: Number(run.rowsWritten || 0),
     dlqCount: Number(run.dlqCount || 0),
     logExcerpt: run.logExcerpt || "",
+    error: run.error || "",
+    flow: run.flow ? mapFlow(run.flow) : undefined,
+    results: Array.isArray(run.results)
+      ? run.results.map((x: any) => ({ id: String(x.id || ""), status: x.status || "waiting", detail: String(x.detail || ""), ms: Number(x.ms || 0) }))
+      : undefined,
+  }));
+  const flows = (Array.isArray(r.flows) ? r.flows : []).map(mapFlow);
+  const changeRequests = (Array.isArray(r.changeRequests) ? r.changeRequests : []).map((cr: any) => ({
+    ...cr,
+    id: String(cr.id || ""),
+    title: String(cr.title || ""),
+    summary: String(cr.summary || ""),
+    agentName: String(cr.agentName || "agent"),
+    targetType: cr.targetType || "workflow",
+    action: cr.action || "update",
+    risk: cr.risk || "low",
+    status: cr.status || "pending",
+    createdAt: cr.createdAt || "",
+    validationPassed: Boolean(cr.validationPassed),
+    validationNotes: Array.isArray(cr.validationNotes) ? cr.validationNotes : [],
+    dryRunReport: Array.isArray(cr.dryRunReport) ? cr.dryRunReport : [],
+    yamlBefore: String(cr.yamlBefore || ""),
+    yamlAfter: String(cr.yamlAfter || ""),
   }));
   const connections = (Array.isArray(r.connections) && r.connections.length ? r.connections : [fallbackConn]).map((c: any) => ({
     ...c,
@@ -1356,7 +1408,7 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
     apps: [],
     endpoints,
     releases: Array.isArray(r.releases) ? r.releases.map((x: any) => ({ ...x, snapshot: undefined })) : [],
-    changeRequests: [],
+    changeRequests,
     auditEvents: Array.isArray(r.auditEvents)
       ? r.auditEvents.map((ev: any) => ({
           ...ev,
@@ -1367,8 +1419,8 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
       : [],
     apiKeys: Array.isArray(r.apiKeys) ? r.apiKeys : [],
     queries: [],
-    flows: [],
-    schedules: {},
+    flows,
+    schedules: r.schedules && typeof r.schedules === "object" ? r.schedules : {},
     externalEngines: [],
     duckdbStorage: {
       mode: "local",
@@ -1488,6 +1540,56 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     baseDispatch({ type: "REPLACE_WORKSPACE", workspace: mapped });
     return mapped;
   }, []);
+
+  // Production SSE subscription with automatic reconnect and Last-Event-ID
+  // replay. The UI always reloads authoritative state from REST on events.
+  const activeWsId = state.workspaces.find((w) => w.id === state.activeWorkspaceId)?.id;
+  useEffect(() => {
+    if (mode !== "production" || !activeWsId || typeof EventSource === "undefined") return;
+    let es: EventSource | null = null;
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let refreshing = false;
+    let queued = false;
+    const scheduleRefresh = () => {
+      if (closed) return;
+      if (refreshing) {
+        queued = true;
+        return;
+      }
+      if (timer) return;
+      timer = setTimeout(async () => {
+        timer = null;
+        refreshing = true;
+        try {
+          await refreshWorkspace(activeWsId);
+        } catch {
+          // REST reload will retry on next event or manual action.
+        }
+        refreshing = false;
+        if (queued && !closed) {
+          queued = false;
+          scheduleRefresh();
+        }
+      }, 350);
+    };
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource(eventsUrl(activeWsId));
+      for (const eventName of ["run", "workflow", "change_request", "model", "sync", "tool", "audit"]) {
+        es.addEventListener(eventName, scheduleRefresh);
+      }
+      es.onerror = () => {
+        // EventSource reconnects automatically and sends Last-Event-ID.
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      es?.close();
+    };
+  }, [mode, activeWsId, refreshWorkspace]);
 
   const workspace = state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0];
 
@@ -1672,6 +1774,43 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
           try {
             await api.patchWorkspace(ws.id, { autonomyPolicy: action.policy });
             await refreshWorkspace(ws.id);
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "ISSUE_API_KEY": {
+        void (async () => {
+          try {
+            const res = await api.issueAPIKey(ws.id, action.label, action.scopes);
+            await refreshWorkspace(ws.id);
+            toast.success(`已签发 Control API Key：${action.label}，令牌仅显示一次：${res.token}`, { duration: 20000 });
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "REVOKE_API_KEY": {
+        void (async () => {
+          try {
+            await api.revokeAPIKey(ws.id, action.keyId);
+            await refreshWorkspace(ws.id);
+            toast.info("Control API Key 已吊销，立即生效");
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "REVIEW_CHANGE_REQUEST": {
+        void (async () => {
+          try {
+            if (action.decision === "approved") await api.approveChangeRequest(ws.id, action.id);
+            else await api.rejectChangeRequest(ws.id, action.id, "人工驳回");
+            await refreshWorkspace(ws.id);
+            toast.success(action.decision === "approved" ? "已批准并应用变更" : "已驳回变更申请");
           } catch (e) {
             fail(e);
           }

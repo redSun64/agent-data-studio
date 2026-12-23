@@ -20,27 +20,43 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/store"
+	"github.com/redSun64/agent-data-studio/internal/workflow"
 )
 
 type Server struct {
-	cfg      config.Config
-	store    *store.Store
-	engine   *engine.Engine
-	hub      *Hub
-	webFS    fs.FS
-	mux      http.Handler
-	mcpHTTP  http.Handler
-	importMu sync.Mutex
+	cfg            config.Config
+	store          *store.Store
+	engine         *engine.Engine
+	hub            *Hub
+	webFS          fs.FS
+	mux            http.Handler
+	mcpHTTP        http.Handler
+	controlMCPHTTP http.Handler
+	importMu       sync.Mutex
+	wf             *workflow.Manager
 }
 
 func NewServer(cfg config.Config, st *store.Store, eng *engine.Engine, webFS fs.FS) *Server {
 	s := &Server{cfg: cfg, store: st, engine: eng, hub: NewHub(), webFS: webFS}
 	s.initMCPHandler()
+	mgr := workflow.NewManager(st, eng, cfg.DataDir, cfg.MaxConcurrentRuns)
+	mgr.Notify = func(wsID, typ string, data any) { s.hub.Publish(wsID, typ, data) }
+	mgr.Audit = func(wsID, category, level, actor, action, target string, durationMs int64, detail string) {
+		s.audit(wsID, category, level, actor, action, target, durationMs, detail)
+	}
+	s.wf = mgr
+	mgr.Start(context.Background())
 	s.mux = s.routes()
 	return s
 }
 
 func (s *Server) Handler() http.Handler { return s.mux }
+
+func (s *Server) Close() {
+	if s.wf != nil {
+		s.wf.Close()
+	}
+}
 
 func (s *Server) routes() http.Handler {
 	r := chi.NewRouter()
@@ -52,6 +68,8 @@ func (s *Server) routes() http.Handler {
 	r.Get("/openapi.yaml", s.handleOpenAPI)
 	r.Route("/api", func(api chi.Router) {
 		api.Use(s.authAPI)
+		api.Get("/system/info", s.handleSystemInfo)
+		api.Get("/system/backup", s.handleBackup)
 		api.Get("/workspaces", s.handleListWorkspaces)
 		api.Post("/workspaces", s.handleCreateWorkspace)
 		api.Route("/workspaces/{ws}", func(ws chi.Router) {
@@ -108,6 +126,26 @@ func (s *Server) routes() http.Handler {
 			ws.Post("/releases", s.handleCreateRelease)
 			ws.Post("/releases/{releaseId}/rollback", s.handleRollbackRelease)
 			ws.Get("/runs", s.handleListRuns)
+			ws.Get("/runs/{runId}", s.handleGetRun)
+			ws.Get("/runs/{runId}/steps", s.handleListRunSteps)
+			ws.Get("/runs/{runId}/logs", s.handleListRunLogs)
+			ws.Post("/runs/{runId}/cancel", s.handleCancelRun)
+			ws.Post("/runs/{runId}/retry", s.handleRetryRun)
+			ws.Get("/workflows", s.handleListWorkflows)
+			ws.Post("/workflows", s.handleCreateWorkflow)
+			ws.Get("/workflows/{workflowId}", s.handleGetWorkflow)
+			ws.Patch("/workflows/{workflowId}", s.handleUpdateWorkflow)
+			ws.Delete("/workflows/{workflowId}", s.handleDeleteWorkflow)
+			ws.Post("/workflows/{workflowId}/run", s.handleRunWorkflow)
+			ws.Post("/workflows/{workflowId}/backfill", s.handleRunWorkflow)
+			ws.Get("/change-requests", s.handleListChangeRequests)
+			ws.Post("/change-requests", s.handleCreateChangeRequest)
+			ws.Get("/change-requests/{crId}", s.handleGetChangeRequest)
+			ws.Post("/change-requests/{crId}/approve", s.handleApproveChangeRequest)
+			ws.Post("/change-requests/{crId}/reject", s.handleRejectChangeRequest)
+			ws.Get("/yaml", s.handleWorkspaceYAML)
+			ws.Post("/yaml/validate", s.handleValidateYAML)
+			ws.Post("/yaml/apply", s.handleApplyYAML)
 			ws.Get("/audit", s.handleListAudit)
 			ws.Get("/api-keys", s.handleListAPIKeys)
 			ws.Post("/api-keys", s.handleCreateAPIKey)
@@ -117,6 +155,7 @@ func (s *Server) routes() http.Handler {
 		})
 	})
 	r.HandleFunc("/mcp/{wsSlug}/{slug}", s.handleMCP)
+	r.HandleFunc("/control-mcp/{wsSlug}", s.handleControlMCP)
 	if s.webFS != nil || s.cfg.WebDir != "" {
 		r.NotFound(s.handleStatic)
 		r.Get("/", s.handleStatic)
@@ -150,6 +189,7 @@ type principal struct {
 	Local       bool
 	Actor       string
 	KeyID       string
+	Scopes      []string
 }
 
 type principalCtxKey struct{}
@@ -185,6 +225,12 @@ func bearerToken(r *http.Request) string {
 func (s *Server) authAPI(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := bearerToken(r)
+		if token == "" && strings.HasSuffix(r.URL.Path, "/events") {
+			token = strings.TrimSpace(r.URL.Query().Get("token"))
+			if token == "" {
+				token = strings.TrimSpace(r.URL.Query().Get("access_token"))
+			}
+		}
 		ctx := r.Context()
 		p := principal{Actor: "local-user", Local: true}
 		if token != "" {
@@ -197,12 +243,30 @@ func (s *Server) authAPI(next http.Handler) http.Handler {
 					writeError(w, http.StatusUnauthorized, "invalid_token", "API 令牌无效或已吊销")
 					return
 				}
-				p = principal{WorkspaceID: k.WorkspaceID, Actor: "api-key:" + k.Prefix, KeyID: k.ID}
+				p = principal{WorkspaceID: k.WorkspaceID, Actor: "api-key:" + k.Prefix, KeyID: k.ID, Scopes: k.Scopes}
 				s.store.TouchAPIKey(ctx, k.ID)
 			}
 		} else if s.cfg.AdminToken != "" {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "需要工作空间 API 令牌")
 			return
+		}
+		// Agent keys may propose changes, but approval and key issuance require
+		// an operator session. Enforce this on HTTP as well as Control MCP.
+		if p.KeyID != "" {
+			path := strings.TrimSuffix(r.URL.Path, "/")
+			privileged := strings.Contains(path, "/api-keys") || strings.HasSuffix(path, "/approve") || strings.HasSuffix(path, "/reject") || strings.HasPrefix(path, "/api/system/")
+			mutating := r.Method != "GET" && r.Method != "HEAD"
+			allowed := !mutating || hasScope(p.Scopes, "write", "manage", "admin", "*")
+			if r.Method == "POST" && strings.HasSuffix(path, "/change-requests") {
+				allowed = allowed || hasScope(p.Scopes, "pipeline:draft", "tool:draft", "workflow:draft", "model:draft")
+			}
+			if r.Method == "POST" && strings.HasSuffix(path, "/yaml/validate") {
+				allowed = allowed || hasScope(p.Scopes, "dry_run")
+			}
+			if privileged || !allowed {
+				writeError(w, 403, "forbidden", "当前令牌缺少操作权限")
+				return
+			}
 		}
 		ctx = context.WithValue(ctx, principalCtxKey{}, p)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -258,4 +322,15 @@ func decodeJSON(r *http.Request, dst any) error {
 		return err
 	}
 	return nil
+}
+
+func hasScope(scopes []string, names ...string) bool {
+	for _, s := range scopes {
+		for _, n := range names {
+			if strings.EqualFold(s, n) {
+				return true
+			}
+		}
+	}
+	return false
 }

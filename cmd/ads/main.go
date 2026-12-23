@@ -66,6 +66,7 @@ func main() {
 	}
 
 	srv := api.NewServer(cfg, st, eng, webFS)
+	defer srv.Close()
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Handler(),

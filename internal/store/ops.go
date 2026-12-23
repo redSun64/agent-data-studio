@@ -12,7 +12,26 @@ import (
 
 func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }
 
-func (s *Store) CreateRun(ctx context.Context, r model.Run) (model.Run, error) {
+const runCols = `id, workspace_id, target_type, target_id, target_name, trigger_kind, biz_date, status, started_at, finished_at, duration_ms, rows_read, rows_written, dlq_count, log_excerpt, error,
+	workflow_id, workflow_revision, idempotency_key, timezone, definition_version, definition_json, input_snapshot_json, retry_of, retry_count, cancel_requested, current_step_id`
+
+func scanRun(row interface{ Scan(...any) error }) (model.Run, error) {
+	var r model.Run
+	var def, snap string
+	var cancel int
+	err := row.Scan(&r.ID, &r.WorkspaceID, &r.TargetType, &r.TargetID, &r.TargetName, &r.Trigger, &r.BizDate, &r.Status, &r.StartedAt, &r.FinishedAt, &r.DurationMs, &r.RowsRead, &r.RowsWritten, &r.DlqCount, &r.LogExcerpt, &r.Error,
+		&r.WorkflowID, &r.WorkflowRevision, &r.IdempotencyKey, &r.Timezone, &r.DefinitionVersion, &def, &snap, &r.RetryOf, &r.RetryCount, &cancel, &r.CurrentStepID)
+	if def != "" {
+		r.Definition = json.RawMessage(def)
+	}
+	if snap != "" && snap != "{}" {
+		r.InputSnapshot = json.RawMessage(snap)
+	}
+	r.CancelRequested = cancel != 0
+	return r, err
+}
+
+func (s *Store) CreateRun(ctx context.Context, r model.Run, steps ...model.RunStep) (model.Run, error) {
 	if r.ID == "" {
 		r.ID = NewID("run")
 	}
@@ -22,35 +41,65 @@ func (s *Store) CreateRun(ctx context.Context, r model.Run) (model.Run, error) {
 	if r.Trigger == "" {
 		r.Trigger = "manual"
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO runs (id, workspace_id, target_type, target_id, target_name, trigger_kind, biz_date, status, started_at, finished_at, duration_ms, rows_read, rows_written, dlq_count, log_excerpt, error)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.WorkspaceID, r.TargetType, r.TargetID, r.TargetName, r.Trigger, r.BizDate, r.Status, r.StartedAt, r.FinishedAt, r.DurationMs, r.RowsRead, r.RowsWritten, r.DlqCount, r.LogExcerpt, r.Error)
-	return r, err
+	if r.Timezone == "" {
+		r.Timezone = "UTC"
+	}
+	cancel := 0
+	if r.CancelRequested {
+		cancel = 1
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return r, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `INSERT INTO runs (id, workspace_id, target_type, target_id, target_name, trigger_kind, biz_date, status, started_at, finished_at, duration_ms, rows_read, rows_written, dlq_count, log_excerpt, error,
+		workflow_id, workflow_revision, idempotency_key, timezone, definition_version, definition_json, input_snapshot_json, retry_of, retry_count, cancel_requested, current_step_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.WorkspaceID, r.TargetType, r.TargetID, r.TargetName, r.Trigger, r.BizDate, r.Status, r.StartedAt, r.FinishedAt, r.DurationMs, r.RowsRead, r.RowsWritten, r.DlqCount, r.LogExcerpt, r.Error,
+		r.WorkflowID, r.WorkflowRevision, r.IdempotencyKey, r.Timezone, r.DefinitionVersion, string(r.Definition), string(r.InputSnapshot), r.RetryOf, r.RetryCount, cancel, r.CurrentStepID)
+	if err != nil {
+		return r, err
+	}
+	for _, step := range steps {
+		if _, err := insertStep(ctx, tx, step); err != nil {
+			return r, err
+		}
+	}
+	return r, tx.Commit()
 }
 
 func (s *Store) FinishRun(ctx context.Context, r model.Run) error {
 	if r.FinishedAt == "" {
 		r.FinishedAt = model.NowISO()
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE runs SET status=?, finished_at=?, duration_ms=?, rows_read=?, rows_written=?, dlq_count=?, log_excerpt=?, error=? WHERE id=?`,
-		r.Status, r.FinishedAt, r.DurationMs, r.RowsRead, r.RowsWritten, r.DlqCount, r.LogExcerpt, r.Error, r.ID)
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET status=?, finished_at=?, duration_ms=?, rows_read=?, rows_written=?, dlq_count=?, log_excerpt=?, error=?, current_step_id=? WHERE id=?`,
+		r.Status, r.FinishedAt, r.DurationMs, r.RowsRead, r.RowsWritten, r.DlqCount, r.LogExcerpt, r.Error, r.CurrentStepID, r.ID)
 	return err
+}
+
+func (s *Store) GetRun(ctx context.Context, wsID, runID string) (model.Run, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+runCols+` FROM runs WHERE workspace_id=? AND id=?`, wsID, runID)
+	r, err := scanRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
 }
 
 func (s *Store) ListRuns(ctx context.Context, wsID string, limit int) ([]model.Run, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, workspace_id, target_type, target_id, target_name, trigger_kind, biz_date, status, started_at, finished_at, duration_ms, rows_read, rows_written, dlq_count, log_excerpt, error
-		FROM runs WHERE workspace_id = ? ORDER BY started_at DESC LIMIT ?`, wsID, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+runCols+` FROM runs WHERE workspace_id = ? ORDER BY started_at DESC, id DESC LIMIT ?`, wsID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []model.Run{}
 	for rows.Next() {
-		var r model.Run
-		if err := rows.Scan(&r.ID, &r.WorkspaceID, &r.TargetType, &r.TargetID, &r.TargetName, &r.Trigger, &r.BizDate, &r.Status, &r.StartedAt, &r.FinishedAt, &r.DurationMs, &r.RowsRead, &r.RowsWritten, &r.DlqCount, &r.LogExcerpt, &r.Error); err != nil {
+		r, err := scanRun(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)

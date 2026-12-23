@@ -200,6 +200,16 @@ export interface RunInstance {
   rowsWritten: number;
   dlqCount: number;
   logExcerpt: string;
+  error?: string;
+  finishedAt?: string;
+  workflowId?: string;
+  workflowRevision?: number;
+  timezone?: string;
+  idempotencyKey?: string;
+  retryOf?: string;
+  retryCount?: number;
+  cancelRequested?: boolean;
+  currentStepId?: string;
 }
 
 export type SqlTriggerMode = "on_upstream" | "cron" | "manual";
@@ -217,6 +227,7 @@ export interface ModelTest {
 
 export interface SqlModel {
   id: string;
+  timezone?: string;
   name: string;
   description: string;
   folder?: string;
@@ -440,11 +451,15 @@ export interface ReleaseDef {
 
 export interface ChangeRequest {
   id: string;
+  targetId?: string;
+  baseRevision?: number;
+  yamlBefore: string;
+  yamlAfter: string;
   title: string;
   summary: string;
   agentName: string;
-  targetType: "pipeline" | "tool" | "model" | "endpoint";
-  action: "create" | "update";
+  targetType: "pipeline" | "tool" | "model" | "endpoint" | "workflow" | "yaml";
+  action: "create" | "update" | "delete";
   risk: "low" | "medium" | "high";
   status: "pending" | "approved" | "rejected";
   createdAt: string;
@@ -454,14 +469,12 @@ export interface ChangeRequest {
     label: string;
     value: string;
   }[];
-  yamlBefore: string;
-  yamlAfter: string;
   applyKind?: "add_refund_stream" | "add_ch_tool" | "add_simulated_tool";
 }
 
 export interface AuditEvent {
   id: string;
-  category: "sync" | "cdc" | "mcp" | "admin";
+  category: "sync" | "cdc" | "mcp" | "admin" | "run";
   level: "info" | "warn" | "error";
   actor: string;
   action: string;
@@ -501,11 +514,20 @@ export interface Step {
 }
 export interface Flow {
   id: string;
+  workspaceId?: string;
   name: string;
+  description?: string;
   steps: Step[];
   time: string;
+  cron?: string;
+  timezone?: string;
+  status?: string;
   revision: number;
   enabled: boolean;
+  createdBy?: string;
+  lastRunAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 export interface StepResult {
   id: string;

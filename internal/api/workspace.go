@@ -84,7 +84,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"sqlModelMaterialization": true,
 			"externalConnections":     true,
 			"dltSync":                 true,
-			"workflows":               false,
+			"workflows":               true,
+			"scheduler":               true,
+			"controlMcp":              true,
+			"yamlSpec":                true,
+			"changeRequests":          true,
 		},
 	})
 }
@@ -167,6 +171,25 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 	if err != nil {
 		return workspaceState{}, err
 	}
+	runs = s.enrichRuns(ctx, ws.ID, runs)
+	workflowsList, err := s.store.ListWorkflows(ctx, ws.ID)
+	if err != nil {
+		return workspaceState{}, err
+	}
+	changeRequests, err := s.store.ListChangeRequests(ctx, ws.ID, 50)
+	if err != nil {
+		return workspaceState{}, err
+	}
+	workflowsAny := make([]any, 0, len(workflowsList))
+	schedules := map[string]any{}
+	for _, wf := range workflowsList {
+		workflowsAny = append(workflowsAny, wf)
+		schedules[wf.ID] = map[string]any{"time": wf.Time, "enabled": wf.Enabled, "cron": wf.Cron, "timezone": wf.Timezone}
+	}
+	changeRequestsAny := make([]any, 0, len(changeRequests))
+	for _, cr := range changeRequests {
+		changeRequestsAny = append(changeRequestsAny, cr)
+	}
 	audit, err := s.store.ListAudit(ctx, ws.ID, 200)
 	if err != nil {
 		return workspaceState{}, err
@@ -215,8 +238,8 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 	return workspaceState{
 		Workspace: ws, Connections: connections, Assets: assets, Models: modelsAny, Pipelines: []any{},
 		DLQRecords: []any{}, RunInstances: runs, Tools: tools, Apps: []any{}, Endpoints: endpoints, Releases: releases,
-		ChangeRequests: []any{}, AuditEvents: audit, APIKeys: keys, SyncJobs: syncJobs, Queries: []any{}, Flows: []any{},
-		Schedules: map[string]any{}, ExternalEngines: []any{},
+		ChangeRequests: changeRequestsAny, AuditEvents: audit, APIKeys: keys, SyncJobs: syncJobs, Queries: []any{}, Flows: workflowsAny,
+		Schedules: schedules, ExternalEngines: []any{},
 	}, nil
 }
 
@@ -270,16 +293,6 @@ func (s *Server) handlePatchWorkspace(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ws := workspaceFrom(r)
 	s.hub.ServeSSE(w, r, ws.ID)
-}
-
-func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	ws := workspaceFrom(r)
-	runs, err := s.store.ListRuns(r.Context(), ws.ID, 200)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }
 
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {

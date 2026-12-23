@@ -11,6 +11,7 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/models"
 	"github.com/redSun64/agent-data-studio/internal/store"
+	"github.com/redSun64/agent-data-studio/internal/wfspec"
 )
 
 func (s *Server) modelRunner() *models.Runner {
@@ -54,6 +55,10 @@ func validateModelPayload(m *model.SqlModel) error {
 		if t.Type != "unique" && t.Type != "not_null" {
 			return fmt.Errorf("不支持的测试类型 %s（支持 unique / not_null）", t.Type)
 		}
+	}
+	// Share schedule/timezone/trigger validation with YAML and Control MCP.
+	if err := wfspec.NormalizeModel(m); err != nil {
+		return err
 	}
 	return nil
 }

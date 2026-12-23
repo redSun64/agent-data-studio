@@ -33,6 +33,10 @@ func (s *Server) initMCPHandler() {
 		Stateless:    true,
 		JSONResponse: true,
 	})
+	s.controlMCPHTTP = mcp.NewStreamableHTTPHandler(s.controlServerForRequest, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {

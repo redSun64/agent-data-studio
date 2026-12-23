@@ -1,12 +1,15 @@
 openapi: 3.1.0
 info:
   title: Agent Data Studio API
-  version: 0.1.0
+  version: 0.3.0
   description: |
-    Phase 1+2 API: workspace-scoped SQLite control plane, DuckDB read-only SQL,
+    Phase 1-3 API: workspace-scoped SQLite control plane, DuckDB read-only SQL,
     versioned Parquet assets, external PostgreSQL connections (direct vs sync
     purpose), dlt full/incremental sync batches, dbt-duckdb model build/test/
     publish, SQL tools and immutable release snapshots exposed via MCP.
+    Phase 3 adds durable workflow DAGs with cron scheduling/backfill/retry/cancel,
+    run snapshots and crash recovery, run logs with SSE replay, reviewed Control
+    MCP (/control-mcp/{wsSlug}), ads.io/v1 YAML and change-request review.
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -517,6 +520,208 @@ paths:
       summary: Get build diagnostics, manifest/run_results summary and compiled SQL
       responses:
         "200": { description: Build detail }
+  /api/workspaces/{ws}/workflows:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List workflow DAG definitions and revisions
+      responses:
+        "200": { description: Workflows }
+    post:
+      summary: Create workflow (ads.io/v1 validation, DAG/cycle/cron/timezone/reference checks)
+      responses:
+        "201": { description: Created }
+        "409": { description: Name conflict }
+        "422": { description: validation_error }
+  /api/workspaces/{ws}/workflows/{workflowId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: workflowId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get workflow
+      responses:
+        "200": { description: Workflow }
+    patch:
+      summary: Update workflow with revision conflict detection
+      responses:
+        "200": { description: Updated }
+        "409": { description: revision_conflict }
+        "422": { description: validation_error }
+    delete:
+      summary: Delete workflow
+      responses:
+        "200": { description: Deleted }
+  /api/workspaces/{ws}/workflows/{workflowId}/run:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: workflowId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Create durable workflow run (manual/schedule/backfill) with idempotency key and input snapshot
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                bizDate: { type: string }
+                trigger: { type: string, enum: [manual, schedule, backfill] }
+                idempotencyKey: { type: string }
+      responses:
+        "201": { description: Run created }
+        "200": { description: Duplicate idempotency key reuses existing run }
+  /api/workspaces/{ws}/runs:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List run instances (workflow runs include captured flow and step results)
+      responses:
+        "200": { description: Runs }
+  /api/workspaces/{ws}/runs/{runId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: runId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get run with durable steps
+      responses:
+        "200": { description: Run and steps }
+  /api/workspaces/{ws}/runs/{runId}/steps:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: runId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: List run steps with attempts, retries, status and output
+      responses:
+        "200": { description: Steps }
+  /api/workspaces/{ws}/runs/{runId}/logs:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: runId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: after
+        in: query
+        schema: { type: integer }
+    get:
+      summary: List redacted persisted run logs after a sequence number
+      responses:
+        "200": { description: Logs }
+  /api/workspaces/{ws}/runs/{runId}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: runId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Request cancellation; kills dbt/dlt child process trees and marks run canceled
+      responses:
+        "200": { description: Cancel requested }
+  /api/workspaces/{ws}/runs/{runId}/retry:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: runId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Retry from failed nodes reusing successful steps and original snapshots
+      responses:
+        "201": { description: Retry run created }
+  /api/workspaces/{ws}/change-requests:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List reviewed change requests (Agent/YAML drafts)
+      responses:
+        "200": { description: Change requests }
+    post:
+      summary: Validate and submit a pending change request
+      responses:
+        "201": { description: Pending change request }
+        "409": { description: revision_conflict }
+        "422": { description: validation_error }
+  /api/workspaces/{ws}/change-requests/{crId}/approve:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: crId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Human approval; applies reviewed draft with revision conflict check
+      responses:
+        "200": { description: Applied }
+        "409": { description: revision_conflict }
+  /api/workspaces/{ws}/change-requests/{crId}/reject:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: crId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Human rejection of pending change request
+      responses:
+        "200": { description: Rejected }
+  /api/workspaces/{ws}/yaml:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: Export workspace ads.io/v1 YAML bundle (credential references only)
+      responses:
+        "200": { description: YAML bundle }
+  /api/workspaces/{ws}/yaml/validate:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Validate ads.io/v1 YAML, revision conflicts and dry-run plan
+      responses:
+        "200": { description: valid with notes/dryRun }
+        "409": { description: revision_conflict }
+        "422": { description: validation errors }
+  /api/workspaces/{ws}/yaml/apply:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Apply validated YAML or submit review change request (review=true)
+      responses:
+        "200": { description: Applied }
+        "201": { description: Change request submitted }
+        "409": { description: revision_conflict }
+  /api/system/info:
+    get:
+      summary: Version, schema version, quotas and license summary
+      responses:
+        "200": { description: System info }
+  /api/system/backup:
+    get:
+      summary: Stream consistent SQLite snapshot (local/admin only)
+      responses:
+        "200": { description: SQLite database download }
+  /control-mcp/{wsSlug}:
+    post:
+      summary: Reviewed Control MCP Streamable HTTP endpoint (workspace API Key, not endpoint token)
+      description: Exposes validated draft/dry-run/change-request tools. Agent cannot approve or publish without human review.
+      security:
+        - bearerAuth: []
+        - {}
+      responses:
+        "200": { description: MCP JSON-RPC response }
+        "401": { description: Missing/invalid/revoked Control API Key }
+        "403": { description: Key belongs to another workspace }
   /mcp/{wsSlug}/{slug}:
     post:
       summary: MCP Streamable HTTP endpoint (stateless JSON responses)

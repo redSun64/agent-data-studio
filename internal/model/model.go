@@ -202,6 +202,28 @@ type Run struct {
 	LogExcerpt  string `json:"logExcerpt"`
 	Error       string `json:"error,omitempty"`
 	FinishedAt  string `json:"finishedAt,omitempty"`
+
+	// Phase 3 durable execution metadata.
+	WorkflowID        string          `json:"workflowId,omitempty"`
+	WorkflowRevision  int             `json:"workflowRevision,omitempty"`
+	IdempotencyKey    string          `json:"idempotencyKey,omitempty"`
+	Timezone          string          `json:"timezone,omitempty"`
+	DefinitionVersion int             `json:"definitionVersion,omitempty"`
+	Definition        json.RawMessage `json:"definition,omitempty"`
+	InputSnapshot     json.RawMessage `json:"inputSnapshot,omitempty"`
+	RetryOf           string          `json:"retryOf,omitempty"`
+	RetryCount        int             `json:"retryCount,omitempty"`
+	CancelRequested   bool            `json:"cancelRequested,omitempty"`
+	CurrentStepID     string          `json:"currentStepId,omitempty"`
+	Flow              json.RawMessage `json:"flow,omitempty"`
+	Results           []StepResult    `json:"results,omitempty"`
+}
+
+type StepResult struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+	Ms     int64  `json:"ms"`
 }
 
 type AuditEvent struct {
@@ -375,6 +397,9 @@ type SqlModel struct {
 	Params           []ModelParam `json:"params"`
 	Tests            []ModelTest  `json:"tests"`
 	UpstreamAssetIDs []string     `json:"upstreamAssetIds"`
+	TriggerMode      string       `json:"triggerMode,omitempty"`
+	Cron             string       `json:"cron,omitempty"`
+	Timezone         string       `json:"timezone,omitempty"`
 	Status           string       `json:"status"`
 	Revision         int          `json:"revision"`
 	PublishedAssetID string       `json:"publishedAssetId,omitempty"`

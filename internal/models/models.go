@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/marcboeker/go-duckdb/v2"
@@ -24,10 +25,14 @@ import (
 )
 
 type Runner struct {
-	Store   *store.Store
-	Engine  *engine.Engine
-	DataDir string
+	InputVersions map[string]string
+	BizDate       string
+	Store         *store.Store
+	Engine        *engine.Engine
+	DataDir       string
 }
+
+var activeBuilds sync.Map
 
 type PreviewRequest struct {
 	ModelID  string             `json:"modelId"`
@@ -227,9 +232,19 @@ func referencedNames(sqlText string) (refs []string, sources []string) {
 }
 
 func (r *Runner) resolveClosure(ctx context.Context, wsID string, target model.SqlModel) ([]model.SqlModel, [][2]string, error) {
-	allModels, err := r.Store.ListModels(ctx, wsID)
-	if err != nil {
-		return nil, nil, err
+	return r.resolveClosureWithModels(ctx, wsID, target, nil)
+}
+
+func (r *Runner) resolveClosureWithModels(ctx context.Context, wsID string, target model.SqlModel, snapshot []model.SqlModel) ([]model.SqlModel, [][2]string, error) {
+	var allModels []model.SqlModel
+	var err error
+	if len(snapshot) > 0 {
+		allModels = snapshot
+	} else {
+		allModels, err = r.Store.ListModels(ctx, wsID)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	modelByName := map[string]model.SqlModel{}
 	for _, m := range allModels {
@@ -551,6 +566,17 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 	if err != nil {
 		return model.ModelBuild{}, err
 	}
+	return r.buildTarget(ctx, wsID, target, nil, runKey)
+}
+
+// BuildWithModels executes a model using a captured definition snapshot so an
+// in-flight workflow is unaffected by concurrent edits to model definitions.
+func (r *Runner) BuildWithModels(ctx context.Context, wsID string, target model.SqlModel, snapshot []model.SqlModel, runKey string) (model.ModelBuild, error) {
+	return r.buildTarget(ctx, wsID, target, snapshot, runKey)
+}
+
+func (r *Runner) buildTarget(ctx context.Context, wsID string, target model.SqlModel, snapshot []model.SqlModel, runKey string) (model.ModelBuild, error) {
+	modelID := target.ID
 	if strings.TrimSpace(target.SQL) == "" {
 		return model.ModelBuild{}, fmt.Errorf("模型 SQL 不能为空")
 	}
@@ -563,21 +589,26 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 	if strings.TrimSpace(runKey) == "" {
 		runKey = fmt.Sprintf("build-%s-%d", time.Now().UTC().Format("20060102T150405"), time.Now().UnixNano()%1000000)
 	}
-	// Reuse completed build artifacts for the same run key.
+	// Reuse completed build artifacts for the same run key. A process crash can
+	// leave a running record; the idempotent publication path resumes it.
 	if existing, err := r.Store.GetModelBuildByRunKey(ctx, modelID, runKey); err == nil {
 		if existing.Status == "published" && len(existing.PublishedVersionIDs) > 0 {
 			return existing, nil
 		}
-		if existing.Status == "running" {
-			return existing, fmt.Errorf("相同 runKey 的构建正在进行中")
-		}
 	}
-	closure, inputPairs, err := r.resolveClosure(ctx, wsID, target)
+	if _, loaded := activeBuilds.LoadOrStore(runKey, struct{}{}); loaded {
+		return model.ModelBuild{}, fmt.Errorf("相同 runKey 的构建正在进行中")
+	}
+	defer activeBuilds.Delete(runKey)
+	closure, inputPairs, err := r.resolveClosureWithModels(ctx, wsID, target, snapshot)
 	if err != nil {
 		return model.ModelBuild{}, err
 	}
 	inputVersions := map[string]string{}
 	for _, pair := range inputPairs {
+		if r.InputVersions != nil {
+			pair[1] = r.InputVersions[pair[0]]
+		}
 		inputVersions[pair[0]] = pair[1]
 	}
 	// Capture previous published model asset pins for incremental restore and
@@ -592,6 +623,9 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 		for _, a := range allAssets {
 			if a.ModelID == m.ID {
 				prevAssets[m.ID] = a
+				if r.InputVersions != nil {
+					a.CurrentVersionID = r.InputVersions[a.ID]
+				}
 				if a.CurrentVersionID != "" {
 					if v, err := r.Store.GetAssetVersion(ctx, a.CurrentVersionID); err == nil {
 						previous[m.ID] = model.AssetPin{AssetID: a.ID, Name: a.Name, Schema: a.Schema, Version: v.Version, VersionID: v.ID, Path: v.StoragePath, Files: v.Files, Columns: v.Columns}
@@ -660,7 +694,7 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 		return finishFailure("failed", err.Error(), "", runDir)
 	}
 	// Load immutable input snapshots into isolated target database.
-	pins, _, err := r.Store.CurrentAssetPins(ctx, wsID)
+	pins, err := r.Store.PinnedInputs(ctx, wsID, r.InputVersions)
 	if err != nil {
 		return finishFailure("failed", err.Error(), "", runDir)
 	}
@@ -673,6 +707,10 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 	}
 	selection := "+" + target.Name
 	args := []string{"build", "--project-dir", runDir, "--profiles-dir", runDir, "--select", selection}
+	if r.BizDate != "" {
+		v, _ := json.Marshal(map[string]string{"bizdate": r.BizDate})
+		args = append(args, "--vars", string(v))
+	}
 	res := runner.Run(ctx, 5*time.Minute, runDir, runner.SafeEnv(map[string]string{"DBT_PROFILES_DIR": runDir, "DBT_NO_PARTIAL_PARSE": "1"}), dbtBin, args...)
 	logText := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
 	manifestPath := filepath.Join(runDir, "target", "manifest.json")
@@ -747,15 +785,16 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 		return finishFailure("failed", err.Error(), logText, runDir)
 	}
 	type candidate struct {
-		model     model.SqlModel
-		output    string
-		cols      []model.Column
-		samples   []model.Row
-		rowCount  int64
-		asset     model.Asset
-		exists    bool
-		versionNo int
-		version   model.AssetVersion
+		model            model.SqlModel
+		output           string
+		cols             []model.Column
+		samples          []model.Row
+		rowCount         int64
+		asset            model.Asset
+		exists           bool
+		versionNo        int
+		version          model.AssetVersion
+		alreadyPublished bool
 	}
 	candidates := []candidate{}
 	for _, m := range closure {
@@ -806,6 +845,24 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 		} else {
 			assetID = store.NewID("asset")
 		}
+		// Crash recovery: reuse a version already published under this runKey
+		// instead of creating a duplicate immutable version.
+		if exists && runKey != "" {
+			if existingVer, verr := r.Store.FindAssetVersionByRunKey(ctx, wsID, assetID, runKey); verr == nil {
+				build.PublishedVersionIDs[m.ID] = existingVer.ID
+				if m.ID == target.ID {
+					build.PublishedVersionIDs["asset:"+assetID] = existingVer.ID
+				}
+				candidates = append(candidates, candidate{
+					model: m, output: existingVer.StoragePath, cols: existingVer.Columns, samples: existingVer.SampleRows, rowCount: existingVer.RowCount,
+					asset: model.Asset{ID: assetID, WorkspaceID: wsID, Name: m.Name, Schema: "main", ConnectionID: model.LocalConnectionID,
+						StorageEngine: "duckdb", Dialect: "duckdb", Origin: "sql_model", ModelID: m.ID, Description: desc, Folder: folder},
+					exists: true, versionNo: existingVer.Version, version: existingVer, alreadyPublished: true,
+				})
+				_ = r.Store.UpdateModelBuild(ctx, build)
+				continue
+			}
+		}
 		versionDir := filepath.Join(r.DataDir, "workspaces", wsID, "assets", assetID, fmt.Sprintf("v%d", versionNo))
 		if err := os.MkdirAll(versionDir, 0o755); err != nil {
 			return finishFailure("failed", err.Error(), logText, runDir)
@@ -838,7 +895,14 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 		var savedAsset model.Asset
 		var savedVersion model.AssetVersion
 		var pubErr error
-		if c.exists {
+		if c.alreadyPublished {
+			savedVersion = c.version
+			if a, aerr := r.Store.GetAsset(ctx, wsID, c.asset.ID); aerr == nil {
+				savedAsset = a
+			} else {
+				savedAsset = c.asset
+			}
+		} else if c.exists {
 			savedVersion, pubErr = r.Store.AddAssetVersion(ctx, c.asset.ID, c.version, &c.asset.Description, &c.asset.Folder)
 			if pubErr == nil {
 				savedAsset, pubErr = r.Store.GetAsset(ctx, wsID, c.asset.ID)
@@ -856,6 +920,11 @@ func (r *Runner) Build(ctx context.Context, wsID, modelID, runKey string) (model
 		if c.model.ID == modelID {
 			targetRowCount = c.rowCount
 			build.PublishedVersionIDs["asset:"+savedAsset.ID] = savedVersion.ID
+		}
+		// Checkpoint immediately after every version pointer switch so a crash
+		// cannot cause a duplicate publication on recovery.
+		if uerr := r.Store.UpdateModelBuild(ctx, build); uerr != nil {
+			return finishFailure("failed", "记录模型发布检查点失败: "+uerr.Error(), logText, runDir)
 		}
 		_ = r.Store.UpdateModelRuntime(ctx, wsID, c.model.ID, "published", build.ID, model.NowISO(), time.Since(start).Milliseconds(), c.rowCount, "", savedAsset.ID)
 	}

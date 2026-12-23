@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -157,8 +158,10 @@ func (s *Store) UpdateWorkspace(ctx context.Context, w model.Workspace) error {
 	return err
 }
 
+var idCounter atomic.Uint64
+
 func NewID(prefix string) string {
-	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), idCounter.Add(1))
 }
 
 // ---------- assets ----------

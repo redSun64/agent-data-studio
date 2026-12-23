@@ -10,13 +10,19 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 )
 
-const modelCols = `id, workspace_id, name, description, folder, destination_id, dialect, materialization, sql, params_json, tests_json, upstream_asset_ids_json, status, revision, published_asset_id, last_build_id, last_built_at, last_duration_ms, row_count, error, created_at, updated_at`
+const modelCols = `id, workspace_id, name, description, folder, destination_id, dialect, materialization, sql, params_json, tests_json, upstream_asset_ids_json, trigger_mode, cron_spec, timezone, status, revision, published_asset_id, last_build_id, last_built_at, last_duration_ms, row_count, error, created_at, updated_at`
 
 func scanModel(row interface{ Scan(...any) error }) (model.SqlModel, error) {
 	var m model.SqlModel
 	var params, tests, upstream string
 	err := row.Scan(&m.ID, &m.WorkspaceID, &m.Name, &m.Description, &m.Folder, &m.DestinationID, &m.Dialect, &m.Materialization, &m.SQL,
-		&params, &tests, &upstream, &m.Status, &m.Revision, &m.PublishedAssetID, &m.LastBuildID, &m.LastBuiltAt, &m.LastDurationMs, &m.RowCount, &m.Error, &m.CreatedAt, &m.UpdatedAt)
+		&params, &tests, &upstream, &m.TriggerMode, &m.Cron, &m.Timezone, &m.Status, &m.Revision, &m.PublishedAssetID, &m.LastBuildID, &m.LastBuiltAt, &m.LastDurationMs, &m.RowCount, &m.Error, &m.CreatedAt, &m.UpdatedAt)
+	if m.TriggerMode == "" {
+		m.TriggerMode = "on_upstream"
+	}
+	if m.Timezone == "" {
+		m.Timezone = "UTC"
+	}
 	if err != nil {
 		return m, err
 	}
@@ -98,9 +104,15 @@ func (s *Store) CreateModel(ctx context.Context, m model.SqlModel) (model.SqlMod
 		m.Status = "draft"
 	}
 	p, t, u := modelJSON(m)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO models (id, workspace_id, name, description, folder, destination_id, dialect, materialization, sql, params_json, tests_json, upstream_asset_ids_json, status, revision, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.WorkspaceID, m.Name, m.Description, m.Folder, m.DestinationID, m.Dialect, m.Materialization, m.SQL, p, t, u, m.Status, m.Revision, now, now)
+	if m.Timezone == "" {
+		m.Timezone = "UTC"
+	}
+	if m.TriggerMode == "" {
+		m.TriggerMode = "on_upstream"
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO models (id, workspace_id, name, description, folder, destination_id, dialect, materialization, sql, params_json, tests_json, upstream_asset_ids_json, trigger_mode, cron_spec, timezone, status, revision, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.WorkspaceID, m.Name, m.Description, m.Folder, m.DestinationID, m.Dialect, m.Materialization, m.SQL, p, t, u, m.TriggerMode, m.Cron, m.Timezone, m.Status, m.Revision, now, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.SqlModel{}, ErrConflict
@@ -135,8 +147,17 @@ func (s *Store) UpdateModel(ctx context.Context, m model.SqlModel) (model.SqlMod
 	}
 	p, t, u := modelJSON(m)
 	now := model.NowISO()
-	_, err = s.db.ExecContext(ctx, `UPDATE models SET name=?, description=?, folder=?, destination_id=?, dialect=?, materialization=?, sql=?, params_json=?, tests_json=?, upstream_asset_ids_json=?, status=?, revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
-		m.Name, m.Description, m.Folder, m.DestinationID, m.Dialect, m.Materialization, m.SQL, p, t, u, m.Status, m.Revision, now, m.WorkspaceID, m.ID)
+	if m.TriggerMode == "" {
+		m.TriggerMode = existing.TriggerMode
+	}
+	if m.Cron == "" {
+		m.Cron = existing.Cron
+	}
+	if m.Timezone == "" {
+		m.Timezone = existing.Timezone
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE models SET name=?, description=?, folder=?, destination_id=?, dialect=?, materialization=?, sql=?, params_json=?, tests_json=?, upstream_asset_ids_json=?, trigger_mode=?, cron_spec=?, timezone=?, status=?, revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
+		m.Name, m.Description, m.Folder, m.DestinationID, m.Dialect, m.Materialization, m.SQL, p, t, u, m.TriggerMode, m.Cron, m.Timezone, m.Status, m.Revision, now, m.WorkspaceID, m.ID)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.SqlModel{}, ErrConflict

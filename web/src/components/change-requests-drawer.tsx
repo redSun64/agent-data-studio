@@ -13,16 +13,18 @@ import {
 import { useStudio } from "@/lib/store";
 
 export function ChangeRequestsDrawer() {
-  const { state, workspace, dispatch } = useStudio();
+  const { state, workspace, dispatch, production } = useStudio();
   const pending = workspace.changeRequests.filter((c) => c.status === "pending");
   const history = workspace.changeRequests.filter((c) => c.status !== "pending");
 
   const handleDecision = (id: string, decision: "approved" | "rejected", title: string) => {
     dispatch({ type: "REVIEW_CHANGE_REQUEST", id, decision });
-    if (decision === "approved") {
-      toast.success(`已批准并应用：${title}`);
-    } else {
-      toast.info(`已驳回：${title}`);
+    if (!production) {
+      if (decision === "approved") {
+        toast.success(`已批准并应用：${title}`);
+      } else {
+        toast.info(`已驳回：${title}`);
+      }
     }
   };
 

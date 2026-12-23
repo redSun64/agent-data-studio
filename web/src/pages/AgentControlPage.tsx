@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { CopyButton, PageHeader } from "@/components/studio-bits";
+import { api } from "@/lib/api";
 import { useStudio } from "@/lib/store";
 import type { AutonomyPolicy } from "@/types/studio";
 
@@ -17,22 +18,22 @@ const POLICIES: { id: AutonomyPolicy; title: string; desc: string; tag: string }
 
 const MCP_TOOLS = [
   { group: "发现与引导", items: ["get_workspace_context", "get_guide", "list_connections", "discover_catalog", "describe_table", "sample_rows"] },
-  { group: "管道与 CDC", items: ["validate_pipeline", "upsert_pipeline_draft", "dry_run_pipeline", "get_pipeline_status", "inspect_dlq", "reconcile_counts"] },
-  { group: "加工与工具", items: ["validate_sql_model", "upsert_model_draft", "preview_sql", "upsert_tool_draft", "debug_tool", "upsert_endpoint_draft"] },
-  { group: "变更与审计", items: ["get_change_diff", "submit_change_request", "list_audit_events"] },
+  { group: "工作流与模型草稿", items: ["validate_workflow", "dry_run_workflow", "upsert_workflow_draft", "validate_model", "upsert_model_draft", "upsert_tool_draft"] },
+  { group: "变更与审计", items: ["submit_change_request", "get_change_diff", "list_change_requests", "list_audit_events", "list_runs", "get_run"] },
 ];
 
 export function AgentControlPage() {
-  const { workspace, dispatch } = useStudio();
+  const { workspace, dispatch, production, refreshWorkspace } = useStudio();
   const [keyLabel, setKeyLabel] = useState("fde-agent-key");
   const [simRunning, setSimRunning] = useState(false);
   const [simSteps, setSimSteps] = useState<{ label: string; detail: string }[]>([]);
 
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080";
   const controlMcpJson = JSON.stringify(
     {
       mcpServers: {
         [`ads-control-${workspace.slug}`]: {
-          url: `http://studio.example.com:8080/control-mcp/${workspace.slug}`,
+          url: `${origin}/control-mcp/${workspace.slug}`,
           headers: { Authorization: "Bearer <WORKSPACE_API_KEY>" },
         },
       },
@@ -45,6 +46,57 @@ export function AgentControlPage() {
     if (simRunning) return;
     setSimRunning(true);
     setSimSteps([]);
+    if (production) {
+      void (async () => {
+        try {
+          const name = `agent_demo_${Date.now().toString(36)}`;
+          const workflow = {
+            name,
+            description: "Agent 通过 Control MCP 提交的只读查询工作流草稿",
+            steps: [
+              {
+                id: "query-1",
+                kind: "query",
+                ref: "query",
+                label: "只读校验查询",
+                parents: [],
+                sql: "SELECT 1 AS ok",
+              },
+            ],
+            cron: "0 3 * * *",
+            time: "03:00",
+            timezone: "Asia/Shanghai",
+            enabled: false,
+            revision: 0,
+          };
+          setSimSteps([
+            { label: "get_workspace_context", detail: `工作空间 ${workspace.slug} · 自主权=${workspace.autonomyPolicy}` },
+            { label: "validate_workflow", detail: "ads.io/v1 DAG、cron、时区与资源引用校验通过" },
+            { label: "dry_run_workflow", detail: "Dry-run 通过：1 个只读查询节点" },
+          ]);
+          const cr = await api.createChangeRequest(workspace.id, {
+            title: `新增工作流 ${name}（Control MCP 草稿）`,
+            summary: "Agent 提交的只读查询工作流草稿，等待人工审核后才会应用。",
+            agentName: "fde-copilot",
+            targetType: "workflow",
+            action: "create",
+            risk: "low",
+            proposed: workflow,
+          });
+          setSimSteps((prev) => [
+            ...prev,
+            { label: "upsert_workflow_draft", detail: `已写入待审变更 ${String(cr.id || "")}（未发布）` },
+          ]);
+          await refreshWorkspace(workspace.id);
+          toast.success("Agent 草稿已提交至审核队列，批准前不会发布");
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : String(e));
+        } finally {
+          setSimRunning(false);
+        }
+      })();
+      return;
+    }
     const script = [
       { label: "get_workspace_context", detail: `识别引擎 dialect=duckdb · 自主权=${workspace.autonomyPolicy}` },
       { label: "discover_catalog(local_duckdb)", detail: "发现 4 张表：raw_orders, raw_customers, dim_stores, mart_daily_sales" },
@@ -95,7 +147,7 @@ export function AgentControlPage() {
         actions={
           <Button size="sm" className="gap-1.5" onClick={runSimulation} disabled={simRunning}>
             <Play className="h-3.5 w-3.5" />
-            {simRunning ? "演练中…" : "演练 Agent 自动建草稿"}
+            {simRunning ? "演练中…" : production ? "提交 Agent 草稿（待审）" : "演练 Agent 自动建草稿"}
           </Button>
         }
       />

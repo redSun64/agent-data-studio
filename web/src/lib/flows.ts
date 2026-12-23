@@ -86,6 +86,7 @@ export function allOutputCandidates(w: Workspace, currentFlowId?: string) {
 }
 export function options(w: Workspace) {
   return [
+    ...(w.syncJobs ?? []).map((j) => ({ kind: "sync" as const, ref: j.id, label: j.name })),
     ...w.pipelines
       .filter((p) => p.modeSummary !== "cdc")
       .map((p) => ({ kind: "sync" as const, ref: p.id, label: p.name })),
@@ -121,6 +122,8 @@ export function suggest(w: Workspace, key?: string): Flow {
   }
   function input(a: DataAsset) {
     const p = w.pipelines.find((p) => p.id === a.pipelineId);
+    const j = (w.syncJobs ?? []).find((s) => s.currentAssetId === a.id || s.targetTable === a.name);
+    if (j) return add("sync", j.id);
     return p && p.modeSummary !== "cdc" ? add("sync", p.id) : add("ready", a.id);
   }
   const m = w.models.find((m) => m.id === key);
@@ -261,4 +264,6 @@ export const statuses = {
   reused: "已复用",
   running: "运行中",
   canceled: "已取消",
+  queued: "排队中",
+  pending: "待执行",
 };

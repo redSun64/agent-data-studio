@@ -85,14 +85,14 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     items: [
       { id: "sql", title: "资产与 SQL", icon: Layers },
       { id: "pipelines", title: "数据集成", icon: GitBranch },
-      { id: "flows", title: "工作流", phase: "三期", icon: Workflow },
+      { id: "flows", title: "工作流", icon: Workflow },
     ],
   },
   {
     label: "任务运维",
     items: [
-      { id: "schedule", title: "调度任务", phase: "三期", icon: Clock },
-      { id: "runs", title: "运行实例", phase: "三期", icon: Activity },
+      { id: "schedule", title: "调度任务", icon: Clock },
+      { id: "runs", title: "运行实例", icon: Activity },
     ],
   },
   {
@@ -105,7 +105,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   },
 ];
 
-const PHASE_PAGES = new Set<NavPageId>(["flows", "schedule", "runs", "apps", "agent", "settings", "logs", "yaml"]);
+const PHASE_PAGES = new Set<NavPageId>(["apps"]);
 
 function ProductionPlaceholder({ title }: { title: string }) {
   return (
@@ -341,19 +341,37 @@ function StudioShell() {
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton
-                isActive={!production && state.activePage === "agent"}
-                disabled={production}
-                tooltip={production ? "AI 协同 · 三期开放（当前已禁用）" : undefined}
-                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium disabled:opacity-45"
+                isActive={state.activePage === "agent"}
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
                 onClick={() => dispatch({ type: "SET_PAGE", page: "agent" })}
               >
                 <Bot />
-                <span>AI 协同</span>
+                <span>AI 协同与 Control MCP</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
             <SidebarMenuItem>
               <SidebarMenuButton
-                isActive={!production && ["settings", "logs", "yaml"].includes(state.activePage)}
+                isActive={state.activePage === "yaml"}
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
+                onClick={() => dispatch({ type: "SET_PAGE", page: "yaml" })}
+              >
+                <Layers />
+                <span>YAML 配置</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                isActive={state.activePage === "logs"}
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
+                onClick={() => dispatch({ type: "SET_PAGE", page: "logs" })}
+              >
+                <Activity />
+                <span>运行日志与审计</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                isActive={state.activePage === "settings"}
                 disabled={production}
                 tooltip={production ? "工作空间设置 · 后续开放（当前已禁用）" : undefined}
                 className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium disabled:opacity-45"

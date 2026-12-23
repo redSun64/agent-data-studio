@@ -18,7 +18,7 @@
 | --- | --- | --- | --- |
 | 一期 | 单容器、文件入仓、查询、真实 MCP 消费、依赖验证与 [CDC 压测](CDC.md) | 已自测通过，提交 `5a84cc9a91fcd956fa1dd381bf5cdae855431cf0`；修复提交 `a4e946d`、`91a3d63`；报告 [PHASE1_REPORT.md](PHASE1_REPORT.md)、[CDC_REPORT.md](reports/CDC_REPORT.md)、[DEPS_REPORT.md](reports/DEPS_REPORT.md)、[修复轮证据](reports/phase1-fix/README.md) | [6d1c482 独立复验](reports/codex-6d1c482/README.md) · 初验主链通过，修复轮独立复验通过，可进入二期 |
 | [二期](DEEPSEEK.md) | 只读直连、dlt 增量、dbt 建模、质量与资产版本、S3 | 已实现并本地快速自测（详见 [PHASE2_REPORT.md](PHASE2_REPORT.md)；后端编译/Store 迁移/Policy/Tools 单测与前端构建通过，DuckDB/PostgreSQL/dbt/dlt/Toolbox/S3 联调因本机 Windows CGO 限制由 Linux 环境复测） | [核心流程通过](PHASE2_REPORT.md)，其余边界见报告 |
-| 三期 | 持久 DAG、补数恢复、Control MCP、升级与回归 | 未开始 | 未验证 |
+| [三期](DEVELOPMENT.md#三期--可恢复的生产工作流) | 持久 DAG、调度/补跑/重试/取消、运行快照与崩溃幂等恢复、日志/SSE、受审 Control MCP/YAML/变更队列、备份与许可 | 已实现；纯 Go 单测（wfspec/store）、内部包编译与 vet 通过，详见 [PHASE3_REPORT.md](PHASE3_REPORT.md)；Windows CGO 限制，Linux 全量 `go test ./...`（含 `internal/api/phase3_test.go`）与前端构建/浏览器复验待执行 | 待复验 |
 
 二期交接只需提交 SHA、启动与初始化命令、快速自测结果及未测项。Codex 负责集成验收、修复与复测。禁止提交凭据、业务数据和本地运行目录。
 

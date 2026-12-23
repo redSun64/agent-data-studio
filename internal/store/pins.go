@@ -33,3 +33,38 @@ func (s *Store) CurrentAssetPins(ctx context.Context, wsID string) ([]model.Asse
 	}
 	return pins, assets, rows.Err()
 }
+
+// PinnedInputs selects only the versions captured at submission or produced
+// by earlier steps of this run. A missing file/version fails closed.
+func (s *Store) PinnedInputs(ctx context.Context, ws string, versions map[string]string) ([]model.AssetPin, error) {
+	pins, _, err := s.CurrentAssetPins(ctx, ws)
+	if err != nil || versions == nil {
+		return pins, err
+	}
+	out := []model.AssetPin{}
+	for _, pin := range pins {
+		id, ok := versions[pin.AssetID]
+		if !ok {
+			continue
+		}
+		if id != pin.VersionID {
+			v, err := s.GetAssetVersion(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if v.AssetID != pin.AssetID {
+				return nil, ErrConflict
+			}
+			pin.VersionID = id
+			pin.Version = v.Version
+			pin.Columns = v.Columns
+			pin.Path = v.StoragePath
+			pin.Files = v.Files
+		}
+		out = append(out, pin)
+	}
+	if len(out) != len(versions) {
+		return nil, ErrNotFound
+	}
+	return out, nil
+}

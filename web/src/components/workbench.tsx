@@ -5,7 +5,7 @@ import { useStudio } from "@/lib/store";
 import type { DataAsset, NavPageId } from "@/types/studio";
 import { useEffect, useRef, type ReactNode } from "react";
 export function useDesk() {
-  const { workspace: w, state, dispatch } = useStudio();
+  const { workspace: w, state, dispatch, production, refreshWorkspace } = useStudio();
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -22,6 +22,8 @@ export function useDesk() {
     go: (page: NavPageId, focus?: string) => active.current && dispatch({ type: "SET_PAGE", page, focus }),
     patch: (changes: Partial<typeof w>) =>
       active.current && dispatch({ type: "PATCH", changes, workspaceId: w.id }),
+    production,
+    refreshWorkspace,
   };
 }
 export function Pick({

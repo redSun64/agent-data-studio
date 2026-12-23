@@ -9,13 +9,16 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodeEditor } from "@/components/code-editor";
 import { CopyButton, PageHeader } from "@/components/studio-bits";
 import { useStudio } from "@/lib/store";
+import { api } from "@/lib/api";
 
 type SectionKey = "all" | "sources" | "pipelines" | "models" | "tools" | "endpoints";
 
 export function YamlPage() {
-  const { workspace } = useStudio();
+  const { workspace, production, refreshWorkspace } = useStudio();
   const [section, setSection] = useState<SectionKey>("all");
   const [previewOk, setPreviewOk] = useState(false);
+  const [report, setReport] = useState<{ notes: string[]; dryRun: { label: string; value: string }[] } | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const generatedYaml = useMemo(() => {
     const connName = (id: string) => workspace.connections.find((c) => c.id === id)?.name || id;
@@ -97,6 +100,8 @@ export function YamlPage() {
       schedules: workspace.schedules ?? {},
       models: workspace.models.map((m) => ({
         id: m.id,
+        revision: m.revision,
+        status: m.status,
         upstreamAssetIds: m.upstreamAssetIds,
         name: m.name,
         destination: connName(m.destinationId),
@@ -162,11 +167,44 @@ export function YamlPage() {
   const [text, setText] = useState(generatedYaml);
 
   useEffect(() => {
-    setText(generatedYaml);
-    setPreviewOk(false);
-  }, [generatedYaml]);
+    if (!production) {
+      setText(generatedYaml);
+      setPreviewOk(false);
+      setReport(null);
+    }
+  }, [generatedYaml, production, workspace.id]);
 
-  const handlePreview = () => {
+  useEffect(() => {
+    if (!production) return;
+    let stopped = false;
+    api
+      .getWorkspaceYAML(workspace.id)
+      .then((res) => {
+        if (stopped) return;
+        setText(res.yaml);
+        setPreviewOk(false);
+        setReport(null);
+      })
+      .catch((e) => toast.error(e instanceof Error ? e.message : String(e)));
+    return () => {
+      stopped = true;
+    };
+  }, [production, workspace.id, workspace.slug]);
+
+  const handlePreview = async () => {
+    if (production) {
+      try {
+        const res = await api.validateYAML(workspace.id, text);
+        setPreviewOk(Boolean(res.valid));
+        setReport({ notes: res.notes || [], dryRun: res.dryRun || [] });
+        toast.success(res.notes?.[0] || "ads.io/v1 资源校验通过");
+      } catch (e) {
+        setPreviewOk(false);
+        setReport(null);
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
     try {
       YAML.parse(text);
       setPreviewOk(true);
@@ -174,6 +212,27 @@ export function YamlPage() {
     } catch (e) {
       setPreviewOk(false);
       toast.error(`YAML 解析失败：${(e as Error).message}`);
+    }
+  };
+
+  const handleApply = async () => {
+    if (!production) {
+      await handlePreview();
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.applyYAML(workspace.id, { yaml: text });
+      setPreviewOk(true);
+      setReport({ notes: (res.notes as string[]) || [], dryRun: (res.dryRun as { label: string; value: string }[]) || [] });
+      await refreshWorkspace(workspace.id);
+      toast.success("YAML 资源已应用并记录审计");
+    } catch (e) {
+      setPreviewOk(false);
+      toast.error(e instanceof Error ? e.message : String(e));
+      await refreshWorkspace(workspace.id).catch(() => undefined);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -199,7 +258,19 @@ export function YamlPage() {
               variant="outline"
               size="sm"
               className="gap-1.5"
-              onClick={() => {
+              onClick={async () => {
+                if (production) {
+                  try {
+                    const res = await api.getWorkspaceYAML(workspace.id);
+                    setText(res.yaml);
+                    setPreviewOk(false);
+                    setReport(null);
+                    toast.info("已同步服务端最新 ads.io/v1 草稿");
+                  } catch (e) {
+                    toast.error(e instanceof Error ? e.message : String(e));
+                  }
+                  return;
+                }
                 setText(generatedYaml);
                 toast.info("已同步最新工作空间草稿");
               }}
@@ -223,15 +294,14 @@ export function YamlPage() {
         </Tabs>
 
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" className="h-8 text-2xs" onClick={handlePreview}>
+          <Button variant="outline" size="sm" className="h-8 text-2xs" onClick={() => void handlePreview()} disabled={busy}>
             Preview 校验
           </Button>
           <Button
             size="sm"
             className="h-8 gap-1.5 text-2xs"
-            onClick={() => {
-              handlePreview();
-            }}
+            disabled={busy}
+            onClick={() => void handleApply()}
           >
             <Upload className="h-3.5 w-3.5" /> 应用至草稿
           </Button>
@@ -257,11 +327,21 @@ export function YamlPage() {
         </CardHeader>
         <CardContent className="space-y-3">
           {previewOk && (
-            <div className="flex items-center gap-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-2xs text-emerald-700 dark:text-emerald-300">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              全链路引用校验通过：{srcCount} 个数据源 · {workspace.pipelines.length} 条管道 ·{" "}
-              {workspace.models.length} 个 SQL 加工 · {workspace.tools.length} 个工具 ·{" "}
-              {workspace.apps.length} 个视图 · {workspace.endpoints.length} 个端点。
+            <div className="space-y-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-2xs text-emerald-700 dark:text-emerald-300">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                {report?.notes?.[0] || `全链路引用校验通过：${srcCount} 个数据源 · ${workspace.models.length} 个 SQL 加工 · ${workspace.flows?.length ?? 0} 个工作流`}
+              </div>
+              {report && report.dryRun.length > 0 && (
+                <div className="grid gap-1.5 sm:grid-cols-2">
+                  {report.dryRun.slice(0, 12).map((item, idx) => (
+                    <div key={`${item.label}-${idx}`} className="rounded border border-emerald-500/20 bg-background/60 px-2 py-1 text-foreground">
+                      <span className="text-muted-foreground">{item.label}：</span>
+                      <span className="font-mono tabular-nums">{item.value}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
           <CodeEditor value={text} onChange={setText} language="yaml" height={480} />

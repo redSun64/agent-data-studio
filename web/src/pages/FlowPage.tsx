@@ -39,11 +39,12 @@ import {
   validate,
 } from "@/lib/flows";
 import { id, today } from "@/lib/query";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { Flow, Step, StepKind } from "@/types/studio";
 
 export function FlowPage() {
-  const { w, state, go, patch } = useDesk();
+  const { w, state, go, patch, production, refreshWorkspace } = useDesk();
   const flows = w.flows ?? [];
   const [f, set] = useState<Flow>(
     () =>
@@ -113,7 +114,46 @@ export function FlowPage() {
     select("");
     mark(false);
   }
+  async function saveProduction(publish: boolean): Promise<Flow> {
+    validate(w, f);
+    if (flows.some((x) => x.id !== f.id && x.name === f.name))
+      throw Error("已存在同名工作流，请更名或打开已有工作流");
+    if (!f.time) throw Error("请选择调度时间");
+    const exists = flows.some((x) => x.id === f.id);
+    const payload = {
+      id: exists ? f.id : undefined,
+      name: f.name,
+      description: f.description || "",
+      steps: f.steps,
+      cron: f.cron || "",
+      time: f.time,
+      timezone: f.timezone || "Asia/Shanghai",
+      enabled: publish,
+      revision: exists ? f.revision : 0,
+    };
+    const saved = exists
+      ? await api.updateWorkflow(w.id, f.id, payload)
+      : await api.createWorkflow(w.id, payload);
+    const mapped = await refreshWorkspace(w.id);
+    const next = (mapped?.flows ?? []).find((x) => x.id === saved.id) || {
+      ...f,
+      id: String(saved.id),
+      revision: Number(saved.revision || 1),
+      enabled: publish,
+      cron: String(saved.cron || ""),
+      timezone: String(saved.timezone || "Asia/Shanghai"),
+    };
+    set(next);
+    mark(false);
+    return next;
+  }
   function save(publish = false) {
+    if (production) {
+      void saveProduction(publish)
+        .then(() => toast.success(publish ? "已保存并启用真实调度" : "已保存工作流草稿，调度未启用"))
+        .catch((e) => toast.error(e instanceof Error ? e.message : String(e)));
+      return;
+    }
     try {
       validate(w, f);
       if (flows.some((x) => x.id !== f.id && x.name === f.name))
@@ -131,11 +171,22 @@ export function FlowPage() {
   async function test() {
     wait(true);
     try {
+      if (production) {
+        const persisted = flows.some((x) => x.id === f.id);
+        const current = dirty || !persisted ? await saveProduction(f.enabled) : f;
+        const res = await api.runWorkflow(w.id, current.id, { bizDate: date, trigger: "manual" });
+        await refreshWorkspace(w.id).catch(() => undefined);
+        const runId = String((res.run as { id?: string })?.id || "");
+        if (res.reused) toast.info("该业务日已有相同幂等键运行，已打开既有实例");
+        else toast.success("已提交持久工作流运行");
+        go("runs", runId);
+        return;
+      }
       const { run, assets } = await execute(w, f, date);
       patch({ assets, runInstances: [run, ...w.runInstances] });
       go("runs", run.id);
     } catch (e) {
-      toast.error(String(e));
+      toast.error(e instanceof Error ? e.message : String(e));
     } finally {
       wait(false);
     }
@@ -731,7 +782,7 @@ export function FlowPage() {
                 <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2.5">
                   <div className="space-y-0.5">
                     <div className="text-[12px] font-medium">启用周期调度</div>
-                    <div className="text-[12px] text-muted-foreground">本地原型为模拟状态</div>
+                    <div className="text-[12px] text-muted-foreground">{production ? "服务端调度 · " + (f.timezone || "Asia/Shanghai") : "本地原型为模拟状态"}</div>
                   </div>
                   <Switch
                     checked={f.enabled}

@@ -274,4 +274,96 @@ export const api = {
     request<{ builds: Record<string, unknown>[] }>(
       `/workspaces/${encodeURIComponent(ws)}/model-builds${modelId ? `?modelId=${encodeURIComponent(modelId)}` : ""}`,
     ),
+
+  // ---------- Phase 3: workflows, durable runs, YAML, change requests ----------
+  listWorkflows: (ws: string) =>
+    request<{ workflows: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/workflows`),
+  createWorkflow: (ws: string, workflow: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows`, {
+      method: "POST",
+      body: JSON.stringify(workflow),
+    }),
+  updateWorkflow: (ws: string, id: string, workflow: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(workflow),
+    }),
+  deleteWorkflow: (ws: string, id: string) =>
+    request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runWorkflow: (ws: string, id: string, req: { bizDate?: string; trigger?: string; idempotencyKey?: string } = {}) =>
+    request<{ run: Record<string, unknown>; created: boolean; reused: boolean }>(
+      `/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/run`,
+      { method: "POST", body: JSON.stringify(req) },
+    ),
+  getRun: (ws: string, runId: string) =>
+    request<{ run: Record<string, unknown>; steps: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/runs/${encodeURIComponent(runId)}`,
+    ),
+  listRunSteps: (ws: string, runId: string) =>
+    request<{ steps: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/runs/${encodeURIComponent(runId)}/steps`,
+    ),
+  listRunLogs: (ws: string, runId: string, after = 0) =>
+    request<{ logs: Record<string, unknown>[]; nextAfter: number }>(
+      `/workspaces/${encodeURIComponent(ws)}/runs/${encodeURIComponent(runId)}/logs?after=${after}`,
+    ),
+  cancelRun: (ws: string, runId: string) =>
+    request<{ run: Record<string, unknown>; cancelRequested: boolean }>(
+      `/workspaces/${encodeURIComponent(ws)}/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: "POST" },
+    ),
+  retryRun: (ws: string, runId: string) =>
+    request<{ run: Record<string, unknown> }>(
+      `/workspaces/${encodeURIComponent(ws)}/runs/${encodeURIComponent(runId)}/retry`,
+      { method: "POST" },
+    ),
+  listAudit: (ws: string) =>
+    request<{ events: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/audit`),
+  listChangeRequests: (ws: string) =>
+    request<{ changeRequests: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/change-requests`),
+  createChangeRequest: (ws: string, cr: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/change-requests`, {
+      method: "POST",
+      body: JSON.stringify(cr),
+    }),
+  approveChangeRequest: (ws: string, id: string) =>
+    request<{ changeRequest: Record<string, unknown>; applied: Record<string, unknown> }>(
+      `/workspaces/${encodeURIComponent(ws)}/change-requests/${encodeURIComponent(id)}/approve`,
+      { method: "POST" },
+    ),
+  rejectChangeRequest: (ws: string, id: string, reason = "") =>
+    request<{ changeRequest: Record<string, unknown> }>(
+      `/workspaces/${encodeURIComponent(ws)}/change-requests/${encodeURIComponent(id)}/reject`,
+      { method: "POST", body: JSON.stringify({ reason }) },
+    ),
+  getWorkspaceYAML: (ws: string) =>
+    request<{ yaml: string; apiVersion: string; kind: string }>(`/workspaces/${encodeURIComponent(ws)}/yaml`),
+  validateYAML: (ws: string, yaml: string, baseRevisions?: Record<string, number>) =>
+    request<{ valid: boolean; notes: string[]; dryRun: { label: string; value: string }[]; changes?: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/yaml/validate`,
+      { method: "POST", body: JSON.stringify({ yaml, baseRevisions }) },
+    ),
+  applyYAML: (ws: string, req: { yaml: string; baseRevisions?: Record<string, number>; review?: boolean; title?: string; summary?: string }) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/yaml/apply`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  issueAPIKey: (ws: string, label: string, scopes: string[]) =>
+    request<{ apiKey: Record<string, unknown>; token: string; note: string }>(
+      `/workspaces/${encodeURIComponent(ws)}/api-keys`,
+      { method: "POST", body: JSON.stringify({ label, scopes }) },
+    ),
+  revokeAPIKey: (ws: string, keyId: string) =>
+    request<{ revoked: boolean }>(`/workspaces/${encodeURIComponent(ws)}/api-keys/${encodeURIComponent(keyId)}`, {
+      method: "DELETE",
+    }),
+  systemInfo: () => request<Record<string, unknown>>("/system/info"),
 };
+
+export function eventsUrl(ws: string, after?: number): string {
+  const params = new URLSearchParams();
+  if (accessToken) params.set("token", accessToken);
+  if (after && after > 0) params.set("after", String(after));
+  const q = params.toString();
+  return `${API_BASE}/workspaces/${encodeURIComponent(ws)}/events${q ? `?${q}` : ""}`;
+}

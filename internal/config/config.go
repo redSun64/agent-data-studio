@@ -14,9 +14,11 @@ type Config struct {
 	DuckDBPath  string
 	WebDir      string
 	AdminToken  string
-	MaxUploadMB int64
-	Version     string
-	BuildCommit string
+	MaxUploadMB        int64
+	MaxConcurrentRuns  int
+	RunLogRetention    int
+	Version            string
+	BuildCommit        string
 }
 
 func Load() Config {
@@ -29,16 +31,26 @@ func Load() Config {
 	if maxMB <= 0 {
 		maxMB = 20
 	}
+	maxRuns, _ := strconv.Atoi(env("ADS_MAX_CONCURRENT_RUNS", "2"))
+	if maxRuns <= 0 {
+		maxRuns = 2
+	}
+	retention, _ := strconv.Atoi(env("ADS_RUN_HISTORY_LIMIT", "500"))
+	if retention <= 0 {
+		retention = 500
+	}
 	return Config{
-		Addr:        env("ADS_ADDR", ":8080"),
-		DataDir:     dataDir,
-		DBPath:      env("ADS_DB_PATH", filepath.Join(dataDir, "ads.db")),
-		DuckDBPath:  env("ADS_DUCKDB_PATH", filepath.Join(dataDir, "warehouse.duckdb")),
-		WebDir:      env("ADS_WEB_DIR", ""),
-		AdminToken:  os.Getenv("ADS_ADMIN_TOKEN"),
-		MaxUploadMB: maxMB,
-		Version:     env("ADS_VERSION", "0.1.0"),
-		BuildCommit: env("ADS_BUILD_COMMIT", "dev"),
+		Addr:              env("ADS_ADDR", ":8080"),
+		DataDir:           dataDir,
+		DBPath:            env("ADS_DB_PATH", filepath.Join(dataDir, "ads.db")),
+		DuckDBPath:        env("ADS_DUCKDB_PATH", filepath.Join(dataDir, "warehouse.duckdb")),
+		WebDir:            env("ADS_WEB_DIR", ""),
+		AdminToken:        os.Getenv("ADS_ADMIN_TOKEN"),
+		MaxUploadMB:       maxMB,
+		MaxConcurrentRuns: maxRuns,
+		RunLogRetention:   retention,
+		Version:           env("ADS_VERSION", "0.1.0"),
+		BuildCommit:       env("ADS_BUILD_COMMIT", "dev"),
 	}
 }
 
