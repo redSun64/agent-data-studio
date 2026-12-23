@@ -11,8 +11,8 @@ import (
 // reconcile the DuckDB CDC result. It intentionally does not reuse the SQL
 // merge or event folding code paths.
 type Reference struct {
-	initial  int64
-	part     int
+	initial int64
+	part    int
 	lastSeq []int64
 	deleted []bool
 	amount  []int64
@@ -256,6 +256,8 @@ func (r *Reference) Reconcile(state *StateDB) error {
 	seenInitial := int64(0)
 	seenNew := int64(0)
 	rowIndex := int64(0)
+	seen := make([]uint64, (r.initial+63)/64)
+	seenExtra := make(map[int64]struct{}, len(r.newRows))
 	err := state.ScanState(context.Background(), func(id int64, deleted bool, lastSeq int64, values map[string]any) error {
 		rowIndex++
 		ref, ok := r.getRow(id)
@@ -294,9 +296,18 @@ func (r *Reference) Reconcile(state *StateDB) error {
 				return fmt.Errorf("key %d note mismatch: state=%v ref=%v", id, values["note"], wantNote)
 			}
 		}
-		if id <= r.initial {
+		if id >= 1 && id <= r.initial {
+			slot, mask := (id-1)/64, uint64(1)<<uint((id-1)%64)
+			if seen[slot]&mask != 0 {
+				return fmt.Errorf("duplicate initial key %d", id)
+			}
+			seen[slot] |= mask
 			seenInitial++
 		} else {
+			if _, exists := seenExtra[id]; exists {
+				return fmt.Errorf("duplicate new key %d", id)
+			}
+			seenExtra[id] = struct{}{}
 			seenNew++
 		}
 		return nil

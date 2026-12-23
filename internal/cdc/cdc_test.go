@@ -711,3 +711,26 @@ func TestRefuseCorruptFrameAndMissingSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReconcilePageBoundaryAndDuplicate(t *testing.T) {
+	ctx := context.Background()
+	eng, err := NewEngine(ctx, testConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	const n = 131073
+	if err := eng.Initialize(ctx, n, func(i int64) Row { return InitialRow(i, 2) }); err != nil {
+		t.Fatal(err)
+	}
+	ref := NewReference(n, 2)
+	if err := ref.Reconcile(eng.State()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.State().conn.ExecContext(ctx, "INSERT INTO ads_state SELECT * FROM ads_state WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.Reconcile(eng.State()); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("duplicate not detected: %v", err)
+	}
+}

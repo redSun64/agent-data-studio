@@ -967,21 +967,43 @@ func (s *StateDB) ScanState(ctx context.Context, fn func(id int64, deleted bool,
 		cols = append(cols, qident(c.Name))
 	}
 	cols = append(cols, "_deleted", "_last_seq")
-	rows, err := s.conn.QueryContext(ctx, `SELECT `+strings.Join(cols, ", ")+` FROM ads_state ORDER BY `+qident(s.spec.Key))
+	// Reconciliation runs after writers drain. Keep row IDs stable for the scan,
+	// and bound the result materialized by the native DuckDB client.
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var last int64
+	if err = tx.QueryRowContext(ctx, "SELECT coalesce(max(rowid),-1) FROM ads_state").Scan(&last); err != nil {
+		return err
+	}
+	const page int64 = 131072
+	query := "SELECT " + strings.Join(cols, ", ") + " FROM ads_state WHERE rowid >= ? AND rowid < ?"
+	for start := int64(0); start <= last; start += page {
+		if err := s.scanPage(ctx, tx, query, start, start+page, fn); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *StateDB) scanPage(ctx context.Context, tx *sql.Tx, query string, lo, hi int64, fn func(int64, bool, int64, map[string]any) error) error {
+	rows, err := tx.QueryContext(ctx, query, lo, hi)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	var id, seq int64
+	var deleted bool
+	vals := make([]any, len(s.spec.Columns))
+	dest := make([]any, 0, len(s.spec.Columns)+3)
+	dest = append(dest, &id)
+	for i := range vals {
+		dest = append(dest, &vals[i])
+	}
+	dest = append(dest, &deleted, &seq)
 	for rows.Next() {
-		var id, seq int64
-		var deleted bool
-		vals := make([]any, len(s.spec.Columns))
-		dest := make([]any, 0, len(s.spec.Columns)+3)
-		dest = append(dest, &id)
-		for i := range vals {
-			dest = append(dest, &vals[i])
-		}
-		dest = append(dest, &deleted, &seq)
 		if err := rows.Scan(dest...); err != nil {
 			return err
 		}
