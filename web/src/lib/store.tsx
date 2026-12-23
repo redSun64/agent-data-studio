@@ -1,6 +1,7 @@
 import { toast } from "sonner";
-import React, { createContext, useContext, useEffect, useReducer } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { SEED_WORKSPACES } from "@/data/seed";
+import { api, setProductionMode } from "@/lib/api";
 import type {
   AutonomyPolicy,
   ChangeRequest,
@@ -79,6 +80,8 @@ type Action =
   | { type: "ROLLBACK_RELEASE"; releaseId: string }
   | { type: "REVIEW_CHANGE_REQUEST"; id: string; decision: "approved" | "rejected" }
   | { type: "ADD_CHANGE_REQUEST"; cr: ChangeRequest }
+  | { type: "HYDRATE_PRODUCTION"; workspaces: Workspace[]; activeWorkspaceId: string }
+  | { type: "REPLACE_WORKSPACE"; workspace: Workspace }
   | { type: "RESET_DEMO" };
 
 function uniqueName(base: string, tools: ToolDef[]) {
@@ -993,6 +996,25 @@ function reducer(state: StudioState, action: Action): StudioState {
           ...ws.auditEvents,
         ],
       }));
+    case "HYDRATE_PRODUCTION":
+      return {
+        ...state,
+        workspaces: action.workspaces,
+        activeWorkspaceId: action.activeWorkspaceId,
+        activePage: "overview",
+        focus: undefined,
+        selectedPipelineId: null,
+        selectedToolId: null,
+        toolFilterConnectionId: "all",
+        changeDrawerOpen: false,
+      };
+    case "REPLACE_WORKSPACE":
+      return {
+        ...state,
+        workspaces: state.workspaces.some((w) => w.id === action.workspace.id)
+          ? state.workspaces.map((w) => (w.id === action.workspace.id ? action.workspace : w))
+          : [...state.workspaces, action.workspace],
+      };
     case "RESET_DEMO":
       return {
         workspaces: SEED_WORKSPACES,
@@ -1146,36 +1168,435 @@ function loadInitialState(): StudioState {
   };
 }
 
+export interface IssuedToken {
+  endpointId: string;
+  label: string;
+  token: string;
+}
+
+function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
+  const r = raw as Record<string, any>;
+  const fallbackConn = {
+    id: "local-duckdb",
+    name: "内置 DuckDB",
+    role: "destination" as const,
+    kind: "duckdb" as const,
+    dialect: "duckdb" as const,
+    endpointLabel: "/data",
+    database: "warehouse",
+    schema: "main",
+    status: "connected" as const,
+    cdcSupported: false,
+    readOnly: false,
+    allowDirectQuery: false,
+    allowSync: true,
+    isDefaultDestination: true,
+    tierLabel: "默认",
+    lastCheckedAt: new Date().toISOString(),
+    tables: [],
+  };
+  const assets = (Array.isArray(r.assets) ? r.assets : []).map((a: any) => ({
+    ...a,
+    connectionId: a.connectionId || "local-duckdb",
+    storageEngine: "duckdb",
+    dialect: "duckdb",
+    folder: a.folder || undefined,
+    description: a.description || undefined,
+    rawSizeMb: Number(a.rawSizeMb || 0),
+    compressedSizeMb: Number(a.compressedSizeMb || 0),
+    rowCount: Number(a.rowCount || 0),
+    columns: Array.isArray(a.columns) ? a.columns : [],
+    sampleRows: Array.isArray(a.sampleRows) ? a.sampleRows : [],
+    freshnessLabel: a.freshnessLabel || "已发布",
+  }));
+  const tools = (Array.isArray(r.tools) ? r.tools : []).map((t: any) => ({
+    ...t,
+    connectionId: t.connectionId || "local-duckdb",
+    dialect: t.dialect || "duckdb",
+    kind: t.kind || "sql",
+    sourceMode: t.sourceMode || "warehouse",
+    params: Array.isArray(t.params) ? t.params : [],
+    outputConfig: t.outputConfig ?? { maxRows: 50, includeStructured: true, summaryMode: "full" },
+    hasApp: Boolean(t.hasApp),
+    readOnlyGuard: t.readOnlyGuard !== false,
+    status: t.status || "draft",
+    revision: Number(t.revision || 1),
+    callsToday: Number(t.callsToday || 0),
+    avgLatencyMs: Number(t.avgLatencyMs || 0),
+    createdBy: t.createdBy || "human",
+  }));
+  const endpoints = (Array.isArray(r.endpoints) ? r.endpoints : []).map((ep: any) => ({
+    ...ep,
+    toolIds: Array.isArray(ep.toolIds) ? ep.toolIds : [],
+    prebuiltToolKeys: Array.isArray(ep.prebuiltToolKeys) ? ep.prebuiltToolKeys : [],
+    appIds: Array.isArray(ep.appIds) ? ep.appIds : [],
+    tokens: (Array.isArray(ep.tokens) ? ep.tokens : []).map((tk: any) => ({
+      ...tk,
+      lastUsedAt: tk.lastUsedAt || "未使用",
+      revoked: Boolean(tk.revoked),
+    })),
+    callsToday: Number(ep.callsToday || 0),
+    avgLatencyMs: Number(ep.avgLatencyMs || 0),
+    publishedVersion: ep.publishedVersion || "未发布",
+  }));
+  const runInstances = (Array.isArray(r.runInstances) ? r.runInstances : []).map((run: any) => ({
+    ...run,
+    targetType: run.targetType || "tool",
+    trigger: run.trigger || "manual",
+    bizDate: run.bizDate || "",
+    status: run.status || "success",
+    startedAt: run.startedAt || "",
+    durationMs: Number(run.durationMs || 0),
+    rowsRead: Number(run.rowsRead || 0),
+    rowsWritten: Number(run.rowsWritten || 0),
+    dlqCount: Number(run.dlqCount || 0),
+    logExcerpt: run.logExcerpt || "",
+  }));
+  return {
+    ...(r as any),
+    id: String(r.id || "default"),
+    slug: String(r.slug || "default"),
+    name: String(r.name || "默认工作空间"),
+    description: String(r.description || ""),
+    controlPlane: (r.controlPlane as Workspace["controlPlane"]) || "sqlite",
+    autonomyPolicy: (r.autonomyPolicy as Workspace["autonomyPolicy"]) || "review_required",
+    assetFolders: Array.isArray(r.assetFolders) ? r.assetFolders : [],
+    connections: Array.isArray(r.connections) && r.connections.length ? r.connections : [fallbackConn],
+    assets,
+    models: [],
+    pipelines: [],
+    dlqRecords: [],
+    runInstances,
+    tools,
+    apps: [],
+    endpoints,
+    releases: Array.isArray(r.releases) ? r.releases.map((x: any) => ({ ...x, snapshot: undefined })) : [],
+    changeRequests: [],
+    auditEvents: Array.isArray(r.auditEvents)
+      ? r.auditEvents.map((ev: any) => ({
+          ...ev,
+          level: ev.level || "info",
+          durationMs: ev.durationMs === undefined ? undefined : Number(ev.durationMs),
+          timestamp: ev.timestamp || ev.createdAt || "",
+        }))
+      : [],
+    apiKeys: Array.isArray(r.apiKeys) ? r.apiKeys : [],
+    queries: [],
+    flows: [],
+    schedules: {},
+    externalEngines: [],
+    duckdbStorage: {
+      mode: "local",
+      localPath: "/data/warehouse.duckdb",
+      parquetDir: "/data/workspaces/",
+    },
+  };
+}
+
+function summaryWorkspace(raw: Record<string, unknown>): Workspace {
+  return mapBackendWorkspace(raw);
+}
+
 interface StudioContextValue {
   state: StudioState;
   workspace: Workspace;
   dispatch: React.Dispatch<Action>;
   pendingCrCount: number;
   getEndpoint: (id: string) => EndpointDef | undefined;
+  production: boolean;
+  mode: "checking" | "production" | "prototype";
+  refreshWorkspace: (workspaceId?: string) => Promise<Workspace | undefined>;
+  issuedToken: IssuedToken | null;
+  clearIssuedToken: () => void;
 }
 
 const StudioContext = createContext<StudioContextValue | null>(null);
 
 export function StudioProvider({ children }: { children: React.ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, loadInitialState);
+  const [state, baseDispatch] = useReducer(reducer, undefined, loadInitialState);
+  const [mode, setMode] = useState<"checking" | "production" | "prototype">("checking");
+  const [issuedToken, setIssuedToken] = useState<IssuedToken | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const production = mode === "production";
 
   useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const health = await api.health();
+        if (health.mode !== "production") throw new Error("not production");
+        const list = await api.listWorkspaces();
+        const summaries = list.workspaces || [];
+        if (!summaries.length) throw new Error("no workspace");
+        const first = summaries[0];
+        const firstFull = await api.getWorkspace(first.id);
+        if (cancelled) return;
+        setProductionMode(true);
+        const full = mapBackendWorkspace(firstFull);
+        const rest = summaries.filter((w) => w.id !== first.id).map((w) => summaryWorkspace(w as unknown as Record<string, unknown>));
+        setMode("production");
+        baseDispatch({ type: "HYDRATE_PRODUCTION", workspaces: [full, ...rest], activeWorkspaceId: full.id });
+      } catch {
+        if (cancelled) return;
+        setProductionMode(false);
+        setMode("prototype");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "prototype") return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       toast.error("本地存储空间不足，最近修改无法持久保存");
     }
-  }, [state]);
+  }, [state, mode]);
+
+  const refreshWorkspace = useCallback(async (workspaceId?: string) => {
+    const id = workspaceId || stateRef.current.activeWorkspaceId;
+    const raw = await api.getWorkspace(id);
+    const mapped = mapBackendWorkspace(raw);
+    baseDispatch({ type: "REPLACE_WORKSPACE", workspace: mapped });
+    return mapped;
+  }, []);
 
   const workspace = state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0];
-  const pendingCrCount = workspace.changeRequests.filter((c) => c.status === "pending").length;
-  const getEndpoint = (id: string) => workspace.endpoints.find((e) => e.id === id);
 
-  return (
-    <StudioContext.Provider value={{ state, workspace, dispatch, pendingCrCount, getEndpoint }}>
-      {children}
-    </StudioContext.Provider>
+  const productionDispatch = (action: Action) => {
+    const ws = stateRef.current.workspaces.find((w) => w.id === stateRef.current.activeWorkspaceId) || stateRef.current.workspaces[0];
+    const fail = (e: unknown) => toast.error(e instanceof Error ? e.message : String(e));
+    switch (action.type) {
+      case "SET_PAGE":
+      case "SET_CHANGE_DRAWER":
+      case "SELECT_PIPELINE":
+      case "SELECT_TOOL":
+      case "SET_TOOL_FILTER_CONN":
+      case "JUMP_TO_TOOLS_FOR_CONN":
+        baseDispatch(action);
+        return;
+      case "SET_WORKSPACE": {
+        baseDispatch(action);
+        void refreshWorkspace(action.workspaceId).catch(fail);
+        return;
+      }
+      case "CREATE_TOOL_AND_OPEN": {
+        void (async () => {
+          try {
+            const unique = uniqueName(action.tool.name, ws.tools);
+            const payload = { ...action.tool, name: unique };
+            const saved = await api.createTool(ws.id, payload);
+            await refreshWorkspace(ws.id);
+            const savedId = String(saved.id);
+            baseDispatch({ type: "SET_PAGE", page: "tools" });
+            baseDispatch({ type: "SET_TOOL_FILTER_CONN", connectionId: String(saved.connectionId || payload.connectionId) });
+            baseDispatch({ type: "SELECT_TOOL", id: savedId });
+            toast.success(`已创建工具草稿：${unique}`);
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "UPSERT_TOOL": {
+        void (async () => {
+          try {
+            const exists = ws.tools.some((t) => t.id === action.tool.id);
+            if (exists) await api.updateTool(ws.id, action.tool.id, action.tool);
+            else await api.createTool(ws.id, action.tool);
+            await refreshWorkspace(ws.id);
+          } catch (e) {
+            fail(e);
+            await refreshWorkspace(ws.id).catch(() => undefined);
+          }
+        })();
+        return;
+      }
+      case "DELETE_TOOL": {
+        void (async () => {
+          try {
+            await api.deleteTool(ws.id, action.id);
+            await refreshWorkspace(ws.id);
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "UPSERT_ENDPOINT": {
+        void (async () => {
+          try {
+            const exists = ws.endpoints.some((ep) => ep.id === action.endpoint.id);
+            if (exists) {
+              await api.updateEndpoint(ws.id, action.endpoint.id, {
+                name: action.endpoint.name,
+                description: action.endpoint.description,
+                authMode: action.endpoint.authMode,
+                toolIds: action.endpoint.toolIds,
+                prebuiltToolKeys: [],
+                appIds: [],
+              });
+            } else {
+              await api.createEndpoint(ws.id, {
+                id: action.endpoint.id,
+                slug: action.endpoint.slug,
+                name: action.endpoint.name,
+                description: action.endpoint.description,
+                authMode: action.endpoint.authMode,
+                toolIds: action.endpoint.toolIds,
+              });
+            }
+            await refreshWorkspace(ws.id);
+          } catch (e) {
+            fail(e);
+            await refreshWorkspace(ws.id).catch(() => undefined);
+          }
+        })();
+        return;
+      }
+      case "TOGGLE_ENDPOINT_TOOL": {
+        void (async () => {
+          try {
+            const ep = ws.endpoints.find((item) => item.id === action.endpointId);
+            if (!ep) return;
+            const has = ep.toolIds.includes(action.toolId);
+            const toolIds = has ? ep.toolIds.filter((id) => id !== action.toolId) : [...ep.toolIds, action.toolId];
+            await api.updateEndpoint(ws.id, ep.id, { toolIds });
+            await refreshWorkspace(ws.id);
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "DELETE_ENDPOINT": {
+        void (async () => {
+          try {
+            await api.deleteEndpoint(ws.id, action.endpointId);
+            await refreshWorkspace(ws.id);
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "ISSUE_ENDPOINT_TOKEN": {
+        void (async () => {
+          try {
+            const res = await api.issueEndpointToken(ws.id, action.endpointId, action.label);
+            setIssuedToken({ endpointId: action.endpointId, label: action.label, token: res.token });
+            await refreshWorkspace(ws.id);
+            toast.success(`已签发新 Token：${action.label}（仅显示一次，请立即保存）`);
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "REVOKE_ENDPOINT_TOKEN": {
+        void (async () => {
+          try {
+            await api.revokeEndpointToken(ws.id, action.endpointId, action.tokenId);
+            await refreshWorkspace(ws.id);
+            toast.info("已吊销凭据，立即生效");
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "PUBLISH_RELEASE": {
+        void (async () => {
+          try {
+            await api.publishRelease(ws.id, action.summary);
+            await refreshWorkspace(ws.id);
+            toast.success("已发布不可变版本快照");
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "ROLLBACK_RELEASE": {
+        void (async () => {
+          try {
+            await api.rollbackRelease(ws.id, action.releaseId);
+            await refreshWorkspace(ws.id);
+            toast.success("已切换到历史快照");
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "SET_AUTONOMY_POLICY": {
+        void (async () => {
+          try {
+            await api.patchWorkspace(ws.id, { autonomyPolicy: action.policy });
+            await refreshWorkspace(ws.id);
+          } catch (e) {
+            fail(e);
+          }
+        })();
+        return;
+      }
+      case "TOGGLE_ENDPOINT_PREBUILT":
+      case "TOGGLE_ENDPOINT_APP":
+      case "UPSERT_APP":
+      case "DELETE_APP":
+        toast.error("预置工具包与 MCP Apps 将在后续版本开放");
+        return;
+      case "RESET_DEMO":
+        toast.error("生产模式数据由后端持久化，不能重置演示数据");
+        return;
+      case "PATCH":
+      case "ADD_MODEL":
+      case "SAVE_MODEL":
+      case "DELETE_MODEL":
+        toast.error("SQL Model 物化与目录编辑将在二期通过 dbt-duckdb 接入");
+        return;
+      default:
+        toast.error("该操作将在后续阶段开放");
+    }
+  };
+
+  const dispatch: React.Dispatch<Action> = (action) => {
+    if (modeRef.current === "production") productionDispatch(action);
+    else baseDispatch(action);
+  };
+
+  const pendingCrCount = workspace?.changeRequests?.filter((c) => c.status === "pending").length ?? 0;
+  const getEndpoint = (id: string) => workspace?.endpoints.find((e) => e.id === id);
+  const clearIssuedToken = useCallback(() => setIssuedToken(null), []);
+
+  const ctxValue = useMemo<StudioContextValue>(
+    () => ({
+      state,
+      workspace,
+      dispatch,
+      pendingCrCount,
+      getEndpoint,
+      production,
+      mode,
+      refreshWorkspace,
+      issuedToken,
+      clearIssuedToken,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state, workspace, production, mode, refreshWorkspace, issuedToken, clearIssuedToken, pendingCrCount],
   );
+
+  if (mode === "checking") {
+    return <div className="flex h-screen items-center justify-center text-[13px] text-muted-foreground">正在连接数据工作台…</div>;
+  }
+
+  return <StudioContext.Provider value={ctxValue}>{children}</StudioContext.Provider>;
 }
 
 export function useStudio() {

@@ -52,6 +52,7 @@ import {
   type Result,
 } from "@/lib/query";
 import { cn } from "@/lib/utils";
+import { useStudio } from "@/lib/store";
 import type { DataAsset, SqlModel } from "@/types/studio";
 
 type StudioTab = "sql" | "table";
@@ -72,6 +73,7 @@ const ORIGIN_LABEL: Record<DataAsset["origin"], string> = {
 
 export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" }) {
   const { w, go, dispatch, state, patch, isCurrent } = useDesk();
+  const { production } = useStudio();
   const all = catalog(w);
   const allAssets = w.assets;
   const defaultStore = w.connections.find((x) => x.isDefaultDestination);
@@ -275,6 +277,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function moveAssetToFolder(assetId: string, folderKey: string) {
+    if (production) {
+      toast.error("目录管理将在后续版本开放");
+      return;
+    }
     const nextFolder = folderKey === UNGROUPED_KEY ? undefined : folderKey;
     const targetAsset = allAssets.find((x) => x.id === assetId);
     patch({
@@ -291,6 +297,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function moveCurrentModelFolder(folderKey: string) {
+    if (production) {
+      toast.error("目录管理将在后续版本开放");
+      return;
+    }
     setOutputFolder(folderKey);
     if (!model) return;
     const nextFolder = folderKey === UNGROUPED_KEY ? undefined : folderKey;
@@ -302,6 +312,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function handleAddFolder() {
+    if (production) {
+      toast.error("目录管理将在后续版本开放");
+      return;
+    }
     const trimmed = newFolderName.trim();
     if (!trimmed) return toast.error("请输入目录名称");
     if (trimmed === UNGROUPED_LABEL || folders.includes(trimmed)) return toast.error("目录已存在");
@@ -313,6 +327,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function handleRemoveEmptyFolder(folder: string) {
+    if (production) {
+      toast.error("目录管理将在后续版本开放");
+      return;
+    }
     patch({ assetFolders: folders.filter((f) => f !== folder) });
     toast.success(`已删除空目录「${folder}」`);
   }
@@ -321,6 +339,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     dispatch({ type: "CREATE_TOOL_AND_OPEN", tool: makeTool(asset) });
 
   function openSaveModelDialog(fromCurrent: boolean, presetFolder?: string) {
+    if (production) {
+      toast.error("SQL Model 物化将在二期通过 dbt-duckdb 接入，当前可预览 SQL 并创建工具");
+      return;
+    }
     const suggested = fromCurrent ? name || "new_sql_model" : "new_sql_model";
     setDraftModelFromCurrent(fromCurrent);
     setDraftModelName(suggested);
@@ -331,6 +353,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   function handleSaveModelDraft() {
+    if (production) {
+      toast.error("SQL Model 物化将在二期通过 dbt-duckdb 接入");
+      return;
+    }
     const mName = draftModelName.trim();
     if (!validName(mName)) {
       toast.error("模型名需以字母或下划线开头，仅含字母/数字/下划线");
@@ -386,6 +412,11 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   }
 
   async function run(action: "preview" | "build" | "tool") {
+    if (production && action === "build") {
+      fail("SQL Model 物化将在二期通过 dbt-duckdb 接入，当前可执行查询预览或创建工具");
+      toast.error("SQL Model 物化将在二期开放，当前仅支持查询预览与创建工具");
+      return;
+    }
     setTab("sql");
     wait(true);
     fail("");
@@ -494,9 +525,9 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     <>
       <Head
         title="资产与 SQL"
-        description="统一目录管理工作空间表资产（默认 DuckDB），同时支持表预览、血缘查看与 SQL 建模。"
+        description={production ? "统一目录管理工作空间表资产；真实 DuckDB 只读查询与基于资产创建参数工具（SQL Model 物化二期开放）。" : "统一目录管理工作空间表资产（默认 DuckDB），同时支持表预览、血缘查看与 SQL 建模。"}
       >
-        <Button size="sm" variant="outline" onClick={() => setNewFolderOpen(true)}>
+        <Button size="sm" variant="outline" disabled={production} onClick={() => setNewFolderOpen(true)}>
           <FolderPlus />
           新建目录
         </Button>
@@ -576,16 +607,18 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                 {!isSource && (
                   <div className="flex items-center gap-0.5">
                     <button
+                      disabled={production}
                       onClick={() => setNewFolderOpen(true)}
-                      title="新建目录"
-                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      title={production ? "目录管理将在后续版本开放" : "新建目录"}
+                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
                     >
                       <FolderPlus className="h-3.5 w-3.5" />
                     </button>
                     <button
+                      disabled={production}
                       onClick={() => openSaveModelDialog(false)}
-                      title="新建 SQL 模型"
-                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                      title={production ? "SQL 模型物化将在二期开放" : "新建 SQL 模型"}
+                      className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
@@ -965,7 +998,8 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!name || !sql}
+                disabled={!name || !sql || production}
+                title={production ? "已存查询将在后续版本开放" : undefined}
                 onClick={() => {
                   patch({
                     queries: [{ name, sql, connectionId: conn }, ...queries.filter((x) => x.name !== name)],

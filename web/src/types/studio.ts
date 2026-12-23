@@ -181,7 +181,7 @@ export type RunInstanceStatus = "running" | "success" | "failed" | "canceled";
 
 export interface RunInstance {
   id: string;
-  targetType: "pipeline" | "sql_model" | "workflow";
+  targetType: "pipeline" | "sql_model" | "workflow" | "import" | "tool" | "release";
   flow?: Flow;
   results?: StepResult[];
   targetId: string;

@@ -1,0 +1,24 @@
+version: 2
+
+models:
+  - name: stg_orders
+    columns:
+      - name: order_id
+        tests:
+          - unique
+          - not_null
+      - name: store
+        tests:
+          - not_null
+      - name: amount
+        tests:
+          - not_null
+  - name: mart_store_sales
+    columns:
+      - name: store
+        tests:
+          - unique
+          - not_null
+      - name: gmv
+        tests:
+          - not_null

@@ -47,7 +47,7 @@ async function copyText(text: string, label: string) {
 }
 
 export function EndpointsPage() {
-  const { state, workspace, dispatch } = useStudio();
+  const { state, workspace, dispatch, production, issuedToken, clearIssuedToken } = useStudio();
   const [activeId, setActiveId] = useState<string>(workspace.endpoints[0]?.id ?? "");
   const [toolSearch, setToolSearch] = useState("");
   const [connSearch, setConnSearch] = useState("");
@@ -161,7 +161,8 @@ export function EndpointsPage() {
     toast.success(`已新建端点「${created.name}」`);
   };
 
-  const url = ep ? `http://studio.example.com:8080/mcp/${workspace.slug}/${ep.slug}` : "";
+  const origin = production && typeof window !== "undefined" ? window.location.origin : "http://studio.example.com:8080";
+  const url = ep ? `${origin}/mcp/${workspace.slug}/${ep.slug}` : "";
   const epName = ep ? `${workspace.slug}-${ep.slug}` : "";
   const totalToolCount = ep ? ep.toolIds.length + ep.prebuiltToolKeys.length : 0;
   const estTokens = totalToolCount * 145;
@@ -622,6 +623,7 @@ export function EndpointsPage() {
                                     <span className="flex min-w-0 items-center gap-2.5">
                                       <Checkbox
                                         checked={checked}
+                                        disabled={production}
                                         onCheckedChange={() =>
                                           dispatch({
                                             type: "TOGGLE_ENDPOINT_PREBUILT",
@@ -683,13 +685,31 @@ export function EndpointsPage() {
                         endpointId: ep.id,
                         label: tokenLabel.trim() || "token",
                       });
-                      toast.success(`已签发新 Token：${tokenLabel}`);
+                      if (!production) toast.success(`已签发新 Token：${tokenLabel}`);
                     }}
                   >
                     <KeyRound />
                     签发新 Token
                   </Button>
                 </div>
+
+                {issuedToken?.endpointId === ep.id && (
+                  <div className="space-y-2 rounded-lg border border-teal-600/35 bg-teal-600/6 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-medium">
+                      <span>新签发凭据 · {issuedToken.label}（仅显示一次，请立即保存）</span>
+                      <div className="flex items-center gap-1.5">
+                        <CopyButton text={issuedToken.token} label="端点 Token" size="xs" />
+                        <Button size="xs" variant="ghost" onClick={clearIssuedToken}>
+                          清除
+                        </Button>
+                      </div>
+                    </div>
+                    <code className="block break-all rounded border bg-background/70 px-2.5 py-2 font-mono text-[12px]">{issuedToken.token}</code>
+                    <p className="text-[12px] text-muted-foreground">
+                      客户端请求头：Authorization: Bearer &lt;Token&gt;；与 workspace API Key 相互隔离，仅用于该端点。
+                    </p>
+                  </div>
+                )}
 
                 <div className="overflow-x-auto rounded-lg border">
                   <Table>
@@ -727,7 +747,7 @@ export function EndpointsPage() {
                                     endpointId: ep.id,
                                     tokenId: tk.id,
                                   });
-                                  toast.info(`已吊销凭据「${tk.label}」`);
+                                  if (!production) toast.info(`已吊销凭据「${tk.label}」`);
                                 }}
                               >
                                 吊销
@@ -844,7 +864,9 @@ export function EndpointsPage() {
                 发布不可变快照
               </div>
               <p className="text-[12px] text-muted-foreground">
-                当前有 {draftOrModCount} 个草稿/修改工具；发布前客户端继续使用旧快照。
+                {production
+                ? `当前有 ${draftOrModCount} 个草稿/修改工具；发布将固定工具版本、参数契约与数据资产版本，并立即切换新会话运行时。`
+                : `当前有 ${draftOrModCount} 个草稿/修改工具；发布前客户端继续使用旧快照。`}
               </p>
             </div>
             <Input
@@ -857,7 +879,7 @@ export function EndpointsPage() {
               className="w-full"
               onClick={() => {
                 dispatch({ type: "PUBLISH_RELEASE", summary: releaseNote || "手动发布更新" });
-                toast.success("已发布本地模拟版本");
+                if (!production) toast.success("已发布本地模拟版本");
               }}
             >
               <ShieldCheck />
@@ -883,10 +905,10 @@ export function EndpointsPage() {
                         size="xs"
                         variant="outline"
                         onClick={() => {
-                          if (!r.snapshot) return toast.info("历史演示版本无数据快照");
+                          if (!production && !r.snapshot) return toast.info("历史演示版本无数据快照");
                           if (!confirm("回滚将恢复当时的工具、端点与视图配置，确认继续？")) return;
                           dispatch({ type: "ROLLBACK_RELEASE", releaseId: r.id });
-                          toast.info(`已回滚至快照 ${r.version}`);
+                          if (!production) toast.info(`已回滚至快照 ${r.version}`);
                         }}
                       >
                         <RotateCcw />

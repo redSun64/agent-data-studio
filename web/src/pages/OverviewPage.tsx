@@ -36,6 +36,7 @@ import { DbIcon } from "@/components/db-icon";
 import { StatusDot } from "@/components/studio-bits";
 import { Head, useDesk } from "@/components/workbench";
 import { statuses } from "@/lib/flows";
+import { useStudio } from "@/lib/store";
 import type {
   Connection,
   DuckdbStorageConfig,
@@ -45,11 +46,12 @@ import type {
 
 export function OverviewPage() {
   const { w, go, dispatch } = useDesk();
+  const { production } = useStudio();
   const actions = [
-    { icon: FileUp, name: "导入文件", desc: "上传 Excel 或 CSV 快速建表", run: () => go("import") },
-    { icon: Database, name: "连接数据源", desc: "直连只读查询，或同步入库 DuckDB", run: () => go("connections", "new") },
-    { icon: SquareTerminal, name: "SQL 开发", desc: "按目录浏览资产并加工建模", run: () => go("sql") },
-    { icon: Workflow, name: "编排工作流", desc: "通过任务 DAG 配置依赖与调度", run: () => go("flows") },
+    { icon: FileUp, name: "导入文件", desc: "上传 Excel 或 CSV 快速建表", disabled: false, run: () => go("import") },
+    { icon: Database, name: "连接数据源", desc: production ? "二期开放：只读直连与同步入仓" : "直连只读查询，或同步入库 DuckDB", disabled: production, run: () => go("connections", "new") },
+    { icon: SquareTerminal, name: "SQL 开发", desc: "按目录浏览资产并加工建模", disabled: false, run: () => go("sql") },
+    { icon: Workflow, name: "编排工作流", desc: production ? "三期开放：持久 DAG 与调度" : "通过任务 DAG 配置依赖与调度", disabled: production, run: () => go("flows") },
   ];
   return (
     <div className="space-y-6">
@@ -63,8 +65,10 @@ export function OverviewPage() {
         {actions.map((x) => (
           <button
             key={x.name}
-            onClick={x.run}
-            className="group rounded-xl border bg-card p-4 text-left transition-colors hover:border-teal-600/45 hover:bg-muted/30 2xl:p-5"
+            disabled={x.disabled}
+            title={x.disabled ? "该能力将在后续阶段开放（当前已禁用）" : undefined}
+            onClick={x.disabled ? () => toast.error("该能力将在后续阶段开放") : x.run}
+            className="group rounded-xl border bg-card p-4 text-left transition-colors hover:border-teal-600/45 hover:bg-muted/30 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-border disabled:hover:bg-card 2xl:p-5"
           >
             <div className="mb-3 flex items-center justify-between">
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-600/10 text-teal-700 dark:text-teal-300 2xl:h-10 2xl:w-10">

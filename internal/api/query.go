@@ -1,0 +1,83 @@
+package api
+
+import (
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/redSun64/agent-data-studio/internal/engine"
+	"github.com/redSun64/agent-data-studio/internal/model"
+)
+
+type queryRequest struct {
+	SQL          string         `json:"sql"`
+	Bindings     map[string]any `json:"bindings"`
+	ConnectionID string         `json:"connectionId"`
+	MaxRows      int            `json:"maxRows"`
+}
+
+func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	var req queryRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	if req.ConnectionID != "" && req.ConnectionID != model.LocalConnectionID {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "外部连接分析直连将在二期开放，当前仅支持内置 DuckDB")
+		return
+	}
+	if strings.TrimSpace(req.SQL) == "" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "SQL 不能为空")
+		return
+	}
+	if req.Bindings == nil {
+		req.Bindings = map[string]any{}
+	}
+	maxRows := req.MaxRows
+	if maxRows <= 0 || maxRows > 1000 {
+		maxRows = 1000
+	}
+	start := time.Now()
+	pins, _, err := s.store.CurrentAssetPins(r.Context(), ws.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	res, err := s.engine.ExecuteSQL(r.Context(), pins, req.SQL, req.Bindings, engine.QueryOptions{MaxRows: maxRows, Truncate: false, Timeout: 8 * time.Second})
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "query_error", err.Error())
+		return
+	}
+	s.audit(ws.ID, "admin", "info", principalFrom(r).Actor, "query_preview", "sql", time.Since(start).Milliseconds(),
+		"只读查询返回 "+itoa(res.RowCount)+" 行")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"columns":    res.Columns,
+		"rows":       res.Rows,
+		"inputs":     res.Inputs,
+		"rowCount":   res.RowCount,
+		"durationMs": time.Since(start).Milliseconds(),
+	})
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}

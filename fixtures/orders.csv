@@ -1,0 +1,4 @@
+order_id,order_date,store,amount,status,updated_at
+1,2026-01-01,A,100,paid,2026-01-01 09:00
+2,2026-01-01,A,50,paid,2026-01-01 09:05
+3,2026-01-01,B,90,canceled,2026-01-01 09:05

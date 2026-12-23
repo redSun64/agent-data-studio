@@ -69,6 +69,7 @@ interface NavItem {
   id: NavPageId;
   title: string;
   hint?: string;
+  phase?: string;
   icon: React.ComponentType<{ className?: string }>;
 }
 
@@ -77,32 +78,46 @@ const TOP_ITEM: NavItem = { id: "overview", title: "工作台", icon: LayoutDash
 const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   {
     label: "数据管理",
-    items: [{ id: "connections", title: "数据源", icon: Database }],
+    items: [{ id: "connections", title: "数据源", phase: "二期", icon: Database }],
   },
   {
     label: "数据开发",
     items: [
       { id: "sql", title: "资产与 SQL", icon: Layers },
-      { id: "pipelines", title: "数据集成", icon: GitBranch },
-      { id: "flows", title: "工作流", icon: Workflow },
+      { id: "pipelines", title: "数据集成", phase: "二期", icon: GitBranch },
+      { id: "flows", title: "工作流", phase: "三期", icon: Workflow },
     ],
   },
   {
     label: "任务运维",
     items: [
-      { id: "schedule", title: "调度任务", icon: Clock },
-      { id: "runs", title: "运行实例", icon: Activity },
+      { id: "schedule", title: "调度任务", phase: "三期", icon: Clock },
+      { id: "runs", title: "运行实例", phase: "三期", icon: Activity },
     ],
   },
   {
     label: "MCP 服务",
     items: [
       { id: "tools", title: "工具开发", icon: Wrench },
-      { id: "apps", title: "交互视图", icon: AppWindow },
+      { id: "apps", title: "交互视图", phase: "后续", icon: AppWindow },
       { id: "endpoints", title: "端点与发布", icon: Radio },
     ],
   },
 ];
+
+const PHASE_PAGES = new Set<NavPageId>(["connections", "pipelines", "flows", "schedule", "runs", "apps", "agent", "settings", "logs", "yaml"]);
+
+function ProductionPlaceholder({ title }: { title: string }) {
+  return (
+    <div className="mx-auto max-w-2xl rounded-xl border bg-card p-8 text-center">
+      <div className="text-[15px] font-semibold">{title} · 尚未接通</div>
+      <p className="mt-2 text-[13px] leading-[20px] text-muted-foreground">
+        当前为第一期生产模式，仅开放文件导入、资产与 SQL 查询、工具开发、端点发布与真实 MCP 服务。
+        该模块的模拟入口已禁用，将在后续阶段接入真实后端。
+      </p>
+    </div>
+  );
+}
 class PageErrorBoundary extends Component<
   { resetKey: string; onReset: () => void; children: ReactNode },
   { error: Error | null }
@@ -138,7 +153,7 @@ class PageErrorBoundary extends Component<
 }
 
 function StudioShell() {
-  const { state, workspace, dispatch, pendingCrCount } = useStudio();
+  const { state, workspace, dispatch, pendingCrCount, production } = useStudio();
   const { resolvedTheme, setTheme } = useTheme();
   const [hidden, hide] = useState<string[]>([]);
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -147,6 +162,10 @@ function StudioShell() {
   const openWizard = (scenario: PipelineScenario = "cdc_database") => {
     if (scenario === "file_import") {
       dispatch({ type: "SET_PAGE", page: "import" });
+      return;
+    }
+    if (production) {
+      toast.error("外部同步与 CDC 管道将在二期开放");
       return;
     }
     setWizardScenario(scenario);
@@ -160,6 +179,9 @@ function StudioShell() {
   }, [state.activePage, state.activeWorkspaceId]);
 
   const renderPage = () => {
+    if (production && PHASE_PAGES.has(state.activePage)) {
+      return <ProductionPlaceholder title={NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === state.activePage)?.title ?? "该模块"} />;
+    }
     switch (state.activePage) {
       case "overview":
         return <OverviewPage />;
@@ -272,17 +294,20 @@ function StudioShell() {
                   {!hidden.includes(group.label) &&
                     group.items.map((item) => {
                       const Icon = item.icon;
+                      const disabled = production && Boolean(item.phase);
                       const active =
-                        state.activePage === item.id ||
-                        (state.activePage === "import" && item.id === "pipelines") ||
-                        (state.activePage === "assets" && item.id === "sql");
-                      const dlqTotal = workspace.dlqRecords.length;
+                        !disabled &&
+                        (state.activePage === item.id ||
+                          (state.activePage === "import" && item.id === "pipelines") ||
+                          (state.activePage === "assets" && item.id === "sql"));
+                      const dlqTotal = production ? 0 : workspace.dlqRecords.length;
                       return (
                         <SidebarMenuItem key={item.id}>
                           <SidebarMenuButton
                             isActive={active}
-                            tooltip={item.hint ? `${item.title} · ${item.hint}` : item.title}
-                            className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
+                            disabled={disabled}
+                            tooltip={disabled ? `${item.title} · ${item.phase}开放（当前已禁用）` : item.hint ? `${item.title} · ${item.hint}` : item.title}
+                            className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium disabled:opacity-45"
                             onClick={() => dispatch({ type: "SET_PAGE", page: item.id })}
                           >
                             <Icon className="h-4 w-4" />
@@ -317,8 +342,10 @@ function StudioShell() {
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton
-                isActive={state.activePage === "agent"}
-                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
+                isActive={!production && state.activePage === "agent"}
+                disabled={production}
+                tooltip={production ? "AI 协同 · 三期开放（当前已禁用）" : undefined}
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium disabled:opacity-45"
                 onClick={() => dispatch({ type: "SET_PAGE", page: "agent" })}
               >
                 <Bot />
@@ -327,8 +354,10 @@ function StudioShell() {
             </SidebarMenuItem>
             <SidebarMenuItem>
               <SidebarMenuButton
-                isActive={["settings", "logs", "yaml"].includes(state.activePage)}
-                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
+                isActive={!production && ["settings", "logs", "yaml"].includes(state.activePage)}
+                disabled={production}
+                tooltip={production ? "工作空间设置 · 后续开放（当前已禁用）" : undefined}
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium disabled:opacity-45"
                 onClick={() => dispatch({ type: "SET_PAGE", page: "settings" })}
               >
                 <Settings />
@@ -345,7 +374,7 @@ function StudioShell() {
             <SidebarTrigger />
             <span className="truncate text-[12.5px] leading-[18px] text-muted-foreground">
               <span className="font-mono text-foreground/85 tabular-nums">{workspace.slug}</span>
-              <span> · 本地原型</span>
+              <span>{production ? " · 生产模式" : " · 本地原型"}</span>
             </span>
             <Badge variant="outline" className="hidden sm:inline-flex font-mono text-3xs">
               {workspace.autonomyPolicy === "review_required"
@@ -384,25 +413,27 @@ function StudioShell() {
               {resolvedTheme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </Button>
 
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7"
-              title="重置原型演示数据"
-              onClick={() => {
-                if (!confirm("清除全部本地原型数据，包括导入文件和工作流？")) return;
-                localStorage.removeItem("agent-data-studio:prototype:v1");
-                localStorage.removeItem("agent-data-studio:prototype:v2");
-                localStorage.removeItem("agent-data-studio:prototype:v3");
-                localStorage.removeItem("agent-data-studio:prototype:v4");
-                localStorage.removeItem("agent-data-studio:prototype:v5");
-                localStorage.removeItem("agent-data-studio:prototype:v6");
-                dispatch({ type: "RESET_DEMO" });
-                toast.success("已重置演示数据");
-              }}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-            </Button>
+            {!production && (
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                title="重置原型演示数据"
+                onClick={() => {
+                  if (!confirm("清除全部本地原型数据，包括导入文件和工作流？")) return;
+                  localStorage.removeItem("agent-data-studio:prototype:v1");
+                  localStorage.removeItem("agent-data-studio:prototype:v2");
+                  localStorage.removeItem("agent-data-studio:prototype:v3");
+                  localStorage.removeItem("agent-data-studio:prototype:v4");
+                  localStorage.removeItem("agent-data-studio:prototype:v5");
+                  localStorage.removeItem("agent-data-studio:prototype:v6");
+                  dispatch({ type: "RESET_DEMO" });
+                  toast.success("已重置演示数据");
+                }}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </Button>
+            )}
           </div>
         </header>
 

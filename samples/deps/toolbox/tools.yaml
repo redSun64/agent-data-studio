@@ -1,0 +1,20 @@
+kind: source
+name: orders-sqlite
+type: sqlite
+database: /work/orders.sqlite
+---
+kind: tool
+name: query_store_gmv
+type: sqlite-sql
+source: orders-sqlite
+description: Return paid GMV for one store using a bound parameter.
+parameters:
+  - name: store
+    type: string
+    description: Store code, e.g. A or B
+statement: SELECT store, SUM(amount) AS gmv FROM orders WHERE status = 'paid' AND store = ? GROUP BY store
+---
+kind: toolset
+name: orders
+tools:
+  - query_store_gmv

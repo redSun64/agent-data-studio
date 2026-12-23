@@ -48,6 +48,7 @@ import { toToolSpec } from "@/lib/spec";
 import { query, quote } from "@/lib/query";
 import { APP_PALETTES, compileAppHtml } from "@/lib/app-template";
 import { useStudio } from "@/lib/store";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
   AppAggKind,
@@ -117,7 +118,7 @@ function defaultToolUiConfig(
 }
 
 export function ToolsPage() {
-  const { state, workspace, dispatch } = useStudio();
+  const { state, workspace, dispatch, production, refreshWorkspace } = useStudio();
   const [search, setSearch] = useState("");
   const [playgroundOpen, setPlaygroundOpen] = useState(false);
   const [schemaOpen, setSchemaOpen] = useState(false);
@@ -213,7 +214,7 @@ export function ToolsPage() {
     [workspace.connections],
   );
 
-  const handleNewToolFromConnection = (connectionId: string) => {
+  const handleNewToolFromConnection = async (connectionId: string) => {
     const targetConn = queryableConnections.find((c) => c.id === connectionId);
     if (!targetConn) return;
     const isRedis = targetConn.kind === "redis";
@@ -277,6 +278,23 @@ export function ToolsPage() {
     };
     setSearch("");
     dispatch({ type: "SET_TOOL_FILTER_CONN", connectionId });
+    if (production) {
+      if (isRedis || isHttp) {
+        toast.error("HTTP/Redis 工具将在后续版本开放");
+        return;
+      }
+      try {
+        const saved = (await api.createTool(workspace.id, newTool)) as unknown as ToolDef;
+        await refreshWorkspace(workspace.id);
+        dispatch({ type: "SELECT_TOOL", id: saved.id });
+        setDraft(saved);
+        setSchemaOpen(true);
+        toast.success(`已基于 ${targetConn.name} 新建工具草稿`);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
     dispatch({ type: "UPSERT_TOOL", tool: newTool });
     dispatch({ type: "SELECT_TOOL", id: newTool.id });
     setDraft(newTool);
@@ -302,7 +320,7 @@ export function ToolsPage() {
     }catch(e){return {error:(e as Error).message};}
   },[draft,paramJsonMode,paramJsonText,paramValues]);
   useEffect(()=>{setDebugResult(null)},[draft?.content,draft?.connectionId,draft?.params,paramJsonMode,paramJsonText,paramValues]);
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!draft) return false;
     if (
       !draft.name.trim() ||
@@ -318,6 +336,22 @@ export function ToolsPage() {
       status: draft.status === "published" ? "modified" : draft.status,
       revision: draft.revision + 1,
     };
+    if (production) {
+      try {
+        const exists = workspace.tools.some((t) => t.id === draft.id);
+        const saved = (exists
+          ? await api.updateTool(workspace.id, draft.id, next)
+          : await api.createTool(workspace.id, next)) as unknown as ToolDef;
+        await refreshWorkspace(workspace.id);
+        setDraft(saved);
+        toast.success(`已保存工具草稿：${saved.name}`);
+        return true;
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+        await refreshWorkspace(workspace.id).catch(() => undefined);
+        return false;
+      }
+    }
     dispatch({ type: "UPSERT_TOOL", tool: next });
     setDraft(next);
     toast.success(`已保存工具草稿：${next.name}`);
@@ -365,6 +399,29 @@ export function ToolsPage() {
 
   const runDebug = async (openUiAfter = false) => {
     if (!draft) return;
+    if (production) {
+      if (draft.kind !== "sql") {
+        toast.error("HTTP/Redis 工具将在后续版本开放");
+        return;
+      }
+      setDebugResult(null);
+      try {
+        if (templateError) throw Error(templateError);
+        const values = paramJsonMode ? JSON.parse(paramJsonText) : paramValues;
+        const r = await api.debugTool(workspace.id, draft, values ?? {});
+        setDebugResult({
+          latencyMs: r.latencyMs,
+          rows: r.rows,
+          renderedSql: r.renderedSql,
+          sourceLabel: (selectedConn?.name ?? "内置 DuckDB") + " · 真实后端执行",
+        });
+        if (openUiAfter && draft.hasApp) setResultTab("app");
+        toast.success(`查询完成 (${r.latencyMs} ms · ${r.rowCount} 行)`);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
     if (draft.kind === "sql") {
       setDebugResult(null);
       try {
@@ -723,15 +780,15 @@ export function ToolsPage() {
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </Button>
-                <Button size="sm" className="h-8 gap-1.5 text-2xs" onClick={handleSave}>
+                <Button size="sm" className="h-8 gap-1.5 text-2xs" onClick={() => void handleSave()}>
                   <Save className="h-3.5 w-3.5" />
                   保存草稿
                 </Button>
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => {
-                    if (handleSave()) dispatch({ type: "SET_PAGE", page: "endpoints", focus: draft.id });
+                  onClick={async () => {
+                    if (await handleSave()) dispatch({ type: "SET_PAGE", page: "endpoints", focus: draft.id });
                   }}
                 >
                   去发布

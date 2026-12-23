@@ -1,0 +1,15 @@
+name: ads_orders
+version: "1.0.0"
+config-version: 2
+profile: ads_orders
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+
+models:
+  ads_orders:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table

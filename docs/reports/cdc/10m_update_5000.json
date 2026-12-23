@@ -1,0 +1,173 @@
+{
+  "config": {
+    "baselineSamples": 3,
+    "batchAge": "2s",
+    "batchBytes": 16777216,
+    "batchRows": 10000,
+    "bufferEvents": 65536,
+    "concurrentDuration": "0s",
+    "dir": "/data/data_10m_update_5000",
+    "dist": "update",
+    "drainTimeout": "3m0s",
+    "duration": "10s",
+    "hotKeyFraction": 0.01,
+    "hotspot": 0.8,
+    "keepVersions": 2,
+    "partitions": 8,
+    "publishInterval": "2s",
+    "queryInterval": "20ms",
+    "rate": 5000,
+    "regionMove": 0.02,
+    "rows": 10000000,
+    "seed": 42,
+    "warmup": "0s"
+  },
+  "tableRows": 10000000,
+  "rowBytes": 2.233,
+  "initMs": 20116,
+  "pureWrite": {
+    "name": "pure_write",
+    "durationMs": 10000,
+    "sendEvents": 49999,
+    "appliedEvents": 30000,
+    "publishedEvents": 30000,
+    "sendPerSec": 4999.868,
+    "applyPerSec": 2999.981,
+    "publishPerSec": 2999.981,
+    "latency": {
+      "count": 50000,
+      "p50Ms": 4074.149,
+      "p95Ms": 6099.069,
+      "p99Ms": 6439.175,
+      "avgMs": 4183.971,
+      "maxMs": 6539.167
+    },
+    "queueDepthAvg": 10264.78,
+    "queueDepthMax": 31957,
+    "oldestUnpublishedAvgMs": 1848.975,
+    "oldestUnpublishedMaxMs": 6399.151,
+    "backpressuredEvents": 0,
+    "droppedEvents": 0
+  },
+  "drain": {
+    "name": "drain",
+    "durationMs": 2170,
+    "sendEvents": 0,
+    "appliedEvents": 20000,
+    "publishedEvents": 20000,
+    "sendPerSec": 0,
+    "applyPerSec": 9213.732,
+    "publishPerSec": 9213.732,
+    "latency": {
+      "count": 0,
+      "p50Ms": 0,
+      "p95Ms": 0,
+      "p99Ms": 0,
+      "avgMs": 0,
+      "maxMs": 0
+    },
+    "queueDepthAvg": 14000,
+    "queueDepthMax": 20000,
+    "oldestUnpublishedAvgMs": 5099.21,
+    "oldestUnpublishedMaxMs": 5998.512,
+    "backpressuredEvents": 0,
+    "droppedEvents": 0
+  },
+  "drainMs": 2170,
+  "drainTimedOut": false,
+  "baselineQueries": {
+    "independent_build": {
+      "count": 3,
+      "errors": 0,
+      "stats": {
+        "count": 3,
+        "p50Ms": 28.732,
+        "p95Ms": 29.933,
+        "p99Ms": 29.933,
+        "avgMs": 28.982,
+        "maxMs": 29.933
+      }
+    },
+    "mcp_param": {
+      "count": 3,
+      "errors": 0,
+      "stats": {
+        "count": 3,
+        "p50Ms": 12.526,
+        "p95Ms": 13.562,
+        "p99Ms": 13.562,
+        "avgMs": 12.826,
+        "maxMs": 13.562
+      }
+    },
+    "sql_agg": {
+      "count": 3,
+      "errors": 0,
+      "stats": {
+        "count": 3,
+        "p50Ms": 28.121,
+        "p95Ms": 37.487,
+        "p99Ms": 37.487,
+        "avgMs": 31.209,
+        "maxMs": 37.487
+      }
+    }
+  },
+  "eventsAccepted": 50000,
+  "eventsInWAL": 50000,
+  "eventsDropped": 0,
+  "backpressured": 0,
+  "positions": {
+    "stream": "bench",
+    "persistedSeq": 50000,
+    "appliedSeq": 50000,
+    "publishedSeq": 50000,
+    "currentVersion": 4
+  },
+  "verifyOK": true,
+  "verifyDetail": "ok",
+  "recoveryReport": {
+    "wal": {
+      "batches": 5,
+      "events": 50000,
+      "segments": 1,
+      "truncatedBytes": 0,
+      "maxEndSeq": 50000
+    },
+    "replayedBatches": 0,
+    "alreadyApplied": 5,
+    "published": false,
+    "version": 4,
+    "position": {
+      "stream": "bench",
+      "persistedSeq": 50000,
+      "appliedSeq": 50000,
+      "publishedSeq": 50000,
+      "currentVersion": 4
+    }
+  },
+  "walReport": {
+    "batches": 5,
+    "events": 50000,
+    "segments": 1,
+    "truncatedBytes": 0,
+    "maxEndSeq": 50000
+  },
+  "resources": {
+    "hostname": "720a38b312a6",
+    "numCPU": 8,
+    "goVersion": "go1.25.14",
+    "cgroupCpuMax": "400000 100000",
+    "cgroupMemMax": "4294967296",
+    "cgroupMemPeak": "2637492224",
+    "processPeakRSS": "2324360 kB",
+    "processCpuSec": 87.56,
+    "readBytes": 16384,
+    "writeBytes": 917422080,
+    "publishedBytes": 30536426,
+    "totalDirBytes": 236556671,
+    "parquetFiles": 17,
+    "walFiles": 2,
+    "walBytes": 5511848
+  }
+}

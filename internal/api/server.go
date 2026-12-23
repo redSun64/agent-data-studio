@@ -1,0 +1,237 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/redSun64/agent-data-studio/internal/config"
+	"github.com/redSun64/agent-data-studio/internal/engine"
+	"github.com/redSun64/agent-data-studio/internal/model"
+	"github.com/redSun64/agent-data-studio/internal/store"
+)
+
+type Server struct {
+	cfg    config.Config
+	store  *store.Store
+	engine *engine.Engine
+	hub    *Hub
+	webFS  fs.FS
+	mux    http.Handler
+	mcpHTTP http.Handler
+	importMu sync.Mutex
+}
+
+func NewServer(cfg config.Config, st *store.Store, eng *engine.Engine, webFS fs.FS) *Server {
+	s := &Server{cfg: cfg, store: st, engine: eng, hub: NewHub(), webFS: webFS}
+	s.initMCPHandler()
+	s.mux = s.routes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler { return s.mux }
+
+func (s *Server) routes() http.Handler {
+	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.RealIP)
+	r.Use(s.requestLogger)
+	r.Get("/api/health", s.handleHealth)
+	r.Get("/api/openapi.yaml", s.handleOpenAPI)
+	r.Get("/openapi.yaml", s.handleOpenAPI)
+	r.Route("/api", func(api chi.Router) {
+		api.Use(s.authAPI)
+		api.Get("/workspaces", s.handleListWorkspaces)
+		api.Post("/workspaces", s.handleCreateWorkspace)
+		api.Route("/workspaces/{ws}", func(ws chi.Router) {
+			ws.Use(s.workspaceContext)
+			ws.Get("/", s.handleGetWorkspace)
+			ws.Patch("/", s.handlePatchWorkspace)
+			ws.Get("/events", s.handleEvents)
+			ws.Get("/assets", s.handleListAssets)
+			ws.Get("/assets/{assetId}", s.handleGetAsset)
+			ws.Patch("/assets/{assetId}", s.handlePatchAsset)
+			ws.Get("/assets/{assetId}/versions", s.handleListAssetVersions)
+			ws.Post("/import/preview", s.handleImportPreview)
+			ws.Post("/import", s.handleImport)
+			ws.Post("/query", s.handleQuery)
+			ws.Get("/tools", s.handleListTools)
+			ws.Post("/tools", s.handleCreateTool)
+			ws.Post("/tools/debug", s.handleDebugToolGeneric)
+			ws.Get("/tools/{toolId}", s.handleGetTool)
+			ws.Patch("/tools/{toolId}", s.handleUpdateTool)
+			ws.Delete("/tools/{toolId}", s.handleDeleteTool)
+			ws.Post("/tools/{toolId}/debug", s.handleDebugTool)
+			ws.Get("/endpoints", s.handleListEndpoints)
+			ws.Post("/endpoints", s.handleCreateEndpoint)
+			ws.Get("/endpoints/{endpointId}", s.handleGetEndpoint)
+			ws.Patch("/endpoints/{endpointId}", s.handleUpdateEndpoint)
+			ws.Delete("/endpoints/{endpointId}", s.handleDeleteEndpoint)
+			ws.Post("/endpoints/{endpointId}/tokens", s.handleIssueEndpointToken)
+			ws.Delete("/endpoints/{endpointId}/tokens/{tokenId}", s.handleRevokeEndpointToken)
+			ws.Get("/releases", s.handleListReleases)
+			ws.Post("/releases", s.handleCreateRelease)
+			ws.Post("/releases/{releaseId}/rollback", s.handleRollbackRelease)
+			ws.Get("/runs", s.handleListRuns)
+			ws.Get("/audit", s.handleListAudit)
+			ws.Get("/api-keys", s.handleListAPIKeys)
+			ws.Post("/api-keys", s.handleCreateAPIKey)
+			ws.Delete("/api-keys/{keyId}", s.handleRevokeAPIKey)
+			ws.Get("/credentials", s.handleListCredentials)
+			ws.Post("/credentials", s.handleCreateCredential)
+		})
+	})
+	r.HandleFunc("/mcp/{wsSlug}/{slug}", s.handleMCP)
+	if s.webFS != nil || s.cfg.WebDir != "" {
+		r.NotFound(s.handleStatic)
+		r.Get("/", s.handleStatic)
+	} else {
+		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Write([]byte("Agent Data Studio API is running. Web bundle is not embedded in this build; build with -tags embedweb or set ADS_WEB_DIR.\n"))
+		})
+	}
+	return r
+}
+
+func (s *Server) requestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) audit(wsID, category, level, actor, action, target string, durationMs int64, detail string) {
+	ev, err := s.store.AddAudit(context.Background(), model.AuditEvent{
+		WorkspaceID: wsID, Category: category, Level: level, Actor: actor, Action: action, Target: target, DurationMs: durationMs, Detail: detail,
+	})
+	if err == nil {
+		s.hub.Publish(wsID, "audit", ev)
+	}
+}
+
+type principal struct {
+	WorkspaceID string
+	Admin       bool
+	Local       bool
+	Actor       string
+	KeyID       string
+}
+
+type principalCtxKey struct{}
+
+func principalFrom(r *http.Request) principal {
+	if p, ok := r.Context().Value(principalCtxKey{}).(principal); ok {
+		return p
+	}
+	return principal{Actor: "anonymous"}
+}
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func randomToken(prefix string, nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return prefix + hex.EncodeToString(b)
+}
+
+func bearerToken(r *http.Request) string {
+	h := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return strings.TrimSpace(r.Header.Get("X-ADS-Key"))
+}
+
+func (s *Server) authAPI(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := bearerToken(r)
+		ctx := r.Context()
+		p := principal{Actor: "local-user", Local: true}
+		if token != "" {
+			p = principal{}
+			if s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AdminToken)) == 1 {
+				p = principal{Admin: true, Actor: "admin"}
+			} else {
+				k, err := s.store.FindActiveAPIKey(ctx, hashToken(token))
+				if err != nil {
+					writeError(w, http.StatusUnauthorized, "invalid_token", "API 令牌无效或已吊销")
+					return
+				}
+				p = principal{WorkspaceID: k.WorkspaceID, Actor: "api-key:" + k.Prefix, KeyID: k.ID}
+				s.store.TouchAPIKey(ctx, k.ID)
+			}
+		} else if s.cfg.AdminToken != "" {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "需要工作空间 API 令牌")
+			return
+		}
+		ctx = context.WithValue(ctx, principalCtxKey{}, p)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) workspaceContext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wsParam := chi.URLParam(r, "ws")
+		ws, err := s.store.GetWorkspace(r.Context(), wsParam)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "workspace_not_found", "工作空间不存在")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		p := principalFrom(r)
+		if !p.Local && !p.Admin && p.WorkspaceID != "" && p.WorkspaceID != ws.ID {
+			writeError(w, http.StatusForbidden, "forbidden", "当前令牌无权访问该工作空间")
+			return
+		}
+		if !p.Local && !p.Admin && p.WorkspaceID == "" {
+			writeError(w, http.StatusForbidden, "forbidden", "当前令牌无权访问该工作空间")
+			return
+		}
+		ctx := context.WithValue(r.Context(), workspaceCtxKey{}, ws)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+type workspaceCtxKey struct{}
+
+func workspaceFrom(r *http.Request) model.Workspace {
+	ws, _ := r.Context().Value(workspaceCtxKey{}).(model.Workspace)
+	return ws
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{"error": map[string]any{"code": code, "message": message}})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}

@@ -1,4 +1,5 @@
 import type { Workspace, DataAsset, SqlModel, ToolDef, Connection } from "@/types/studio";
+import { api, isProduction } from "./api";
 export type Result = { columns: DataAsset["columns"]; rows: DataAsset["sampleRows"]; inputs: string[] };
 export const id = () =>
   crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
@@ -34,12 +35,23 @@ export function catalog(w: Workspace): DataAsset[] {
       ),
   ];
 }
-export function query(
+export async function query(
   w: Workspace,
   connectionId: string,
   sql: string,
   bindings: Record<string, string | number> = {},
 ): Promise<Result> {
+  if (isProduction()) {
+    if (connectionId && connectionId !== "local-duckdb") {
+      throw Error("外部连接分析直连将在二期开放，当前仅支持内置 DuckDB");
+    }
+    const r = await api.query(w.id, sql, bindings, connectionId);
+    return {
+      columns: r.columns.map((c) => ({ ...c, nullable: c.nullable ?? true })),
+      rows: r.rows,
+      inputs: r.inputs,
+    };
+  }
   const connection = w.connections.find((c) => c.id === connectionId);
   if (!connection || (connection.role === "source" && !connection.allowDirectQuery))
     return Promise.reject(Error("该连接未开放只读查询"));

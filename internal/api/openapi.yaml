@@ -1,0 +1,353 @@
+openapi: 3.1.0
+info:
+  title: Agent Data Studio API
+  version: 0.1.0
+  description: |
+    Phase 1 API for file-to-tool workflow: workspace-scoped SQLite control
+    plane, DuckDB read-only SQL, versioned Parquet assets, SQL tool drafts and
+    immutable release snapshots exposed via MCP Streamable HTTP.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - bearerAuth: []
+  - {}
+paths:
+  /api/health:
+    get:
+      summary: Health and capability flags
+      security: []
+      responses:
+        "200": { description: OK }
+  /api/workspaces:
+    get:
+      summary: List workspaces
+      responses:
+        "200": { description: Workspaces }
+    post:
+      summary: Create workspace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slug]
+              properties:
+                slug: { type: string }
+                name: { type: string }
+                description: { type: string }
+      responses:
+        "201": { description: Created }
+  /api/workspaces/{ws}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: Full workspace state (assets, tools, endpoints, releases, runs, audit)
+      responses:
+        "200": { description: Workspace state }
+        "403": { description: Token workspace mismatch }
+    patch:
+      summary: Update workspace metadata/autonomy policy
+      responses:
+        "200": { description: Updated }
+  /api/workspaces/{ws}/events:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: Server-Sent Events stream for workspace mutations and runs
+      responses:
+        "200":
+          description: text/event-stream
+          content:
+            text/event-stream: {}
+  /api/workspaces/{ws}/assets:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List assets with current published version metadata
+      responses:
+        "200": { description: Assets }
+  /api/workspaces/{ws}/assets/{assetId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: assetId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get asset
+      responses:
+        "200": { description: Asset }
+    patch:
+      summary: Update asset description/folder
+      responses:
+        "200": { description: Updated }
+  /api/workspaces/{ws}/assets/{assetId}/versions:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: assetId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: List immutable versions of an asset
+      responses:
+        "200": { description: Versions }
+  /api/workspaces/{ws}/import/preview:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Upload CSV/XLSX and preview sheets, inferred column types and sample rows
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "200": { description: Preview }
+        "422": { description: Parse error }
+  /api/workspaces/{ws}/import:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Import sheet into immutable Parquet asset version
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, table, mode]
+              properties:
+                file: { type: string, format: binary }
+                sheet: { type: string }
+                table: { type: string }
+                mode: { type: string, enum: [new, append, replace] }
+                columns: { type: string, description: JSON array of {name,type} corrections }
+                description: { type: string }
+      responses:
+        "201": { description: Imported }
+        "409": { description: Table name conflict }
+        "422": { description: Validation or conversion error (no partial table written) }
+  /api/workspaces/{ws}/query:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Execute a read-only SELECT/WITH query with :name bindings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sql]
+              properties:
+                sql: { type: string }
+                bindings: { type: object, additionalProperties: true }
+                connectionId: { type: string }
+                maxRows: { type: integer, maximum: 1000 }
+      responses:
+        "200": { description: Result set }
+        "422": { description: Query rejected or invalid }
+  /api/workspaces/{ws}/tools:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List tools
+      responses:
+        "200": { description: Tools }
+    post:
+      summary: Create a SQL tool draft (template preserved)
+      responses:
+        "201": { description: Created }
+  /api/workspaces/{ws}/tools/debug:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    post:
+      summary: Render and execute a draft tool against current published asset versions
+      responses:
+        "200": { description: Debug result }
+  /api/workspaces/{ws}/tools/{toolId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: toolId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get tool
+      responses:
+        "200": { description: Tool }
+    patch:
+      summary: Update draft with revision conflict detection
+      responses:
+        "200": { description: Updated }
+        "409": { description: revision_conflict }
+    delete:
+      summary: Delete tool
+      responses:
+        "200": { description: Deleted }
+  /api/workspaces/{ws}/tools/{toolId}/debug:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: toolId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Debug a persisted tool (optional draft override)
+      responses:
+        "200": { description: Debug result }
+  /api/workspaces/{ws}/endpoints:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List MCP endpoints
+      responses:
+        "200": { description: Endpoints }
+    post:
+      summary: Create MCP endpoint
+      responses:
+        "201": { description: Created }
+  /api/workspaces/{ws}/endpoints/{endpointId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: endpointId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get endpoint
+      responses:
+        "200": { description: Endpoint }
+    patch:
+      summary: Update endpoint name/description/auth/tool whitelist
+      responses:
+        "200": { description: Updated }
+    delete:
+      summary: Delete endpoint
+      responses:
+        "200": { description: Deleted }
+  /api/workspaces/{ws}/endpoints/{endpointId}/tokens:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: endpointId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Issue endpoint token (plaintext returned once)
+      responses:
+        "201": { description: Token }
+  /api/workspaces/{ws}/endpoints/{endpointId}/tokens/{tokenId}:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: endpointId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: tokenId
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      summary: Revoke endpoint token (immediate effect)
+      responses:
+        "200": { description: Revoked }
+  /api/workspaces/{ws}/releases:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List immutable releases
+      responses:
+        "200": { description: Releases }
+    post:
+      summary: Publish new immutable release snapshot pinning tool versions and asset versions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                summary: { type: string }
+      responses:
+        "201": { description: Published }
+  /api/workspaces/{ws}/releases/{releaseId}/rollback:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+      - name: releaseId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Switch current release pointer to an older immutable snapshot
+      responses:
+        "200": { description: Rolled back }
+  /api/workspaces/{ws}/runs:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List run records
+      responses:
+        "200": { description: Runs }
+  /api/workspaces/{ws}/audit:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List audit events
+      responses:
+        "200": { description: Audit events }
+  /api/workspaces/{ws}/api-keys:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List workspace API keys (metadata only)
+      responses:
+        "200": { description: API keys }
+    post:
+      summary: Issue workspace-scoped API key (plaintext returned once)
+      responses:
+        "201": { description: API key }
+  /api/workspaces/{ws}/credentials:
+    parameters:
+      - $ref: "#/components/parameters/ws"
+    get:
+      summary: List credential references (never secret values)
+      responses:
+        "200": { description: Credentials }
+    post:
+      summary: Register credential reference (env: or secret:// only)
+      responses:
+        "201": { description: Created }
+  /mcp/{wsSlug}/{slug}:
+    post:
+      summary: MCP Streamable HTTP endpoint (stateless JSON responses)
+      description: Requires `Authorization: Bearer <endpoint token>` unless endpoint authMode is none. Serves tools pinned by the current release snapshot.
+      security:
+        - endpointToken: []
+        - {}
+      responses:
+        "200": { description: MCP JSON-RPC response }
+        "401": { description: Missing/invalid/revoked token }
+        "403": { description: Token belongs to another endpoint/workspace }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Optional ADS_ADMIN_TOKEN or workspace API key (ads_ctl_...)
+    endpointToken:
+      type: http
+      scheme: bearer
+      description: Endpoint token issued via /endpoints/{id}/tokens (ads_live_...)
+  parameters:
+    ws:
+      name: ws
+      in: path
+      required: true
+      schema: { type: string }
+      description: Workspace ID or slug

@@ -66,3 +66,11 @@ Web / Agent ──► Go 应用服务 ───► SQLite（定义、版本、�
 3. 增加一个 dlt 分页增量任务和一个 dbt 模型。验证缺列、重复批次、测试失败、位点恢复，确保主库无跨进程写竞争。记录 Python 冷启动与构建峰值内存。
 4. 接通一个真实 Toolbox 客户端，验证查询参数、未授权访问、版本回滚和结构变更。已有 Dagster 或 BI 需求再启用外部集成。
 5. 发版前锁定直接和间接依赖、镜像、字体、扩展和连接器版本，生成 SBOM 与许可证清单。上述许可记录只用于候选筛选。
+
+## 一期实测记录（2026-12-23）
+
+- 已用官方 Go SDK 跑通 MCP Streamable HTTP、客户端调用、令牌吊销与发布回滚；OpenAPI/SSE 同上。镜像/启动/空闲内存与样例验证见 `docs/reports/DEPS_REPORT.md`。
+- **SQLite 访问方式调整**：一期控制面使用 `modernc.org/sqlite` + `goose` 迁移，SQL 采用 `database/sql` 显式语句而非 `sqlc` 生成代码，原因是早期表结构仍会随二期 dbt/dlt 资产模型演进，避免反复生成；待资源模型稳定后在二期评估引入 sqlc。
+- **Toolbox 与 DuckDB 边界**：实测 Toolbox 1.21.0 源码树无 DuckDB source；一期本地 DuckDB/Parquet 资产查询由 Go 查询服务持有连接并执行参数绑定，Toolbox 最小样例改用其官方 SQLite source 验证参数绑定，二期改用 PostgreSQL 只读源复跑。
+- **DuckDB Go 绑定**：`go-duckdb/v2 v2.4.3` + `duckdb-go-bindings v0.1.21` 在 Linux amd64 容器（Go 1.25，CGO）下通过构建、单测、CDC 压测与崩溃恢复；Windows 本机 MinGW GCC 16 静态库 TLS 符号不兼容，未作为一期交付构建路径。
+- **go-workflows**：SQLite backend（v1.4.2）重启恢复样例通过；样例将 activity/workflow 锁超时设为 3s 以缩短演示等待，活动需按至少一次语义设计幂等。
