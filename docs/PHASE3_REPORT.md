@@ -1,6 +1,6 @@
 # 三期交付说明：可恢复的生产工作流
 
-> 范围：持久 DAG、调度/补跑/重试/取消、运行快照、崩溃幂等恢复、运行日志、受审 Control MCP/YAML、运维（升级/备份恢复/配额/脱敏/许可）。Windows 本机仅完成纯 Go 单测与类型/编译校验；Linux 全量测试与浏览器/MCP 复验由 Codex/用户执行。
+> 范围：持久 DAG、调度/补跑/重试/取消、运行快照、崩溃幂等恢复、运行日志、受审 Control MCP/YAML、运维（升级/备份恢复/配额/脱敏/许可）。Windows 本机仅完成纯 Go 单测与类型/编译校验。
 
 ## 1. 实现内容
 
@@ -13,10 +13,10 @@
   - `change_requests`：Agent/YAML 变更审核队列与 before/after、dry-run、校验记录。
 - `internal/workflow`：
   - `Manager` 以 SQLite 为权威状态，启动时扫描未完成运行：`cancel_requested` 直接收敛 canceled；running 节点回退 pending/queued 后幂等续跑。
-  - 并发上限信号量（`ADS_MAX_CONCURRENT_RUNS`，默认 2）；无持久实例时回退占位。
+  - go-workflows 活动并发上限（`ADS_MAX_CONCURRENT_RUNS`，默认 2）。
   - 节点类型：`sync`（dlt 同步，确定性 runKey 重放/复用）、`model`（dbt 构建，使用运行快照模型定义与确定性 runKey）、`ready`（资产版本就绪）、`check`（行数阈值）、`query`（只读 SQL，绑定 `:bizdate`）。
   - 质量失败/超时/异常节点标记 failed，下游标记 waiting 且不发布；成功节点在失败续跑时标记 reused。
-  - 手动/调度/按日补跑触发；默认幂等键包含 `trigger + bizDate + workflow revision`，重复触发同一业务日只生效一次，补昨天与今天互不覆盖。手动/失败续跑通过独立 retry 接口创建 `retryOf` 新运行，沿用原定义与输入快照。
+  - 手动/调度/按日补跑触发；默认幂等键按工作空间、工作流和业务日去重，重复触发同一业务日只生效一次，补昨天与今天互不覆盖。手动/失败续跑通过独立 retry 接口创建 `retryOf` 新运行，沿用原定义与输入快照。
   - 取消：`POST /runs/{id}/cancel` 写取消标记并 cancel 活动 context，`internal/runner.Run` 终止整个进程树（dbt/dlt 子进程）；运行/节点收敛为 canceled。
   - 调度：`robfig/cron/v3` 标准 5 段表达式 + `time.LoadLocation` 时区计算下次/当前分钟触发；每 10 秒评估并依赖 DB 幂等键去重。被启用工作流包含的模型跳过独立 cron 触发；独立 `triggerMode=cron` 模型按日幂等构建。
   - 运行快照：创建运行固定定义 JSON + 当前资产版本映射 + 模型/SyncJob 快照，执行期间修改模型定义不影响本次运行；`model_builds` 增量目标状态恢复沿用二期逻辑。
@@ -33,7 +33,7 @@
   - `GET /change-requests`、`POST /change-requests`、`GET /change-requests/{id}`、`POST .../approve|reject`。
   - `GET /yaml`、`POST /yaml/validate`、`POST /yaml/apply`（支持 `review:true` 转待审）。
 - Control MCP `/control-mcp/{wsSlug}`：
-  - 仅接受工作空间 API Key（`ads_ctl_`）/管理员令牌/本地开放模式；业务 Endpoint Token 不能访问，管理/审批接口要求管理权限 scope，业务 MCP 端点不接受 API Key。
+  - 仅接受工作空间 API Key（`ads_ctl_`）/管理员令牌；业务 Endpoint Token 不能访问，管理/审批接口要求管理权限 scope，业务 MCP 端点不接受 API Key。
   - 工具：`get_workspace_context`、`get_guide`、`list_connections`、`discover_catalog`、`describe_table`、`sample_rows`、`validate_workflow`、`dry_run_workflow`、`upsert_workflow_draft`、`validate_model`、`upsert_model_draft`、`upsert_tool_draft`、`submit_change_request`、`get_change_diff`、`list_change_requests`、`list_audit_events`、`list_runs`、`get_run`。
   - 不暴露 approve/publish 工具；Agent 草稿只进入 pending 队列，必须人工审核批准并做 revision 校验后才应用。所有调用写审计。
 - 管理隔离：`principal.Scopes` 从 API Key 读取；工作流/变更审批/应用等管理接口校验 `write/admin/manage` scope；业务端点 token 与工作空间 API Key 分表校验。
@@ -78,14 +78,18 @@ ADS_DATA_DIR=/data ADS_ADDR=:8080 ADS_MAX_CONCURRENT_RUNS=2 ADS_RUN_HISTORY_LIMI
 - `go test ./internal/wfspec ./internal/store -count=1`：通过（含 `phase3_test.go`：工作流 CRUD/revision 冲突、幂等运行、步骤/日志、cancel 标记与恢复、变更申请 roundtrip、runKey 发布幂等查找、ads.io/v1 YAML 校验）。
 - `go build ./internal/...`：通过（全部内部包类型检查/编译；DuckDB 依赖未链接为可执行）。
 - `go vet ./internal/api ./internal/wfspec ./internal/store ./internal/workflow`：通过。
-- Windows 本机 `go test ./internal/api` 在链接阶段因 DuckDB 静态绑定 MinGW 已知限制失败（一期已知），未执行 API 集成测试；新增 `internal/api/phase3_test.go` 覆盖查询型工作流运行/幂等/补跑、YAML validate/apply、Control MCP 草稿待审+人工批准、草稿令牌不可审批、Endpoint Token 隔离与审计，待 Linux 执行。
+- Windows 本机 `go test ./internal/api` 在链接阶段因 DuckDB 静态绑定 MinGW 已知限制失败（一期已知），未执行 API 集成测试；新增 `internal/api/phase3_test.go` 覆盖查询型工作流运行/幂等/补跑、YAML validate/apply、Control MCP 草稿待审+人工批准、草稿令牌不可审批、Endpoint Token 隔离与审计，Linux 结果见下文。
 - `cd web && pnpm build`：通过（tsc + Vite 构建）；`node --test tests/tool-sql.test.mjs`：4 项通过。
 - 说明：go.mod 新增直接依赖 `github.com/cschleiden/go-workflows v1.4.2`（含 SQLite backend 间接依赖）、`github.com/robfig/cron/v3 v3.0.1`、`gopkg.in/yaml.v3 v3.0.1`；`go mod tidy` 因间接依赖测试包 `lib/pq` 未缓存未重排，但 `go build`/`go vet` 已验证编译闭包。
 
-## 4. 未测项 / 交 Linux 复验
+## 4. Codex 独立复验 · 2026-12-23
 
-- `go test ./... -count=1`（含 `internal/api/phase3_test.go`）。
-- 真实 dbt/dlt 子进程链路下：运行中 kill -9 进程后重启恢复（落盘后发布前、发布后位点确认前），确认无漏单/无重复发布；取消后确认 dbt/dlt 子进程树退出。
-- 调度器按分钟触发真实等待验证；独立模型 cron 在“被工作流托管时跳过”的实测。
-- 浏览器端 FlowPage/OpsPage/LogsPage/AgentControlPage/YamlPage 与 SSE 断线续看、变更审批队列完整走查。
-- 备份/恢复脚本在容器/宿主机上的实际执行与容器升级复测。
+三期核心功能通过。基线为 84ba607，复验中补齐同步确认事务、SSE 重连及工作台刷新。独立 Linux 测试容器使用二期依赖镜像、新编译的 Go 程序与前端构建产物，未覆盖从零拉取所有依赖。
+
+- Linux 下 go test -count=1 ./...、前端 pnpm build 和四项模板测试通过。Chrome 从工作台进入 DAG 并试跑，调度、实例、日志、Control MCP 和 YAML 页面可打开。YAML 校验、应用、令牌隔离和草稿审批通过 API 与真实 MCP 客户端测试。
+- 同一业务日默认复用运行。实际 cron 触发一次。失败续跑节点依次为 reused、failed、waiting，取消 dbt 后无残留子进程。SSE 断点 1 从 2 续收，服务重启后过大的游标可恢复。内存窗口最多 1000 条，长期日志从 SQLite 读取。
+- dbt 运行中强制停止后重启，前序节点未重跑。独立测试构建在 dlt 暂存完成后、发布完成但位点未确认时分别退出。恢复后两行订单仅有一个资产版本，位点已确认。追加一行后同步与模型 DAG 得到 175。
+- 补跑目录为 ADS_DATA_DIR/backfills/首次运行ID，保留独立控制库及产物。使用 dbt 变量 bizdate，补跑结果为 2026-12-22，正式资产仍为 2026-12-23。源端不会自动回到过去，历史取数须由输入数据或模型支持。独立副本占用额外磁盘，需按保留策略清理。
+- 停机执行 scripts/backup.sh，再用 scripts/restore.sh 恢复到空卷，启动后读回 7 条运行记录。早期文件导入、查询、MCP 发布回滚、撤销令牌、重启和跨空间回归通过。
+
+本轮不含容量承诺。压力测试、亿行底表和长时间稳定性统一留在最终专项。

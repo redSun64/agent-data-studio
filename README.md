@@ -1,6 +1,6 @@
 # Agent Data Studio
 
-一期已验收，二期已实现并完成核心流程复验。三期（可恢复的生产工作流：持久 DAG、调度/补跑/重试/取消、运行快照、崩溃幂等恢复、日志、受审 Control MCP/YAML、运维）已实现，见 [三期交付说明](docs/PHASE3_REPORT.md) 与 [开发验收方案](docs/DEVELOPMENT.md#三期--可恢复的生产工作流)；Linux 全量测试与验收待复测。
+一期已验收，二期已实现并完成核心流程复验。三期（可恢复的生产工作流：持久 DAG、调度/补跑/重试/取消、运行快照、崩溃幂等恢复、日志、受审 Control MCP/YAML、运维）已实现，见 [三期交付说明](docs/PHASE3_REPORT.md) 与 [开发验收方案](docs/DEVELOPMENT.md#三期--可恢复的生产工作流)；Linux 测试和核心流程复验通过，性能专项另列。
 
 面向 FDE（驻场部署工程师）与内部数据开发的轻量级、可扩展、Agent-First 一体化数据工作台。
 

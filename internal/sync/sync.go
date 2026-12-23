@@ -176,6 +176,9 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	if err := os.MkdirAll(jobRoot, 0o755); err != nil {
 		return RunOutcome{}, err
 	}
+	if reuse && batch.Status == "confirmed" {
+		return r.publishStaged(ctx, job, conn, batch, runKey, jobRoot, true)
+	}
 	if err := r.Store.UpdateSyncJobRuntime(ctx, wsID, job.ID, "running", model.NowISO(), "", "", ""); err != nil {
 		return RunOutcome{}, err
 	}
@@ -500,8 +503,9 @@ func (r *Runner) publishStaged(ctx context.Context, job model.SyncJob, conn mode
 			batch.Error = ""
 			batch.AssetVersionID = existingVer.ID
 			batch.RowCount = existingVer.RowCount
-			batch, _ = r.Store.UpsertSyncBatch(ctx, batch)
-			_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, "success", model.NowISO(), "", watermark, existing.ID)
+			if err := r.Store.ConfirmSyncBatch(ctx, batch, watermark, existing.ID); err != nil {
+				return RunOutcome{}, err
+			}
 			job, _ = r.Store.GetSyncJob(ctx, job.WorkspaceID, job.ID)
 			return RunOutcome{Job: job, Batch: batch, Asset: &existing, Version: &existingVer, Reused: true}, nil
 		}
@@ -657,8 +661,9 @@ func (r *Runner) publishStaged(ctx context.Context, job model.SyncJob, conn mode
 	batch.Error = ""
 	batch.AssetVersionID = savedVersion.ID
 	batch.RowCount = totalRows
-	batch, _ = r.Store.UpsertSyncBatch(ctx, batch)
-	_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, "success", model.NowISO(), "", watermark, savedAsset.ID)
+	if err := r.Store.ConfirmSyncBatch(ctx, batch, watermark, savedAsset.ID); err != nil {
+		return RunOutcome{}, err
+	}
 	job, _ = r.Store.GetSyncJob(ctx, job.WorkspaceID, job.ID)
 	return RunOutcome{Job: job, Batch: batch, Asset: &savedAsset, Version: &savedVersion, Reused: reused}, nil
 }

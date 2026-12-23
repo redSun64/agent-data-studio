@@ -61,6 +61,27 @@ func TestPhase2StoreRoundTrip(t *testing.T) {
 		t.Fatalf("reload batch: %+v %v", reloaded, err)
 	}
 
+	// A failed checkpoint write must also undo the confirmed flag.
+	if _, err = st.DB().ExecContext(ctx, `CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF confirmed_watermark ON sync_jobs BEGIN SELECT RAISE(ABORT, 'fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	batch.AssetVersionID = "version-test"
+	if err = st.ConfirmSyncBatch(ctx, batch, "2026-12-22", "asset-test"); err == nil {
+		t.Fatal("expected checkpoint failure")
+	}
+	if got, err := st.GetSyncBatchByRunKey(ctx, job.ID, batch.RunKey); err != nil || got.Status != "staged" || got.AssetVersionID != "" {
+		t.Fatalf("partial confirmation: %+v %v", got, err)
+	}
+	if _, err = st.DB().ExecContext(ctx, "DROP TRIGGER fail_checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.ConfirmSyncBatch(ctx, batch, "2026-12-22", "asset-test"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetSyncJob(ctx, ws.ID, job.ID); err != nil || got.ConfirmedWatermark != "2026-12-22" {
+		t.Fatalf("checkpoint: %+v %v", got, err)
+	}
+
 	asset, err := st.CreateAssetWithVersion(ctx, model.Asset{
 		WorkspaceID: ws.ID, Name: "raw_orders", Schema: "main", Origin: "pipeline", SourceJobID: job.ID,
 	}, model.AssetVersion{

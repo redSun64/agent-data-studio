@@ -237,3 +237,29 @@ func (s *Store) ListAssetsByOrigin(ctx context.Context, wsID, origin string) ([]
 	}
 	return out, nil
 }
+
+// ConfirmSyncBatch makes confirmation and its corresponding checkpoint
+// indivisible. Publication has already committed and is reusable by run key.
+func (s *Store) ConfirmSyncBatch(ctx context.Context, b model.SyncBatch, watermark, asset string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := model.NowISO()
+	res, err := tx.ExecContext(ctx, `UPDATE sync_batches SET status='confirmed',error='',asset_version_id=?,row_count=?,updated_at=? WHERE workspace_id=? AND job_id=? AND run_key=?`, b.AssetVersionID, b.RowCount, now, b.WorkspaceID, b.JobID, b.RunKey)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	res, err = tx.ExecContext(ctx, `UPDATE sync_jobs SET status='success',last_error='',last_run_at=?,updated_at=?,current_asset_id=?,confirmed_watermark=CASE WHEN ?<>'' AND confirmed_watermark=? THEN ? ELSE confirmed_watermark END WHERE workspace_id=? AND id=?`, now, now, asset, watermark, b.WatermarkStart, watermark, b.WorkspaceID, b.JobID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}

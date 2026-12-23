@@ -44,8 +44,9 @@ func (h *Hub) Publish(workspaceID, typ string, data any) {
 		select {
 		case ch <- ev:
 		default:
-			// Slow consumers are dropped from this event; SSE reconnects and
-			// replays missed events from the durable history ring.
+			// Disconnect a slow subscriber so EventSource replays the gap.
+			delete(h.subs[workspaceID], ch)
+			close(ch)
 		}
 	}
 }
@@ -111,6 +112,11 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, workspaceID strin
 		lastID, _ = strconv.ParseUint(v, 10, 64)
 	}
 	ch := h.Subscribe(workspaceID)
+	h.mu.Lock()
+	if lastID > h.nextID {
+		lastID = 0
+	}
+	h.mu.Unlock()
 	defer h.Unsubscribe(workspaceID, ch)
 	fmt.Fprintf(w, "event: ready\ndata: {\"type\":\"ready\",\"data\":{\"workspaceId\":%q}}\n\n", workspaceID)
 	flusher.Flush()
@@ -125,7 +131,10 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, workspaceID strin
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-ch:
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
 			if ev.ID > 0 && ev.ID <= lastID {
 				continue
 			}

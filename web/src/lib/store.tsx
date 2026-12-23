@@ -1576,7 +1576,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     const connect = () => {
       if (closed) return;
       es = new EventSource(eventsUrl(activeWsId));
-      for (const eventName of ["run", "workflow", "change_request", "model", "sync", "tool", "audit"]) {
+      for (const eventName of ["ready", "run", "run_log", "workflow", "change_request", "model", "sync", "tool", "audit"]) {
         es.addEventListener(eventName, scheduleRefresh);
       }
       es.onerror = () => {
