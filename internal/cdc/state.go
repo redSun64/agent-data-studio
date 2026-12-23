@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	duckdb "github.com/marcboeker/go-duckdb/v2"
@@ -154,9 +155,52 @@ type StateDB struct {
 	db   *sql.DB
 	conn *sql.Conn
 	spec TableSpec
+
+	// Low-overhead cumulative timings used by the benchmark report.
+	stageNs       atomic.Int64
+	affectedNs    atomic.Int64
+	mergeNs       atomic.Int64
+	commitNs      atomic.Int64
+	applyBatches  atomic.Int64
+	exportCopyNs  atomic.Int64
+	exportWalkNs  atomic.Int64
+	exportCountNs atomic.Int64
+	exportCalls   atomic.Int64
 }
 
-func OpenStateDB(ctx context.Context, path string, spec TableSpec) (*StateDB, error) {
+type TimingSnapshot struct {
+	ApplyBatches     int64   `json:"applyBatches"`
+	StageAvgMs       float64 `json:"stageAvgMs"`
+	AffectedAvgMs    float64 `json:"affectedAvgMs"`
+	MergeAvgMs       float64 `json:"mergeAvgMs"`
+	CommitAvgMs      float64 `json:"commitAvgMs"`
+	ExportCalls      int64   `json:"exportCalls"`
+	ExportCopyAvgMs  float64 `json:"exportCopyAvgMs"`
+	ExportWalkAvgMs  float64 `json:"exportWalkAvgMs"`
+	ExportCountAvgMs float64 `json:"exportCountAvgMs"`
+}
+
+func msAvg(total, count int64) float64 {
+	if count == 0 {
+		return 0
+	}
+	return roundMs(float64(total) / float64(count) / 1e6)
+}
+
+func roundMs(v float64) float64 { return float64(int64(v*1000+0.5)) / 1000 }
+
+func (s *StateDB) Timing() TimingSnapshot {
+	n := s.applyBatches.Load()
+	en := s.exportCalls.Load()
+	return TimingSnapshot{
+		ApplyBatches: n, StageAvgMs: msAvg(s.stageNs.Load(), n), AffectedAvgMs: msAvg(s.affectedNs.Load(), n),
+		MergeAvgMs: msAvg(s.mergeNs.Load(), n), CommitAvgMs: msAvg(s.commitNs.Load(), n),
+		ExportCalls: en, ExportCopyAvgMs: msAvg(s.exportCopyNs.Load(), en),
+		ExportWalkAvgMs: msAvg(s.exportWalkNs.Load(), en), ExportCountAvgMs: msAvg(s.exportCountNs.Load(), en),
+	}
+}
+
+func OpenStateDB(ctx context.Context, path string, spec TableSpec, threads int) (*StateDB, error) {
 	if err := ValidateSpec(spec); err != nil {
 		return nil, err
 	}
@@ -174,6 +218,12 @@ func OpenStateDB(ctx context.Context, path string, spec TableSpec) (*StateDB, er
 		return nil, err
 	}
 	s := &StateDB{db: db, conn: conn, spec: spec}
+	if threads > 0 {
+		if _, err := s.conn.ExecContext(ctx, fmt.Sprintf(`SET threads = %d`, threads)); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("set state threads: %w", err)
+		}
+	}
 	if err := s.ensureSchema(ctx); err != nil {
 		s.Close()
 		return nil, err
@@ -229,11 +279,20 @@ func (s *StateDB) ensureSchema(ctx context.Context) error {
 			applied_seq BIGINT,
 			published_seq BIGINT
 		)`,
+		`CREATE TABLE IF NOT EXISTS ads_dirty (
+			pk BIGINT PRIMARY KEY,
+			seq BIGINT
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.conn.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("init state schema: %w", err)
 		}
+	}
+	// Keep frequent small CDC commits from triggering full-database checkpoints;
+	// WAL frames remain durable and are replayed on crash recovery.
+	if _, err := s.conn.ExecContext(ctx, `SET checkpoint_threshold = '1GB'`); err != nil {
+		return fmt.Errorf("set checkpoint_threshold: %w", err)
 	}
 	return nil
 }
@@ -402,9 +461,12 @@ func (s *StateDB) ApplyBatch(ctx context.Context, b *Batch) (affected []string, 
 		return nil, true, nil
 	}
 	stage := foldEvents(s.spec, b.Events)
+	tStage := time.Now()
 	if err := s.appendStage(ctx, stage); err != nil {
 		return nil, false, err
 	}
+	s.stageNs.Add(time.Since(tStage).Nanoseconds())
+	tAffected := time.Now()
 	part := s.spec.Partition
 	// Collect old partition values for touched keys plus new values from stage.
 	oldRows, err := s.conn.QueryContext(ctx, `SELECT DISTINCT t.`+qident(part)+` AS region FROM ads_state t JOIN ads_stage s ON t.`+qident(s.spec.Key)+` = s._pk WHERE t.`+qident(part)+` IS NOT NULL`)
@@ -439,6 +501,7 @@ func (s *StateDB) ApplyBatch(ctx context.Context, b *Batch) (affected []string, 
 		affected = append(affected, r)
 	}
 	sort.Strings(affected)
+	s.affectedNs.Add(time.Since(tAffected).Nanoseconds())
 
 	// MERGE INTO set-based upsert. Stale events (seq <= target._last_seq) do
 	// not match and therefore cannot resurrect tombstones or overwrite newer state.
@@ -469,8 +532,20 @@ func (s *StateDB) ApplyBatch(ctx context.Context, b *Batch) (affected []string, 
 		_, _ = s.conn.ExecContext(context.Background(), `ROLLBACK`)
 		return nil, false, e
 	}
+	tMerge := time.Now()
 	if _, err := s.conn.ExecContext(ctx, mergeSQL); err != nil {
 		return rollback(fmt.Errorf("merge: %w", err))
+	}
+	s.mergeNs.Add(time.Since(tMerge).Nanoseconds())
+	tCommit := time.Now()
+	// Track last changed sequence per key so delta publication can export only
+	// rows changed since the last published applied position (crash-safe: this
+	// shares the same DuckDB transaction as the state merge and batch key).
+	dirtySQL := `MERGE INTO ads_dirty AS d USING (SELECT _pk, MAX(_seq) AS seq FROM ads_stage GROUP BY _pk) AS s ON d.pk = s._pk
+		WHEN MATCHED AND s.seq > d.seq THEN UPDATE SET seq = s.seq
+		WHEN NOT MATCHED THEN INSERT (pk, seq) VALUES (s._pk, s.seq)`
+	if _, err := s.conn.ExecContext(ctx, dirtySQL); err != nil {
+		return rollback(fmt.Errorf("update dirty keys: %w", err))
 	}
 	if _, err := s.conn.ExecContext(ctx, `INSERT INTO ads_cdc_batches(batch_key, stream, start_seq, end_seq, affected_partitions, applied_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		b.BatchKey, b.Stream, b.StartSeq, b.EndSeq, string(affectedJSON), now); err != nil {
@@ -488,10 +563,12 @@ func (s *StateDB) ApplyBatch(ctx context.Context, b *Batch) (affected []string, 
 	if _, err := s.conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return rollback(fmt.Errorf("commit: %w", err))
 	}
+	s.commitNs.Add(time.Since(tCommit).Nanoseconds())
+	s.applyBatches.Add(1)
 	return affected, false, nil
 }
 
-func streamOf(b *Batch) string { return b.Stream }
+func streamOf(b *Batch) string                { return b.Stream }
 func (s *StateDB) specStream(b *Batch) string { return b.Stream }
 
 func (s *StateDB) PendingAffected(ctx context.Context, publishedAppliedSeq int64) ([]string, error) {
@@ -555,6 +632,7 @@ func (s *StateDB) Reset(ctx context.Context) error {
 		`DELETE FROM ads_stage`,
 		`DELETE FROM ads_cdc_batches`,
 		`DELETE FROM ads_cdc_positions`,
+		`DELETE FROM ads_dirty`,
 	}
 	for _, q := range stmts {
 		if _, err := s.conn.ExecContext(ctx, q); err != nil {
@@ -656,11 +734,12 @@ type ExportedPartition struct {
 // table once per partition.
 func (s *StateDB) ExportPartitioned(ctx context.Context, targetDir string, affected []string, allRegions bool) (map[string]ExportedPartition, error) {
 	_ = os.RemoveAll(targetDir)
-	cols := make([]string, 0, 1+len(s.spec.Columns))
+	cols := make([]string, 0, 3+len(s.spec.Columns))
 	cols = append(cols, qident(s.spec.Key))
 	for _, c := range s.spec.Columns {
 		cols = append(cols, qident(c.Name))
 	}
+	cols = append(cols, qident("_deleted"), qident("_last_seq")+" AS "+qident("_seq"))
 	where := " WHERE NOT _deleted"
 	if !allRegions {
 		if len(affected) == 0 {
@@ -676,9 +755,16 @@ func (s *StateDB) ExportPartitioned(ctx context.Context, targetDir string, affec
 		where += " AND " + qident(s.spec.Partition) + " IN (" + in.String() + ")"
 	}
 	copySQL := `COPY (SELECT ` + strings.Join(cols, ", ") + ` FROM ads_state` + where + `) TO ` + qstr(targetDir) + ` (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (` + qident(s.spec.Partition) + `))`
+	tCopy := time.Now()
 	if _, err := s.conn.ExecContext(ctx, copySQL); err != nil {
 		return nil, fmt.Errorf("partitioned copy: %w", err)
 	}
+	s.exportCopyNs.Add(time.Since(tCopy).Nanoseconds())
+	tWalk := time.Now()
+	defer func() {
+		s.exportWalkNs.Add(time.Since(tWalk).Nanoseconds())
+		s.exportCalls.Add(1)
+	}()
 	out := map[string]ExportedPartition{}
 	prefix := s.spec.Partition + "="
 	err := filepath.WalkDir(targetDir, func(path string, d fs.DirEntry, err error) error {
@@ -709,36 +795,21 @@ func (s *StateDB) ExportPartitioned(ctx context.Context, targetDir string, affec
 	if err != nil {
 		return nil, err
 	}
-	// Row counts in one grouped scan of affected partitions.
-	countSQL := `SELECT ` + qident(s.spec.Partition) + ` AS region, COUNT(*) AS cnt FROM ads_state` + where + ` GROUP BY ` + qident(s.spec.Partition)
-	rows, err := s.conn.QueryContext(ctx, countSQL)
-	if err != nil {
-		return nil, err
-	}
-	counts := map[string]int64{}
-	for rows.Next() {
-		var region sql.NullString
-		var cnt int64
-		if err := rows.Scan(&region, &cnt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if region.Valid {
-			counts[region.String] = cnt
-		}
-	}
-	rows.Close()
-	// Ensure affected partitions that became empty still have a schema-bearing Parquet file.
+	// Row counts from exported Parquet metadata instead of rescanning the 10M-row state table.
+	tCount := time.Now()
 	for _, region := range affected {
 		ep := out[region]
 		ep.Region = region
-		ep.Rows = counts[region]
 		if len(ep.Files) == 0 {
-			if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			hiveDir := "region=__HIVE_DEFAULT_PARTITION__"
+			if region != "" {
+				hiveDir = "region=" + region
+			}
+			if err := os.MkdirAll(filepath.Join(targetDir, hiveDir), 0o755); err != nil {
 				return nil, err
 			}
-			rel := "empty-" + partitionFileName(region)
-			abs := filepath.Join(targetDir, rel)
+			rel := hiveDir + "/empty-" + partitionFileName(region)
+			abs := filepath.Join(targetDir, filepath.FromSlash(rel))
 			emptySQL := `COPY (SELECT ` + strings.Join(cols, ", ") + ` FROM ads_state WHERE FALSE) TO ` + qstr(abs) + ` (FORMAT PARQUET, COMPRESSION ZSTD)`
 			if _, err := s.conn.ExecContext(ctx, emptySQL); err != nil {
 				return nil, err
@@ -750,9 +821,109 @@ func (s *StateDB) ExportPartitioned(ctx context.Context, targetDir string, affec
 			ep.Files = []string{rel}
 			ep.SizeBytes = st.Size()
 		}
+		absPaths := make([]string, len(ep.Files))
+		for i, rel := range ep.Files {
+			absPaths[i] = filepath.Join(targetDir, rel)
+		}
+		var cnt int64
+		if err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM read_parquet(`+fileListLiteral(absPaths)+`)`).Scan(&cnt); err != nil {
+			return nil, fmt.Errorf("count exported parquet: %w", err)
+		}
+		ep.Rows = cnt
 		out[region] = ep
 	}
+	s.exportCountNs.Add(time.Since(tCount).Nanoseconds())
 	return out, nil
+}
+
+// ExportDeltaPartitioned writes only keys changed after the last published
+// applied position. Rows include tombstones and _seq, and are partitioned by
+// the current region; readers combine base + deltas by latest _seq per key.
+func (s *StateDB) ExportDeltaPartitioned(ctx context.Context, targetDir string, dirtyAfterSeq int64) (map[string]ExportedPartition, error) {
+	_ = os.RemoveAll(targetDir)
+	cols := make([]string, 0, 3+len(s.spec.Columns))
+	for _, c := range s.spec.Columns {
+		cols = append(cols, "s."+qident(c.Name))
+	}
+	selectCols := make([]string, 0, 2+len(cols))
+	selectCols = append(selectCols, "s."+qident(s.spec.Key))
+	selectCols = append(selectCols, cols...)
+	selectCols = append(selectCols, "s."+qident("_deleted"), "s."+qident("_last_seq")+" AS "+qident("_seq"))
+	copySQL := `COPY (SELECT ` + strings.Join(selectCols, ", ") + ` FROM ads_state s JOIN ads_dirty d ON s.` + qident(s.spec.Key) + ` = d.pk WHERE d.seq > ` + fmt.Sprint(dirtyAfterSeq) + `) TO ` + qstr(targetDir) + ` (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (` + qident(s.spec.Partition) + `))`
+	tCopy := time.Now()
+	if _, err := s.conn.ExecContext(ctx, copySQL); err != nil {
+		return nil, fmt.Errorf("delta partitioned copy: %w", err)
+	}
+	s.exportCopyNs.Add(time.Since(tCopy).Nanoseconds())
+	tWalk := time.Now()
+	defer func() {
+		s.exportWalkNs.Add(time.Since(tWalk).Nanoseconds())
+		s.exportCalls.Add(1)
+	}()
+	out := map[string]ExportedPartition{}
+	if _, err := os.Stat(targetDir); err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return nil, err
+	}
+	prefix := s.spec.Partition + "="
+	err := filepath.WalkDir(targetDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if !strings.HasSuffix(path, ".parquet") {
+			return nil
+		}
+		rel, _ := filepath.Rel(targetDir, path)
+		rel = filepath.ToSlash(rel)
+		folder := filepath.Base(filepath.Dir(rel))
+		region := strings.TrimPrefix(folder, prefix)
+		if decoded, err := url.PathUnescape(region); err == nil {
+			region = decoded
+		}
+		if region == "__HIVE_DEFAULT_PARTITION__" {
+			region = ""
+		}
+		st, err := d.Info()
+		if err != nil {
+			return err
+		}
+		ep := out[region]
+		ep.Region = region
+		ep.Files = append(ep.Files, rel)
+		ep.SizeBytes += st.Size()
+		out[region] = ep
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	tCount := time.Now()
+	for region, ep := range out {
+		absPaths := make([]string, len(ep.Files))
+		for i, rel := range ep.Files {
+			absPaths[i] = filepath.Join(targetDir, rel)
+		}
+		var cnt int64
+		if err := s.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM read_parquet(`+fileListLiteral(absPaths)+`)`).Scan(&cnt); err != nil {
+			return nil, fmt.Errorf("count delta parquet: %w", err)
+		}
+		ep.Rows = cnt
+		out[region] = ep
+	}
+	s.exportCountNs.Add(time.Since(tCount).Nanoseconds())
+	return out, nil
+}
+
+func fileListLiteral(paths []string) string {
+	// read_parquet accepts a SQL list literal; quoting each path avoids any
+	// ambiguity with file names containing commas or brackets.
+	quoted := make([]string, len(paths))
+	for i, p := range paths {
+		quoted[i] = qstr(filepath.ToSlash(p))
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // CreatePublishTable materializes only affected partitions once, then each
@@ -858,6 +1029,50 @@ func normalizeScanValue(v any) any {
 		return int64(x)
 	}
 	return v
+}
+
+type LiveAggregate struct {
+	Count     int64 `json:"count"`
+	SumAmount int64 `json:"sumAmount"`
+	SumKey    int64 `json:"sumKey"`
+}
+
+func toInt64Any(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case float64:
+		return int64(x)
+	case string:
+		var n int64
+		fmt.Sscan(x, &n)
+		return n
+	}
+	return 0
+}
+
+// LiveAggregate returns count plus integer sums used to verify that published
+// snapshots match the DuckDB state table.
+func (s *StateDB) LiveAggregate(ctx context.Context) (LiveAggregate, error) {
+	hasAmount := false
+	for _, c := range s.spec.Columns {
+		if c.Name == "amount" {
+			hasAmount = true
+		}
+	}
+	amtExpr := "0"
+	if hasAmount {
+		amtExpr = "COALESCE(SUM(CAST(" + qident("amount") + " AS HUGEINT)), 0)"
+	}
+	q := `SELECT COUNT(*), ` + amtExpr + `, COALESCE(SUM(CAST(` + qident(s.spec.Key) + ` AS HUGEINT)), 0) FROM ads_state WHERE NOT _deleted`
+	var cnt int64
+	var sumAmt, sumKey any
+	if err := s.conn.QueryRowContext(ctx, q).Scan(&cnt, &sumAmt, &sumKey); err != nil {
+		return LiveAggregate{}, err
+	}
+	return LiveAggregate{Count: cnt, SumAmount: toInt64Any(normalizeScanValue(sumAmt)), SumKey: toInt64Any(normalizeScanValue(sumKey))}, nil
 }
 
 func (s *StateDB) StateRowCount(ctx context.Context, liveOnly bool) (int64, error) {

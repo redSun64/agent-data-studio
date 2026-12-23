@@ -4,15 +4,61 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
+	"os"
+	"path/filepath"
 	"time"
+
 	_ "github.com/marcboeker/go-duckdb/v2"
 )
 
+func snapshotViewSQL(dir string, m *Manifest) []string {
+	base := m.BasePaths(dir)
+	deltas := m.DeltaPaths(dir)
+	key := m.Key
+	if key == "" {
+		key = "id"
+	}
+	qk := qident(key)
+	if len(deltas) == 0 {
+		return []string{
+			`CREATE VIEW ads_state AS SELECT * EXCLUDE (_seq, _deleted) FROM read_parquet(` + fileListLiteral(base) + `)`,
+		}
+	}
+	return []string{
+		`CREATE VIEW ads_delta_latest AS SELECT * EXCLUDE (_rn) FROM (
+			SELECT *, ROW_NUMBER() OVER (PARTITION BY ` + qk + ` ORDER BY _seq DESC, _deleted DESC) AS _rn
+			FROM read_parquet(` + fileListLiteral(deltas) + `, union_by_name = true)
+		) WHERE _rn = 1`,
+		`CREATE VIEW ads_state AS
+			SELECT b.* EXCLUDE (_seq, _deleted) FROM read_parquet(` + fileListLiteral(base) + `) b
+			LEFT JOIN (SELECT ` + qk + ` AS _ads_delta_key FROM ads_delta_latest) d
+				ON b.` + qk + ` = d._ads_delta_key
+			WHERE d._ads_delta_key IS NULL
+			UNION ALL BY NAME
+			SELECT * EXCLUDE (_seq, _deleted) FROM ads_delta_latest WHERE NOT _deleted`,
+	}
+}
+
+func createSnapshotViews(ctx context.Context, db *sql.DB, dir string, m *Manifest) error {
+	if m == nil || len(m.Partitions) == 0 {
+		return fmt.Errorf("empty snapshot")
+	}
+	if len(m.BasePaths(dir)) == 0 {
+		return fmt.Errorf("snapshot has no base files")
+	}
+	for _, stmt := range snapshotViewSQL(dir, m) {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // QuerySnapshot executes SQL against an immutable published snapshot. Each call
 // opens an isolated DuckDB instance so concurrent readers and the single writer
-// never compete for the same database file.
-func QuerySnapshot(ctx context.Context, dir string, m *Manifest, query string, args []any, maxRows int) ([]string, []map[string]any, error) {
+// never compete for the same database file. Base files plus incremental delta
+// files are combined into the logical ads_state view (latest _seq per key).
+func QuerySnapshot(ctx context.Context, dir string, m *Manifest, query string, args []any, maxRows int, threads ...int) ([]string, []map[string]any, error) {
 	if m == nil || len(m.Partitions) == 0 {
 		return nil, nil, fmt.Errorf("empty snapshot")
 	}
@@ -22,13 +68,12 @@ func QuerySnapshot(ctx context.Context, dir string, m *Manifest, query string, a
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	paths := m.Paths(dir)
-	quoted := make([]string, len(paths))
-	for i, p := range paths {
-		quoted[i] = qstr(p)
+	if len(threads) > 0 && threads[0] > 0 {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`SET threads = %d`, threads[0])); err != nil {
+			return nil, nil, err
+		}
 	}
-	view := `CREATE VIEW ads_state AS SELECT * FROM read_parquet([` + strings.Join(quoted, ", ") + `])`
-	if _, err := db.ExecContext(ctx, view); err != nil {
+	if err := createSnapshotViews(ctx, db, dir, m); err != nil {
 		return nil, nil, err
 	}
 	rows, err := db.QueryContext(ctx, query, args...)
@@ -81,20 +126,19 @@ func QueryMCPParam(ctx context.Context, dir string, m *Manifest, region string) 
 
 // QueryBuildRewrite simulates an independent downstream rebuild reading the
 // published snapshot and writing an output Parquet file.
-func QueryBuildRewrite(ctx context.Context, dir string, m *Manifest, target string) (time.Duration, error) {
+func QueryBuildRewrite(ctx context.Context, dir string, m *Manifest, target string, threads ...int) (time.Duration, error) {
 	start := time.Now()
 	db, err := sql.Open("duckdb", ":memory:")
 	if err != nil {
 		return 0, err
 	}
 	defer db.Close()
-	paths := m.Paths(dir)
-	quoted := make([]string, len(paths))
-	for i, p := range paths {
-		quoted[i] = qstr(p)
+	if len(threads) > 0 && threads[0] > 0 {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`SET threads = %d`, threads[0])); err != nil {
+			return 0, err
+		}
 	}
-	view := `CREATE VIEW ads_state AS SELECT * FROM read_parquet([` + strings.Join(quoted, ", ") + `])`
-	if _, err := db.ExecContext(ctx, view); err != nil {
+	if err := createSnapshotViews(ctx, db, dir, m); err != nil {
 		return time.Since(start), err
 	}
 	q := `COPY (SELECT region, COUNT(*) AS orders_cnt, SUM(amount) AS gmv FROM ads_state WHERE status = 'paid' GROUP BY region) TO ` + qstr(target) + ` (FORMAT PARQUET, COMPRESSION ZSTD)`
@@ -102,4 +146,22 @@ func QueryBuildRewrite(ctx context.Context, dir string, m *Manifest, target stri
 		return time.Since(start), err
 	}
 	return time.Since(start), nil
+}
+
+// CreateSnapshotDatabase materializes a standalone DuckDB database containing
+// views over an immutable published snapshot (used by the real dbt
+// concurrency harness).
+func CreateSnapshotDatabase(ctx context.Context, dataDir, dbPath string, m *Manifest) error {
+	absDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(dbPath)
+	db, err := sql.Open("duckdb", dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	return createSnapshotViews(ctx, db, absDir, m)
 }

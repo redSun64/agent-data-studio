@@ -21,14 +21,18 @@ const (
 )
 
 type WAL struct {
-	mu       sync.Mutex
-	dir      string
-	file     *os.File
-	segment  int
-	size     int64
+	mu              sync.Mutex
+	dir             string
+	file            *os.File
+	segment         int
+	size            int64
+	maxSegmentBytes int64
 }
 
-func OpenWAL(dir string) (*WAL, error) {
+func OpenWAL(dir string, maxSegmentBytes int64) (*WAL, error) {
+	if maxSegmentBytes <= 0 {
+		maxSegmentBytes = walSegmentMaxBytes
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -46,7 +50,7 @@ func OpenWAL(dir string) (*WAL, error) {
 		return nil, err
 	}
 	st, nilStat := f.Stat()
-	w := &WAL{dir: dir, file: f, segment: seg}
+	w := &WAL{dir: dir, file: f, segment: seg, maxSegmentBytes: maxSegmentBytes}
 	if nilStat == nil {
 		w.size = st.Size()
 	}
@@ -106,7 +110,7 @@ func (w *WAL) Append(b *Batch) (int64, error) {
 	if w.file == nil {
 		return 0, errors.New("wal closed")
 	}
-	if w.size > 0 && w.size+int64(len(payload))+frameHeaderBytes > walSegmentMaxBytes {
+	if w.size > 0 && w.size+int64(len(payload))+frameHeaderBytes > w.maxSegmentBytes {
 		if err := w.rotateLocked(); err != nil {
 			return 0, err
 		}
@@ -126,6 +130,23 @@ func (w *WAL) Append(b *Batch) (int64, error) {
 	}
 	w.size += int64(frameHeaderBytes + len(payload))
 	return off, nil
+}
+
+// SealWAL lets a paused producer release a full active segment once published.
+func (e *Engine) SealWAL() error {
+	w := e.wal
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.size == 0 {
+		return nil
+	}
+	return w.rotateLocked()
+}
+
+func (w *WAL) CurrentSegment() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.segment
 }
 
 func (w *WAL) rotateLocked() error {
@@ -148,17 +169,15 @@ func (w *WAL) rotateLocked() error {
 }
 
 type WALReadReport struct {
-	Batches         int   `json:"batches"`
-	Events          int   `json:"events"`
-	Segments        int   `json:"segments"`
-	TruncatedBytes  int64 `json:"truncatedBytes"`
-	MaxEndSeq       int64 `json:"maxEndSeq"`
+	Batches         int      `json:"batches"`
+	Events          int      `json:"events"`
+	Segments        int      `json:"segments"`
+	TruncatedBytes  int64    `json:"truncatedBytes"`
+	MaxEndSeq       int64    `json:"maxEndSeq"`
 	CorruptSegments []string `json:"corruptSegments,omitempty"`
 }
 
-// ReadWAL replays every complete frame, validating CRC32. An incomplete or
-// corrupt tail of the last segment is truncated (keeping the prefix) and
-// reported; corruption before the last segment refuses to skip a gap.
+// ReadWAL repairs only incomplete final writes. A complete corrupt frame or missing segment must halt replay.
 func ReadWAL(dir string) ([]Batch, WALReadReport, error) {
 	rep := WALReadReport{}
 	segments, err := listSegments(dir)
@@ -168,11 +187,18 @@ func ReadWAL(dir string) ([]Batch, WALReadReport, error) {
 	rep.Segments = len(segments)
 	var batches []Batch
 	for si, seg := range segments {
+		if si > 0 && segments[si-1].index+1 != seg.index {
+			return nil, rep, fmt.Errorf("missing WAL segment before %s", filepath.Base(seg.path))
+		}
 		f, err := os.OpenFile(seg.path, os.O_RDWR, 0o644)
 		if err != nil {
 			return nil, rep, err
 		}
-		st, _ := f.Stat()
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, rep, err
+		}
 		fileSize := st.Size()
 		var offset int64
 		lastGood := int64(0)
@@ -183,28 +209,36 @@ func ReadWAL(dir string) ([]Batch, WALReadReport, error) {
 			}
 			var header [frameHeaderBytes]byte
 			if _, err := f.ReadAt(header[:], offset); err != nil {
+				if err != io.EOF {
+					f.Close()
+					return nil, rep, err
+				}
 				truncated = true
 				break
 			}
 			length := int64(binary.LittleEndian.Uint32(header[0:4]))
 			wantCRC := binary.LittleEndian.Uint32(header[4:8])
-			if length <= 0 || length > 256<<20 || offset+frameHeaderBytes+length > fileSize {
+			if length <= 0 || length > 256<<20 {
+				f.Close()
+				return nil, rep, fmt.Errorf("invalid WAL length at %s:%d", seg.path, offset)
+			}
+			if offset+frameHeaderBytes+length > fileSize {
 				truncated = true
 				break
 			}
 			payload := make([]byte, length)
 			if _, err := f.ReadAt(payload, offset+frameHeaderBytes); err != nil {
-				truncated = true
-				break
+				f.Close()
+				return nil, rep, fmt.Errorf("corrupt WAL frame at %s:%d", seg.path, offset)
 			}
 			if crc32.ChecksumIEEE(payload) != wantCRC {
-				truncated = true
-				break
+				f.Close()
+				return nil, rep, fmt.Errorf("corrupt WAL frame at %s:%d", seg.path, offset)
 			}
 			var b Batch
 			if err := json.Unmarshal(payload, &b); err != nil {
-				truncated = true
-				break
+				f.Close()
+				return nil, rep, fmt.Errorf("corrupt WAL frame at %s:%d", seg.path, offset)
 			}
 			batches = append(batches, b)
 			rep.Batches++
@@ -232,6 +266,202 @@ func ReadWAL(dir string) ([]Batch, WALReadReport, error) {
 		f.Close()
 	}
 	return batches, rep, nil
+}
+
+// WALTailer incrementally follows appended frames across segment rotations
+// without re-reading the whole log. It treats an incomplete tail frame as
+// "not yet available" while the writer is mid-append.
+type WALTailer struct {
+	dir     string
+	seg     int
+	offset  int64
+	file    *os.File
+	fileSeg int
+}
+
+func NewWALTailer(dir string) *WALTailer { return &WALTailer{dir: dir} }
+
+func (t *WALTailer) Close() {
+	if t.file != nil {
+		_ = t.file.Close()
+		t.file = nil
+	}
+}
+
+func (t *WALTailer) advance() bool {
+	segs, err := listSegments(t.dir)
+	if err != nil {
+		return false
+	}
+	for _, s := range segs {
+		if s.index > t.fileSeg {
+			if t.file != nil {
+				_ = t.file.Close()
+				t.file = nil
+			}
+			t.seg = s.index
+			t.offset = 0
+			return true
+		}
+	}
+	return false
+}
+
+// Next returns the next complete frame, or (nil,false,nil) when caught up.
+func (t *WALTailer) Next() (*Batch, bool, error) {
+	for {
+		if t.file == nil {
+			segs, err := listSegments(t.dir)
+			if err != nil {
+				return nil, false, err
+			}
+			var pick *segmentInfo
+			for i := range segs {
+				if segs[i].index >= t.seg {
+					pick = &segs[i]
+					break
+				}
+			}
+			if pick == nil {
+				return nil, false, nil
+			}
+			if pick.index > t.seg {
+				t.seg = pick.index
+				t.offset = 0
+			}
+			f, err := os.Open(pick.path)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil, false, nil
+				}
+				return nil, false, err
+			}
+			t.file = f
+			t.fileSeg = pick.index
+		}
+		st, err := t.file.Stat()
+		if err != nil {
+			return nil, false, err
+		}
+		size := st.Size()
+		if t.offset == size {
+			if t.advance() {
+				continue
+			}
+			return nil, false, nil
+		}
+		if t.offset+frameHeaderBytes > size {
+			if t.advance() {
+				continue
+			}
+			return nil, false, nil
+		}
+		var header [frameHeaderBytes]byte
+		if _, err := t.file.ReadAt(header[:], t.offset); err != nil {
+			return nil, false, nil
+		}
+		length := int64(binary.LittleEndian.Uint32(header[0:4]))
+		wantCRC := binary.LittleEndian.Uint32(header[4:8])
+		if length <= 0 || length > 256<<20 {
+			return nil, false, fmt.Errorf("invalid WAL frame length %d at seg %d offset %d", length, t.fileSeg, t.offset)
+		}
+		if t.offset+frameHeaderBytes+length > size {
+			return nil, false, nil
+		}
+		payload := make([]byte, length)
+		if _, err := t.file.ReadAt(payload, t.offset+frameHeaderBytes); err != nil {
+			return nil, false, nil
+		}
+		if crc32.ChecksumIEEE(payload) != wantCRC {
+			return nil, false, fmt.Errorf("WAL CRC mismatch at seg %d offset %d", t.fileSeg, t.offset)
+		}
+		var b Batch
+		if err := json.Unmarshal(payload, &b); err != nil {
+			return nil, false, fmt.Errorf("WAL decode: %w", err)
+		}
+		t.offset += frameHeaderBytes + length
+		return &b, true, nil
+	}
+}
+
+// WALBytes returns total bytes of all WAL segments.
+func WALBytes(dir string) int64 {
+	segs, err := listSegments(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, s := range segs {
+		if st, err := os.Stat(s.path); err == nil {
+			total += st.Size()
+		}
+	}
+	return total
+}
+
+// PruneWAL removes closed segments whose every batch end sequence is at or
+// below publishedSeq. The active segment is never removed.
+func PruneWAL(dir string, activeSegment int, publishedSeq int64) (int64, error) {
+	segs, err := listSegments(dir)
+	if err != nil {
+		return 0, err
+	}
+	var removed int64
+	for _, seg := range segs {
+		if seg.index >= activeSegment {
+			continue
+		}
+		f, err := os.Open(seg.path)
+		if err != nil {
+			continue
+		}
+		maxSeq := int64(0)
+		valid := true
+		offset := int64(0)
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return removed, err
+		}
+		for {
+			if offset+frameHeaderBytes > st.Size() {
+				break
+			}
+			var hdr [frameHeaderBytes]byte
+			if _, err := f.ReadAt(hdr[:], offset); err != nil {
+				valid = false
+				break
+			}
+			ln := int64(binary.LittleEndian.Uint32(hdr[0:4]))
+			if ln <= 0 || offset+frameHeaderBytes+ln > st.Size() {
+				valid = false
+				break
+			}
+			payload := make([]byte, ln)
+			if _, err := f.ReadAt(payload, offset+frameHeaderBytes); err != nil {
+				valid = false
+				break
+			}
+			var b Batch
+			if err := json.Unmarshal(payload, &b); err != nil {
+				valid = false
+				break
+			}
+			if b.EndSeq > maxSeq {
+				maxSeq = b.EndSeq
+			}
+			offset += frameHeaderBytes + ln
+		}
+		_ = f.Close()
+		if !valid || maxSeq == 0 || maxSeq > publishedSeq {
+			continue
+		}
+		if info, err := os.Stat(seg.path); err == nil {
+			removed += info.Size()
+		}
+		_ = os.Remove(seg.path)
+	}
+	return removed, nil
 }
 
 // ValidateFrame is used by tests to inspect file structure indirectly.

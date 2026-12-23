@@ -16,12 +16,12 @@ import (
 )
 
 type Engine struct {
-	cfg   Config
-	wal   *WAL
-	meta  *Meta
-	state *StateDB
-	mu    sync.Mutex
-	leases map[int]int
+	cfg        Config
+	wal        *WAL
+	meta       *Meta
+	state      *StateDB
+	mu         sync.Mutex
+	leases     map[int]int
 	initialWAL WALReadReport
 }
 
@@ -51,6 +51,21 @@ func NewEngine(ctx context.Context, cfg Config) (*Engine, error) {
 	if cfg.PublishInterval <= 0 {
 		cfg.PublishInterval = 10 * time.Second
 	}
+	if cfg.CompactDeltaFiles <= 0 {
+		cfg.CompactDeltaFiles = 8 // publishes/delta files per partition before compaction
+	}
+	if cfg.CompactDeltaBytesRatio <= 0 {
+		cfg.CompactDeltaBytesRatio = 0.1
+	}
+	if cfg.WALSegmentMaxBytes <= 0 {
+		cfg.WALSegmentMaxBytes = 32 << 20
+	}
+	if cfg.Threads <= 0 {
+		cfg.Threads = 2
+	}
+	if cfg.CompactPartitionsPerPublish <= 0 {
+		cfg.CompactPartitionsPerPublish = 1
+	}
 	if err := ValidateSpec(cfg.Spec); err != nil {
 		return nil, err
 	}
@@ -65,7 +80,7 @@ func NewEngine(ctx context.Context, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	w, err := OpenWAL(walDir)
+	w, err := OpenWAL(walDir, cfg.WALSegmentMaxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +89,7 @@ func NewEngine(ctx context.Context, cfg Config) (*Engine, error) {
 		w.Close()
 		return nil, err
 	}
-	s, err := OpenStateDB(ctx, statePath, cfg.Spec)
+	s, err := OpenStateDB(ctx, statePath, cfg.Spec, cfg.Threads)
 	if err != nil {
 		w.Close()
 		m.Close()
@@ -151,12 +166,8 @@ func partitionFileName(region string) string {
 	return "part-" + hex.EncodeToString(h[:6]) + ".parquet"
 }
 
-// ProcessBatch persists a batch to WAL, applies it to DuckDB, advances the
-// persisted/applied positions and returns affected partitions.
-func (e *Engine) ProcessBatch(ctx context.Context, b *Batch) (applied bool, affected []string, err error) {
-	if b == nil || len(b.Events) == 0 {
-		return false, nil, nil
-	}
+// NormalizeBatch applies defaults and derives key/sequence bounds.
+func (e *Engine) NormalizeBatch(b *Batch) {
 	if b.Stream == "" {
 		b.Stream = e.cfg.Stream
 	}
@@ -178,25 +189,75 @@ func (e *Engine) ProcessBatch(ctx context.Context, b *Batch) (applied bool, affe
 	if b.CreatedAt.IsZero() {
 		b.CreatedAt = time.Now().UTC()
 	}
+}
+
+// PersistBatch appends the batch to the durable WAL and advances the persisted
+// position. It does not block on DuckDB merge or publication.
+func (e *Engine) PersistBatch(ctx context.Context, b *Batch) error {
+	if b == nil || len(b.Events) == 0 {
+		return nil
+	}
+	e.NormalizeBatch(b)
 	if _, err := e.wal.Append(b); err != nil {
-		return false, nil, fmt.Errorf("wal append: %w", err)
+		return fmt.Errorf("wal append: %w", err)
 	}
 	e.crash("after_log_persisted")
 	if err := e.meta.AdvancePersisted(ctx, b.Stream, b.EndSeq); err != nil {
-		return false, nil, err
+		return err
 	}
+	return nil
+}
+
+// ApplyPersistedBatch applies an already persisted batch to DuckDB and
+// advances the applied position. Duplicate batch keys are idempotent.
+func (e *Engine) ApplyPersistedBatch(ctx context.Context, b *Batch) (affected []string, applied bool, err error) {
+	if b == nil || len(b.Events) == 0 {
+		return nil, false, nil
+	}
+	e.NormalizeBatch(b)
 	affected, already, err := e.state.ApplyBatch(ctx, b)
 	if err != nil {
-		return false, nil, err
+		return nil, false, err
 	}
 	if err := e.meta.AdvanceApplied(ctx, b.Stream, b.EndSeq); err != nil {
-		return false, nil, err
+		return nil, false, err
 	}
 	if already {
-		return false, nil, nil
+		return nil, false, nil
 	}
 	e.crash("after_merge_committed")
-	return true, affected, nil
+	return affected, true, nil
+}
+
+// ProcessBatch persists and applies a batch in one call (unit tests, crash
+// scenarios and simple callers). The benchmark uses the decoupled methods.
+func (e *Engine) ProcessBatch(ctx context.Context, b *Batch) (applied bool, affected []string, err error) {
+	if b == nil || len(b.Events) == 0 {
+		return false, nil, nil
+	}
+	if err := e.PersistBatch(ctx, b); err != nil {
+		return false, nil, err
+	}
+	affected, applied, err = e.ApplyPersistedBatch(ctx, b)
+	return applied, affected, err
+}
+
+// WALBytes returns the current total WAL disk footprint.
+func (e *Engine) WALBytes() int64 {
+	walDir, _, _, _ := enginePaths(e.cfg.Dir)
+	return WALBytes(walDir)
+}
+
+// PruneWAL removes closed WAL segments whose batches are fully published.
+func (e *Engine) PruneWAL(publishedSeq int64) (int64, error) {
+	walDir, _, _, _ := enginePaths(e.cfg.Dir)
+	return PruneWAL(walDir, e.wal.CurrentSegment(), publishedSeq)
+}
+
+// NewTailer returns an incremental WAL reader for the apply worker.
+func (e *Engine) NewTailer() *WALTailer {
+	walDir, _, _, _ := enginePaths(e.cfg.Dir)
+	return NewWALTailer(walDir)
 }
 
 // Publish is a convenience wrapper that publishes new batches when ready.
@@ -228,6 +289,84 @@ func (e *Engine) publishWithApplied(ctx context.Context, applied int64) (Manifes
 	return m, changed, err
 }
 
+type compactCandidate struct {
+	region     string
+	deltas     int
+	deltaBytes int64
+}
+
+// shouldCompactGlobal decides whether to rewrite all partition bases. A
+// partition-level partial compaction is unsafe with cross-partition moves
+// because stale rows in non-compacted bases are only masked by retained deltas.
+func (e *Engine) shouldCompactGlobal(prev *Manifest) bool {
+	if prev == nil || e.cfg.FullPublish {
+		return true
+	}
+	for _, p := range prev.Partitions {
+		if len(p.Deltas) == 0 {
+			continue
+		}
+		if len(p.Deltas) >= e.cfg.CompactDeltaFiles {
+			return true
+		}
+		var deltaBytes, baseBytes int64
+		for _, rel := range p.DeltaPaths() {
+			if st, err := os.Stat(filepath.Join(e.cfg.Dir, rel)); err == nil {
+				deltaBytes += st.Size()
+			}
+		}
+		for _, rel := range p.BasePaths() {
+			if st, err := os.Stat(filepath.Join(e.cfg.Dir, rel)); err == nil {
+				baseBytes += st.Size()
+			}
+		}
+		if baseBytes > 0 && float64(deltaBytes) >= float64(baseBytes)*e.cfg.CompactDeltaBytesRatio {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) linkPrevPartition(pp PartitionFile, versionRelDir, verDir string) (PartitionFile, error) {
+	base := strings.TrimSuffix(partitionFileName(pp.Region), ".parquet")
+	hiveDir := "region=p0"
+	if pp.Region != "" {
+		hiveDir = "region=" + pp.Region
+	} else {
+		hiveDir = "region=__HIVE_DEFAULT_PARTITION__"
+	}
+	linkList := func(oldRels []string, prefix string) ([]string, error) {
+		out := make([]string, 0, len(oldRels))
+		for i, oldRel := range oldRels {
+			oldAbs := filepath.Join(e.cfg.Dir, oldRel)
+			// Preserve DuckDB hive partitioning in the linked file path so
+			// read_parquet can infer the region column without storing it twice.
+			if d := filepath.Base(filepath.Dir(oldRel)); strings.HasPrefix(d, "region=") {
+				hiveDir = d
+			}
+			newRel := filepath.ToSlash(filepath.Join(versionRelDir, prefix, hiveDir, fmt.Sprintf("%s-%d.parquet", base, i)))
+			newAbs := filepath.Join(e.cfg.Dir, filepath.FromSlash(newRel))
+			if err := os.MkdirAll(filepath.Dir(newAbs), 0o755); err != nil {
+				return nil, err
+			}
+			if err := linkOrCopy(oldAbs, newAbs); err != nil {
+				return nil, err
+			}
+			out = append(out, newRel)
+		}
+		return out, nil
+	}
+	baseFiles, err := linkList(pp.BasePaths(), "base")
+	if err != nil {
+		return PartitionFile{}, err
+	}
+	deltaFiles, err := linkList(pp.DeltaPaths(), "prevdelta")
+	if err != nil {
+		return PartitionFile{}, err
+	}
+	return PartitionFile{Region: pp.Region, Files: baseFiles, Deltas: deltaFiles, Rows: pp.Rows, SizeBytes: pp.SizeBytes, Rewritten: false}, nil
+}
+
 func (e *Engine) publishWithAppliedInternal(ctx context.Context, applied int64, forceAll bool) (Manifest, bool, []string, error) {
 	curVersion, err := e.meta.CurrentVersion(ctx)
 	if err != nil {
@@ -250,89 +389,84 @@ func (e *Engine) publishWithAppliedInternal(ctx context.Context, applied int64, 
 		}
 	}
 
-	var affected []string
-	if forceAll || prev == nil {
-		parts, err := e.state.DistinctPartitions(ctx, false)
-		if err != nil {
-			return Manifest{}, false, nil, err
-		}
-		affected = parts
-		if len(affected) == 0 {
-			// Keep one schema-bearing empty partition so readers can always open a Parquet file.
-			affected = []string{""}
-		}
-	} else {
-		affected, err = e.state.PendingAffected(ctx, prev.AppliedSeq)
-		if err != nil {
-			return Manifest{}, false, nil, err
-		}
-	}
-	affectedSet := map[string]bool{}
-	for _, r := range affected {
-		affectedSet[r] = true
-	}
 	newVersion := curVersion + 1
-	verDir := filepath.Join(e.cfg.Dir, "published", fmt.Sprintf("v%06d", newVersion))
+	verRel := fmt.Sprintf("published/v%06d", newVersion)
+	verDir := filepath.Join(e.cfg.Dir, filepath.FromSlash(verRel))
+	// An orphan version directory can remain after a crash before the SQLite
+	// pointer switch; rebuild it from scratch.
+	_ = os.RemoveAll(verDir)
 	if err := os.MkdirAll(verDir, 0o755); err != nil {
 		return Manifest{}, false, nil, err
 	}
-	exported := map[string]ExportedPartition{}
-	if len(affected) > 0 {
-		var exportErr error
-		exported, exportErr = e.state.ExportPartitioned(ctx, filepath.Join(verDir, "export"), affected, forceAll || prev == nil)
-		if exportErr != nil {
-			return Manifest{}, false, nil, exportErr
+	compactAll := forceAll || prev == nil || e.shouldCompactGlobal(prev)
+	var parts []PartitionFile
+	var affected []string
+	if compactAll {
+		var partsRegions []string
+		partsRegions, err = e.state.DistinctPartitions(ctx, false)
+		if err != nil {
+			return Manifest{}, false, nil, err
 		}
-	}
-
-	// Build partition list from previous manifest + newly affected partitions.
-	regionSet := map[string]bool{}
-	if prev != nil {
-		for _, p := range prev.Partitions {
-			regionSet[p.Region] = true
+		affected = partsRegions
+		if len(affected) == 0 {
+			affected = []string{""}
 		}
-	}
-	for _, r := range affected {
-		regionSet[r] = true
-	}
-	regions := make([]string, 0, len(regionSet))
-	for r := range regionSet {
-		regions = append(regions, r)
-	}
-	sort.Strings(regions)
-
-	versionRelDir := fmt.Sprintf("published/v%06d", newVersion)
-	parts := make([]PartitionFile, 0, len(regions))
-	for _, region := range regions {
-		if affectedSet[region] && len(affected) > 0 {
+		exported, err := e.state.ExportPartitioned(ctx, filepath.Join(verDir, "export"), affected, true)
+		if err != nil {
+			return Manifest{}, false, nil, err
+		}
+		sort.Strings(affected)
+		parts = make([]PartitionFile, 0, len(affected))
+		for _, region := range affected {
 			ep := exported[region]
 			files := make([]string, 0, len(ep.Files))
 			for _, rel := range ep.Files {
-				files = append(files, filepath.ToSlash(filepath.Join(versionRelDir, "export", rel)))
+				files = append(files, filepath.ToSlash(filepath.Join(verRel, "export", rel)))
 			}
 			parts = append(parts, PartitionFile{Region: region, Files: files, Rows: ep.Rows, SizeBytes: ep.SizeBytes, Rewritten: true})
-		} else if prev != nil {
-			pp, ok := prev.Partition(region)
-			if !ok {
-				continue
-			}
-			oldFiles := pp.RelPaths()
-			newFiles := make([]string, 0, len(oldFiles))
-			base := strings.TrimSuffix(partitionFileName(region), ".parquet")
-			for i, oldRel := range oldFiles {
-				oldAbs := filepath.Join(e.cfg.Dir, oldRel)
-				newRel := filepath.ToSlash(filepath.Join(versionRelDir, fmt.Sprintf("%s-%d.parquet", base, i)))
-				newAbs := filepath.Join(e.cfg.Dir, newRel)
-				if err := linkOrCopy(oldAbs, newAbs); err != nil {
-					return Manifest{}, false, nil, fmt.Errorf("link partition %q: %w", region, err)
-				}
-				newFiles = append(newFiles, newRel)
-			}
-			parts = append(parts, PartitionFile{Region: region, Files: newFiles, Rows: pp.Rows, SizeBytes: pp.SizeBytes, Rewritten: false})
 		}
+	} else {
+		// Link previous base/delta files into the new version directory, then
+		// append only rows changed after prev.AppliedSeq as compact delta files.
+		parts = make([]PartitionFile, 0, len(prev.Partitions))
+		partIdx := map[string]int{}
+		for _, pp := range prev.Partitions {
+			linked, err := e.linkPrevPartition(pp, verRel, verDir)
+			if err != nil {
+				return Manifest{}, false, nil, fmt.Errorf("link partition %q: %w", pp.Region, err)
+			}
+			partIdx[linked.Region] = len(parts)
+			parts = append(parts, linked)
+		}
+		deltaDir := filepath.Join(verDir, "delta-export")
+		exported, err := e.state.ExportDeltaPartitioned(ctx, deltaDir, prev.AppliedSeq)
+		if err != nil {
+			return Manifest{}, false, nil, err
+		}
+		for region, ep := range exported {
+			idx, ok := partIdx[region]
+			if !ok {
+				idx = len(parts)
+				partIdx[region] = idx
+				parts = append(parts, PartitionFile{Region: region})
+			}
+			p := &parts[idx]
+			for _, rel := range ep.Files {
+				p.Deltas = append(p.Deltas, filepath.ToSlash(filepath.Join(verRel, "delta-export", rel)))
+			}
+			p.SizeBytes += ep.SizeBytes
+			p.Rewritten = true
+			if len(p.Files) == 0 {
+				p.Rows = ep.Rows
+			}
+			affected = append(affected, region)
+		}
+		sort.Strings(affected)
+		sort.Slice(parts, func(i, j int) bool { return parts[i].Region < parts[j].Region })
 	}
 	manifest := Manifest{
 		Version: newVersion, AppliedSeq: applied, PublishedSeq: applied,
+		Key: e.cfg.Spec.Key, Partition: e.cfg.Spec.Partition,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Partitions: parts,
 	}
 	if err := verifyManifest(e.cfg.Dir, &manifest); err != nil {
@@ -407,9 +541,6 @@ func verifyManifest(dir string, m *Manifest) error {
 	}
 	for _, p := range m.Partitions {
 		rels := p.RelPaths()
-		if len(rels) == 0 {
-			continue
-		}
 		var sum int64
 		for _, rel := range rels {
 			st, err := os.Stat(filepath.Join(dir, rel))
@@ -418,22 +549,11 @@ func verifyManifest(dir string, m *Manifest) error {
 			}
 			sum += st.Size()
 		}
-		if len(rels) == 1 && len(p.Files) == 0 {
-			sum = mustStatSize(filepath.Join(dir, rels[0]))
-		}
 		if sum != p.SizeBytes {
 			return fmt.Errorf("manifest size mismatch for partition %s: got %d want %d", p.Region, sum, p.SizeBytes)
 		}
 	}
 	return nil
-}
-
-func mustStatSize(path string) int64 {
-	st, err := os.Stat(path)
-	if err != nil {
-		return -1
-	}
-	return st.Size()
 }
 
 func (e *Engine) gcVersionsLocked(ctx context.Context, current int) {
@@ -552,6 +672,28 @@ func (e *Engine) Recover(ctx context.Context) (RecoveryReport, error) {
 		}
 	}
 	rr := RecoveryReport{WAL: rep}
+	posBefore, err := e.meta.GetPosition(ctx, e.cfg.Stream)
+	if err != nil {
+		return rr, err
+	}
+	committed, err := e.state.AppliedSeq(ctx, e.cfg.Stream)
+	if err != nil {
+		return rr, err
+	}
+	// Published WAL prefixes can be pruned. Every unapplied durable batch must still exist.
+	covered := committed
+	for _, b := range batches {
+		if b.Stream != "" && b.Stream != e.cfg.Stream {
+			return rr, fmt.Errorf("wrong WAL stream %q", b.Stream)
+		}
+		if b.StartSeq > covered+1 {
+			return rr, fmt.Errorf("missing WAL events after %d", covered)
+		}
+		covered = max(covered, b.EndSeq)
+	}
+	if covered < posBefore.PersistedSeq {
+		return rr, fmt.Errorf("WAL ends at %d before persisted position %d", covered, posBefore.PersistedSeq)
+	}
 	if rep.MaxEndSeq > 0 {
 		if err := e.meta.AdvancePersisted(ctx, e.cfg.Stream, rep.MaxEndSeq); err != nil {
 			return rr, err
@@ -602,10 +744,8 @@ func (e *Engine) Recover(ctx context.Context) (RecoveryReport, error) {
 	return rr, nil
 }
 
-// DeleteWALSegmentsOlderThan is reserved for future retention; phase 1 keeps
-// WAL segments for recovery evidence and documents compaction as follow-up.
+// WALSegmentCount counts retained segments after pruning.
 func (e *Engine) WALSegmentCount() int {
-	_, _, _, _ = enginePaths(e.cfg.Dir)
 	segs, err := listSegments(filepath.Join(e.cfg.Dir, "wal"))
 	if err != nil {
 		return 0

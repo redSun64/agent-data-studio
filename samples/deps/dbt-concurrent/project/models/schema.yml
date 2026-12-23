@@ -1,0 +1,12 @@
+version: 2
+
+models:
+  - name: snapshot_summary
+    columns:
+      - name: region
+        tests:
+          - unique
+          - not_null
+      - name: orders_cnt
+        tests:
+          - not_null

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"io/fs"
 	"net/http"
 	"os"
@@ -56,6 +57,16 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	case rel == "index.html":
 		w.Header().Set("Cache-Control", "no-cache")
+		// The Go-served entrypoint is explicitly production; never let the UI
+		// infer prototype mode from API failures.
+		marker := []byte(`<script>window.__ADS_MODE__="production";</script>`)
+		if bytes.Contains(data, []byte("__ADS_MODE__")) {
+			// already injected
+		} else if bytes.Contains(data, []byte("</head>")) {
+			data = bytes.Replace(data, []byte("</head>"), append(marker, []byte("</head>")...), 1)
+		} else {
+			data = append(marker, data...)
+		}
 	}
 	w.Header().Set("Content-Type", contentTypeFor(rel))
 	w.WriteHeader(http.StatusOK)

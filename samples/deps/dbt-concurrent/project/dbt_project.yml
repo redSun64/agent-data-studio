@@ -1,0 +1,7 @@
+name: ads_cdc_dbt
+version: "1.0.0"
+config-version: 2
+profile: ads_cdc_dbt
+
+model-paths: ["models"]
+test-paths: ["tests"]

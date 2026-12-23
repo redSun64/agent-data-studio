@@ -1,7 +1,9 @@
 import { toast } from "sonner";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { SEED_WORKSPACES } from "@/data/seed";
-import { api, setProductionMode } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { api, setProductionMode, setAccessToken, rememberAccessToken, restoreAccessToken } from "@/lib/api";
 import type {
   AutonomyPolicy,
   ChangeRequest,
@@ -1141,6 +1143,18 @@ function normalizeWorkspace(ws: Workspace): Workspace {
   };
 }
 
+function emptyProductionState(): StudioState {
+  return {
+    workspaces: [],
+    activeWorkspaceId: "",
+    activePage: "overview",
+    selectedPipelineId: null,
+    selectedToolId: null,
+    toolFilterConnectionId: "all",
+    changeDrawerOpen: false,
+  };
+}
+
 function loadInitialState(): StudioState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -1313,8 +1327,12 @@ interface StudioContextValue {
 const StudioContext = createContext<StudioContextValue | null>(null);
 
 export function StudioProvider({ children }: { children: React.ReactNode }) {
-  const [state, baseDispatch] = useReducer(reducer, undefined, loadInitialState);
-  const [mode, setMode] = useState<"checking" | "production" | "prototype">("checking");
+  const forcedProduction = typeof window !== "undefined" && (window as unknown as { __ADS_MODE__?: string }).__ADS_MODE__ === "production";
+  const [state, baseDispatch] = useReducer(reducer, forcedProduction, () => (forcedProduction ? emptyProductionState() : loadInitialState()));
+  const [mode, setMode] = useState<"checking" | "production" | "prototype">(forcedProduction ? "checking" : "prototype");
+  const [boot, setBoot] = useState<"checking" | "ready" | "error" | "unauthorized">(forcedProduction ? "checking" : "ready");
+  const [bootError, setBootError] = useState("");
+  const [tokenInput, setTokenInput] = useState("");
   const [issuedToken, setIssuedToken] = useState<IssuedToken | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -1322,33 +1340,66 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
   modeRef.current = mode;
   const production = mode === "production";
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const health = await api.health();
-        if (health.mode !== "production") throw new Error("not production");
-        const list = await api.listWorkspaces();
-        const summaries = list.workspaces || [];
-        if (!summaries.length) throw new Error("no workspace");
-        const first = summaries[0];
-        const firstFull = await api.getWorkspace(first.id);
-        if (cancelled) return;
-        setProductionMode(true);
-        const full = mapBackendWorkspace(firstFull);
-        const rest = summaries.filter((w) => w.id !== first.id).map((w) => summaryWorkspace(w as unknown as Record<string, unknown>));
-        setMode("production");
-        baseDispatch({ type: "HYDRATE_PRODUCTION", workspaces: [full, ...rest], activeWorkspaceId: full.id });
-      } catch {
-        if (cancelled) return;
-        setProductionMode(false);
-        setMode("prototype");
+  const bootAttempt = useRef(0);
+  const bootProduction = useCallback(async () => {
+    const attempt = ++bootAttempt.current;
+    setBoot("checking");
+    setBootError("");
+    try {
+      const health = await api.health();
+      if (health.mode !== "production") throw new Error("服务端未处于生产模式，已停止加载演示数据");
+      const list = await api.listWorkspaces();
+      const summaries = list.workspaces || [];
+      if (!summaries.length) throw new Error("服务端没有可用工作空间");
+      const first = summaries[0];
+      const firstFull = await api.getWorkspace(first.id);
+      if (attempt !== bootAttempt.current) return;
+      rememberAccessToken();
+      setProductionMode(true);
+      const full = mapBackendWorkspace(firstFull);
+      const rest = summaries.filter((w) => w.id !== first.id).map((w) => summaryWorkspace(w as unknown as Record<string, unknown>));
+      baseDispatch({ type: "HYDRATE_PRODUCTION", workspaces: [full, ...rest], activeWorkspaceId: full.id });
+      setMode("production");
+      setBoot("ready");
+    } catch (e) {
+      if (attempt !== bootAttempt.current) return;
+      const status = (e as { status?: number })?.status;
+      setProductionMode(true);
+      setMode("checking");
+      if (status === 401) {
+        setAccessToken("");
+        rememberAccessToken();
+        setBoot("unauthorized");
+        setBootError("需要工作空间访问令牌或管理员令牌");
+      } else {
+        setBoot("error");
+        setBootError(e instanceof Error ? e.message : String(e));
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    }
   }, []);
+
+  useEffect(() => {
+    if (!forcedProduction) {
+      setProductionMode(false);
+      setMode("prototype");
+      setBoot("ready");
+      return;
+    }
+    restoreAccessToken();
+    void bootProduction();
+    return () => { bootAttempt.current++; };
+  }, [bootProduction, forcedProduction]);
+
+  const submitToken = () => {
+    const token = tokenInput.trim();
+    if (!token) {
+      setBootError("请输入访问令牌");
+      return;
+    }
+    setAccessToken(token);
+    setTokenInput("");
+    void bootProduction();
+  };
 
   useEffect(() => {
     if (mode !== "prototype") return;
@@ -1371,7 +1422,17 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
 
   const productionDispatch = (action: Action) => {
     const ws = stateRef.current.workspaces.find((w) => w.id === stateRef.current.activeWorkspaceId) || stateRef.current.workspaces[0];
-    const fail = (e: unknown) => toast.error(e instanceof Error ? e.message : String(e));
+    const fail = (e: unknown) => {
+      const status = (e as { status?: number })?.status;
+      if (status === 401) {
+        setProductionMode(true);
+        setMode("checking");
+        setBoot("unauthorized");
+        setBootError("令牌无效或已失效，请重新认证后继续");
+        return;
+      }
+      toast.error(e instanceof Error ? e.message : String(e));
+    };
     switch (action.type) {
       case "SET_PAGE":
       case "SET_CHANGE_DRAWER":
@@ -1592,6 +1653,78 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     [state, workspace, production, mode, refreshWorkspace, issuedToken, clearIssuedToken, pendingCrCount],
   );
 
+  if (forcedProduction && boot === "checking") {
+    return <div className="flex h-screen items-center justify-center text-[13px] text-muted-foreground">正在连接数据工作台…</div>;
+  }
+  if (forcedProduction && boot === "unauthorized") {
+    return (
+      <div className="flex h-screen items-center justify-center bg-muted/20 p-6">
+        <form
+          className="w-full max-w-md space-y-4 rounded-xl border bg-card p-6 shadow-sm"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitToken();
+          }}
+        >
+          <div>
+            <h1 className="text-[18px] font-semibold tracking-[-0.01em]">访问工作空间需要认证</h1>
+            <p className="mt-1 text-[13px] leading-[20px] text-muted-foreground">{bootError || "请输入管理员令牌或工作空间 API Key。生产模式不会加载任何本地演示数据。"}</p>
+          </div>
+          <Input
+            autoFocus
+            type="password"
+            aria-label="访问令牌"
+            autoComplete="off"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            placeholder="管理员令牌或 ads_ctl_ 工作空间 API Key"
+            className="h-9 w-full rounded-md border bg-background px-3 font-mono text-[12.5px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+          <div className="flex items-center justify-between gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              className="text-[12px] text-muted-foreground hover:text-foreground"
+              onClick={() => {
+                setAccessToken("");
+                rememberAccessToken();
+                setTokenInput("");
+                void bootProduction();
+              }}
+            >
+              清除本地令牌
+            </Button>
+            <Button type="submit" className="h-8 rounded-md bg-primary px-3.5 text-[13px] font-medium text-primary-foreground">
+              验证并连接
+            </Button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+  if (forcedProduction && boot === "error") {
+    return (
+      <div className="flex h-screen items-center justify-center bg-muted/20 p-6">
+        <div className="w-full max-w-md space-y-4 rounded-xl border border-destructive/30 bg-card p-6 shadow-sm">
+          <div>
+            <h1 className="text-[18px] font-semibold tracking-[-0.01em]">无法连接数据工作台服务</h1>
+            <p className="mt-1 text-[13px] leading-[20px] text-muted-foreground">
+              请检查网络或服务状态后重试。本地草稿已保留。
+            </p>
+          </div>
+          <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-md border bg-muted/40 p-2.5 font-mono text-[12px] text-muted-foreground">{bootError}</pre>
+          <div className="flex justify-end gap-2">
+            <Button
+              onClick={() => void bootProduction()}
+              className="h-8 rounded-md bg-primary px-3.5 text-[13px] font-medium text-primary-foreground"
+            >
+              重试
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (mode === "checking") {
     return <div className="flex h-screen items-center justify-center text-[13px] text-muted-foreground">正在连接数据工作台…</div>;
   }

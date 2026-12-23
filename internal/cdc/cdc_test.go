@@ -2,10 +2,11 @@ package cdc
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -317,6 +318,316 @@ func TestRecoveryAtCrashPoints(t *testing.T) {
 	}
 }
 
+func snapshotAggregate(t *testing.T, ctx context.Context, eng *Engine, dir string) LiveAggregate {
+	t.Helper()
+	m, rel, err := eng.AcquireCurrent(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	_, rows, err := QuerySnapshot(ctx, dir, m, `SELECT COUNT(*) AS cnt, COALESCE(SUM(CAST(amount AS HUGEINT)),0) AS amt, COALESCE(SUM(CAST(id AS HUGEINT)),0) AS ids FROM ads_state`, nil, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return LiveAggregate{Count: toInt64Any(normalizeScanValue(rows[0]["cnt"])), SumAmount: toInt64Any(normalizeScanValue(rows[0]["amt"])), SumKey: toInt64Any(normalizeScanValue(rows[0]["ids"]))}
+}
+
+func TestDeltaPublishCompactionAndOldVersions(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.CompactDeltaFiles = 2
+	cfg.CompactPartitionsPerPublish = 8
+	cfg.WALSegmentMaxBytes = 256
+	eng, err := NewEngine(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	const rows = 60
+	if err := eng.Initialize(ctx, rows, func(i int64) Row { return InitialRow(i, 3) }); err != nil {
+		t.Fatal(err)
+	}
+	ref := NewReference(rows, 3)
+	seq := int64(0)
+	publish := func() Manifest {
+		m, changed, err := eng.Publish(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !changed {
+			t.Fatalf("expected a new published version (current=%d)", m.Version)
+		}
+		return m
+	}
+	var versions []int
+	for step := 0; step < 5; step++ {
+		seq++
+		ev1 := Event{Stream: "bench", Seq: seq, Op: OpUpdate, PK: 1 + int64(step), Set: map[string]any{"amount": int64(500 + step)}}
+		seq++
+		old := int64(10)
+		ev2 := Event{Stream: "bench", Seq: seq, Op: OpMove, PK: 110, OldPK: &old, Set: map[string]any{"region": fmt.Sprintf("p%d", step%3), "amount": int64(700 + step), "status": "paid", "note": "n-110"}}
+		seq++
+		ev3 := Event{Stream: "bench", Seq: seq, Op: OpDelete, PK: 20 + int64(step)}
+		b := &Batch{Stream: "bench", BatchKey: fmt.Sprintf("delta-%d", step), Events: []Event{ev1, ev2, ev3}, CreatedAt: time.Now().UTC()}
+		if _, _, err := eng.ProcessBatch(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range []Event{ev1, ev2, ev3} {
+			ref.Apply(ev)
+		}
+		m := publish()
+		versions = append(versions, m.Version)
+		snap := snapshotAggregate(t, ctx, eng, cfg.Dir)
+		stateAgg, err := eng.State().LiveAggregate(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap != stateAgg {
+			t.Fatalf("step %d snapshot aggregate mismatch: %+v vs %+v", step, snap, stateAgg)
+		}
+		if err := ref.Reconcile(eng.State()); err != nil {
+			t.Fatalf("step %d reconcile: %v", step, err)
+		}
+	}
+	// Compaction should have rewritten partition bases and bounded deltas.
+	compacted := false
+	for _, v := range versions {
+		m, rel, err := eng.AcquireVersion(ctx, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range m.Partitions {
+			if len(p.Deltas) > cfg.CompactDeltaFiles {
+				rel()
+				t.Fatalf("version %d partition %s has %d deltas", v, p.Region, len(p.Deltas))
+			}
+			if v > 1 {
+				for _, f := range p.BasePaths() {
+					if strings.Contains(f, "/export/") {
+						compacted = true
+					}
+				}
+			}
+		}
+		rel()
+	}
+	if !compacted {
+		t.Fatal("expected at least one compacted partition base rewrite")
+	}
+	// An older version must remain queryable using its own base+delta files.
+	for _, v := range versions[1:] {
+		m, rel, err := eng.AcquireVersion(ctx, v)
+		if err != nil {
+			t.Fatalf("historical version %d: %v", v, err)
+		}
+		_, rows, err := QuerySnapshot(ctx, cfg.Dir, m, `SELECT COUNT(*) AS cnt FROM ads_state`, nil, 5)
+		if err != nil || len(rows) != 1 {
+			rel()
+			t.Fatalf("query historical version %d: rows=%v err=%v", v, rows, err)
+		}
+		rel()
+	}
+}
+
+func TestDeltaViewColumnsAndRegionFilter(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	eng, err := NewEngine(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Initialize(ctx, 20, func(i int64) Row { return InitialRow(i, 2) }); err != nil {
+		t.Fatal(err)
+	}
+	ev := Event{Stream: "bench", Seq: 1, Op: OpUpdate, PK: 1, Set: map[string]any{"region": "p1", "amount": int64(321)}}
+	b := &Batch{Stream: "bench", BatchKey: "region-delta", Events: []Event{ev}, CreatedAt: time.Now().UTC()}
+	if _, _, err := eng.ProcessBatch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	m, changed, err := eng.Publish(ctx)
+	if err != nil || !changed {
+		t.Fatalf("publish: changed=%v err=%v", changed, err)
+	}
+	anyDelta := false
+	for _, p := range m.Partitions {
+		if len(p.Deltas) > 0 {
+			anyDelta = true
+		}
+	}
+	if !anyDelta {
+		t.Fatal("expected at least one delta file after delta publish")
+	}
+	_, rows, err := QuerySnapshot(ctx, cfg.Dir, &m, `SELECT id, region, amount FROM ads_state WHERE id = 1`, nil, 5)
+	if err != nil {
+		t.Fatalf("query delta view: %v", err)
+	}
+	if len(rows) != 1 || fmt.Sprint(rows[0]["region"]) != "p1" || toInt64Any(rows[0]["amount"]) != 321 {
+		t.Fatalf("unexpected row: %#v", rows)
+	}
+	_, rows, err = QuerySnapshot(ctx, cfg.Dir, &m, `SELECT COUNT(*) AS cnt FROM ads_state WHERE region = 'p0'`, nil, 5)
+	if err != nil {
+		t.Fatalf("query region filter: %v", err)
+	}
+	if toInt64Any(rows[0]["cnt"]) != 9 {
+		t.Fatalf("region p0 count = %v, want 9", rows[0]["cnt"])
+	}
+}
+
+func TestDecoupledWALIngestApplyTailerAndPrune(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.WALSegmentMaxBytes = 256 // force rotation on almost every batch
+	cfg.CompactDeltaFiles = 2
+	eng, err := NewEngine(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Initialize(ctx, 10, func(i int64) Row { return InitialRow(i, 2) }); err != nil {
+		t.Fatal(err)
+	}
+	tailer := eng.NewTailer()
+	defer tailer.Close()
+	ref := NewReference(10, 2)
+	for i := 1; i <= 5; i++ {
+		ev := Event{Stream: "bench", Seq: int64(i), Op: OpUpdate, PK: int64(i), Set: map[string]any{"amount": int64(900 + i)}}
+		b := &Batch{Stream: "bench", BatchKey: fmt.Sprintf("dec-%d", i), Events: []Event{ev}, CreatedAt: time.Now().UTC()}
+		if err := eng.PersistBatch(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+		ref.Apply(ev)
+	}
+	// Apply via incremental tailer (persisted batches are durable before apply).
+	applied := 0
+	for {
+		b, ok, err := tailer.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		_, okApply, err := eng.ApplyPersistedBatch(ctx, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if okApply {
+			applied++
+		}
+	}
+	if applied != 5 {
+		t.Fatalf("applied %d batches, want 5", applied)
+	}
+	m, changed, err := eng.Publish(ctx)
+	if err != nil || !changed {
+		t.Fatalf("publish: changed=%v err=%v", changed, err)
+	}
+	before := eng.WALBytes()
+	pruned, err := eng.PruneWAL(m.AppliedSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pruned <= 0 {
+		t.Fatalf("expected closed WAL segments to be pruned, before=%d", before)
+	}
+	if eng.WALBytes() >= before {
+		t.Fatalf("WAL did not shrink: before=%d after=%d", before, eng.WALBytes())
+	}
+	// Recovery after pruning keeps positions and data, and replays nothing.
+	rr, err := eng.Recover(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, _ := eng.Position(ctx)
+	if pos.PersistedSeq != 5 || pos.AppliedSeq != 5 || pos.PublishedSeq != 5 {
+		t.Fatalf("positions after prune/recover: %+v report=%+v", pos, rr)
+	}
+	if err := ref.Reconcile(eng.State()); err != nil {
+		t.Fatal(err)
+	}
+	// Pruned WAL tailer remains readable for any retained frames (no gap panic).
+	t2 := eng.NewTailer()
+	defer t2.Close()
+	for {
+		_, ok, err := t2.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+	}
+}
+
+func TestOutOfOrderAndLargeBatch(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	eng, err := NewEngine(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Initialize(ctx, 20, func(i int64) Row { return InitialRow(i, 2) }); err != nil {
+		t.Fatal(err)
+	}
+	ref := NewReference(20, 2)
+	// Out-of-order events inside one batch must fold in source seq order.
+	events := []Event{
+		{Stream: "bench", Seq: 3, Op: OpUpdate, PK: 1, Set: map[string]any{"amount": int64(30)}},
+		{Stream: "bench", Seq: 1, Op: OpUpdate, PK: 1, Set: map[string]any{"amount": int64(10)}},
+		{Stream: "bench", Seq: 2, Op: OpUpdate, PK: 1, Null: []string{"note"}},
+	}
+	b := &Batch{Stream: "bench", BatchKey: "ooo", Events: events, CreatedAt: time.Now().UTC()}
+	if _, _, err := eng.ProcessBatch(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range []Event{events[1], events[2], events[0]} {
+		ref.Apply(ev)
+	}
+	if err := ref.Reconcile(eng.State()); err != nil {
+		t.Fatalf("out-of-order reconcile: %v", err)
+	}
+	// A stale event in a later batch must not overwrite newer state.
+	stale := &Batch{Stream: "bench", BatchKey: "stale-ooo", Events: []Event{{Stream: "bench", Seq: 2, Op: OpUpdate, PK: 1, Set: map[string]any{"amount": int64(999)}}}, CreatedAt: time.Now().UTC()}
+	if _, _, err := eng.ProcessBatch(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.Reconcile(eng.State()); err != nil {
+		t.Fatalf("stale reconcile: %v", err)
+	}
+	// Large transaction batch (5000 events for one key) folds to the last seq.
+	large := make([]Event, 0, 5000)
+	seqBase := int64(100)
+	for i := 0; i < 5000; i++ {
+		seq := seqBase + int64(i)
+		large = append(large, Event{Stream: "bench", Seq: seq, Op: OpUpdate, PK: 2, Set: map[string]any{"amount": seq}})
+		ref.Apply(large[i])
+	}
+	lb := &Batch{Stream: "bench", BatchKey: "large", Events: large, CreatedAt: time.Now().UTC()}
+	if _, _, err := eng.ProcessBatch(ctx, lb); err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.Reconcile(eng.State()); err != nil {
+		t.Fatalf("large batch reconcile: %v", err)
+	}
+	rows, err := eng.State().conn.QueryContext(ctx, `SELECT amount, _last_seq FROM ads_state WHERE id=2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("missing row 2")
+	}
+	var amount, lastSeq int64
+	if err := rows.Scan(&amount, &lastSeq); err != nil {
+		t.Fatal(err)
+	}
+	if amount != seqBase+4999 || lastSeq != seqBase+4999 {
+		t.Fatalf("large batch result amount=%d seq=%d", amount, lastSeq)
+	}
+}
+
 func TestWALTruncatedTailKeepsValidPrefix(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
@@ -334,11 +645,6 @@ func TestWALTruncatedTailKeepsValidPrefix(t *testing.T) {
 	_ = eng.Close()
 	segPath := filepath.Join(cfg.Dir, "wal", "000001.wal")
 	before, _ := os.Stat(segPath)
-	raw, _ := os.ReadFile(segPath)
-	var valid Batch
-	if err := json.Unmarshal(raw[8:], &valid); err != nil && len(raw) > 8 {
-		_ = err
-	}
 	f, _ := os.OpenFile(segPath, os.O_APPEND|os.O_WRONLY, 0o644)
 	_, _ = f.Write([]byte{0x40, 0, 0, 0, 1, 2, 3, 4, 'x'})
 	_ = f.Close()
@@ -367,4 +673,41 @@ func TestWALTruncatedTailKeepsValidPrefix(t *testing.T) {
 		t.Fatalf("recovered applied seq = %d", rr.Position.AppliedSeq)
 	}
 	_ = fmt.Sprint()
+}
+
+func TestRefuseCorruptFrameAndMissingSegment(t *testing.T) {
+	dir := t.TempDir()
+	w, err := OpenWAL(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(1); i <= 3; i++ {
+		if _, err := w.Append(&Batch{StartSeq: i, EndSeq: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, segmentName(3))
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[5] ^= 1
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadWAL(dir); err == nil {
+		t.Fatal("silently discarded complete corrupt frame")
+	}
+	if st, err := os.Stat(path); err != nil || st.Size() != int64(len(raw)) {
+		t.Fatal("damaged evidence truncated")
+	}
+	if err := os.Remove(filepath.Join(dir, segmentName(2))); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadWAL(dir); err == nil || !strings.Contains(err.Error(), "missing WAL") {
+		t.Fatal(err)
+	}
 }

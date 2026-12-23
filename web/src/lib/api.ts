@@ -1,5 +1,26 @@
 const API_BASE = "/api";
 
+let accessToken = "";
+export function setAccessToken(token: string) {
+  accessToken = token;
+}
+export function restoreAccessToken() {
+  try {
+    accessToken = sessionStorage.getItem("ads:admin-token") || localStorage.getItem("ads:admin-token") || "";
+  } catch {
+    // The in-memory token works even if the browser blocks storage.
+  }
+}
+export function rememberAccessToken() {
+  try {
+    if (accessToken) sessionStorage.setItem("ads:admin-token", accessToken);
+    else sessionStorage.removeItem("ads:admin-token");
+    localStorage.removeItem("ads:admin-token");
+  } catch {
+    // No persistent storage required.
+  }
+}
+
 let productionMode = false;
 export function setProductionMode(v: boolean) {
   productionMode = v;
@@ -17,12 +38,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  try {
-    const stored = typeof localStorage !== "undefined" ? localStorage.getItem("ads:admin-token") : null;
-    if (stored && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${stored}`);
-  } catch {
-    // ignore storage errors
-  }
+  if (accessToken && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${accessToken}`);
   const resp = await fetch(API_BASE + path, { ...init, headers });
   const text = await resp.text();
   let data: unknown = undefined;

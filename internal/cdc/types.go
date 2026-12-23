@@ -36,15 +36,16 @@ type Event struct {
 	Set         map[string]any `json:"set,omitempty"`
 	Null        []string       `json:"null,omitempty"`
 	EnqueueNano int64          `json:"enq,omitempty"`
+	Phase       int            `json:"phase,omitempty"`
 }
 
 type Batch struct {
-	BatchKey   string    `json:"batchKey"`
-	Stream     string    `json:"stream"`
-	StartSeq   int64     `json:"startSeq"`
-	EndSeq     int64     `json:"endSeq"`
-	Events     []Event   `json:"events"`
-	CreatedAt  time.Time `json:"createdAt"`
+	BatchKey  string    `json:"batchKey"`
+	Stream    string    `json:"stream"`
+	StartSeq  int64     `json:"startSeq"`
+	EndSeq    int64     `json:"endSeq"`
+	Events    []Event   `json:"events"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 func MakeBatchKey(stream string, startSeq, endSeq int64, defVersion string) string {
@@ -53,33 +54,40 @@ func MakeBatchKey(stream string, startSeq, endSeq int64, defVersion string) stri
 }
 
 type Config struct {
-	Dir              string
-	Spec             TableSpec
-	Stream           string
-	DefinitionVersion string
-	PublishInterval  time.Duration
-	KeepVersions     int // current + previous retained; <=0 keeps all
-	CrashHook        func(point string)
+	Dir                         string
+	Spec                        TableSpec
+	Stream                      string
+	DefinitionVersion           string
+	PublishInterval             time.Duration
+	KeepVersions                int // current + previous retained; <=0 keeps all
+	CompactDeltaFiles           int
+	CompactDeltaBytesRatio      float64
+	WALSegmentMaxBytes          int64
+	Threads                     int
+	FullPublish                 bool
+	CompactPartitionsPerPublish int
+	CrashHook                   func(point string)
 }
 
 type Position struct {
-	Stream        string `json:"stream"`
-	PersistedSeq  int64  `json:"persistedSeq"`
-	AppliedSeq    int64  `json:"appliedSeq"`
-	PublishedSeq  int64  `json:"publishedSeq"`
-	CurrentVersion int   `json:"currentVersion"`
+	Stream         string `json:"stream"`
+	PersistedSeq   int64  `json:"persistedSeq"`
+	AppliedSeq     int64  `json:"appliedSeq"`
+	PublishedSeq   int64  `json:"publishedSeq"`
+	CurrentVersion int    `json:"currentVersion"`
 }
 
 type PartitionFile struct {
 	Region    string   `json:"region"`
-	Path      string   `json:"path,omitempty"` // legacy single-file form, relative to engine dir
-	Files     []string `json:"files,omitempty"` // relative to engine dir; may hold one or more files
+	Path      string   `json:"path,omitempty"`   // legacy single-base-file form, relative to engine dir
+	Files     []string `json:"files,omitempty"`  // immutable base files, relative to engine dir
+	Deltas    []string `json:"deltas,omitempty"` // incremental delta files (including tombstones), relative to engine dir
 	Rows      int64    `json:"rows"`
 	SizeBytes int64    `json:"sizeBytes"`
 	Rewritten bool     `json:"rewritten"`
 }
 
-func (p PartitionFile) RelPaths() []string {
+func (p PartitionFile) BasePaths() []string {
 	if len(p.Files) > 0 {
 		return p.Files
 	}
@@ -89,25 +97,50 @@ func (p PartitionFile) RelPaths() []string {
 	return nil
 }
 
+func (p PartitionFile) DeltaPaths() []string { return p.Deltas }
+
+func (p PartitionFile) RelPaths() []string {
+	out := append([]string{}, p.BasePaths()...)
+	out = append(out, p.Deltas...)
+	return out
+}
+
 type Manifest struct {
 	Version      int             `json:"version"`
 	AppliedSeq   int64           `json:"appliedSeq"`
 	PublishedSeq int64           `json:"publishedSeq"`
+	Key          string          `json:"key,omitempty"`
+	Partition    string          `json:"partition,omitempty"`
 	CreatedAt    string          `json:"createdAt"`
 	Partitions   []PartitionFile `json:"partitions"`
 }
 
-func (m *Manifest) Paths(dir string) []string {
+func (m *Manifest) baseOrDelta(dir string, delta bool) []string {
 	out := make([]string, 0, len(m.Partitions))
 	for _, p := range m.Partitions {
-		for _, rel := range p.RelPaths() {
+		var rels []string
+		if delta {
+			rels = p.DeltaPaths()
+		} else {
+			rels = p.BasePaths()
+		}
+		for _, rel := range rels {
 			out = append(out, dir+"/"+rel)
 		}
 	}
 	return out
 }
 
-func (m *Manifest) Partition(region string) (PartitionFile, bool) {
+func (m *Manifest) BasePaths(dir string) []string  { return m.baseOrDelta(dir, false) }
+func (m *Manifest) DeltaPaths(dir string) []string { return m.baseOrDelta(dir, true) }
+
+func (m *Manifest) Paths(dir string) []string {
+	out := m.BasePaths(dir)
+	out = append(out, m.DeltaPaths(dir)...)
+	return out
+}
+
+func (m *Manifest) FindPartition(region string) (PartitionFile, bool) {
 	for _, p := range m.Partitions {
 		if p.Region == region {
 			return p, true
