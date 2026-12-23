@@ -77,12 +77,16 @@ python scripts/check_cdc_reports.py docs/reports/phase1-fix/*.json
 - 浏览器脚本依赖临时安装的 `playwright-core`，未加入项目依赖；`preliminary/` 中短测存在阶段归属偏差，不作正式证据。
 - 过载档较高的 WAL 堆积依赖显式磁盘配额控制；未配置 `--wal-quota-mb` 时由存储空间自然限流，生产需配合监控。
 
-## 独立复验（待 Codex 填写）
+## 独立复验 · e9aa4a8
 
 | 验收项 | 结果 | 证据/复现说明 | 验收人/时间 |
 | --- | --- | --- | --- |
-| 生产模式 401/503/断网不回退原型 | 待复验 | `node scripts/browser_failure_modes.mjs`、`browser_e2e.mjs` | Codex |
-| CDC 分阶段统计与对账/负载分离判定 | 待复验 | `mixed.json`、`overloaded.json`、`over3.json`、`pressure3.json` 等 | Codex |
-| 无损背压与 WAL 配额回收 | 待复验 | `pressure3.json`、`go test ./internal/cdc` | Codex |
-| 稳态/饱和/过载与 30 分钟连续运行 | 待复验 | `long.json`、`steady.json`、`saturation1-3.json` | Codex |
-| 真实 dbt 并发与故障恢复 | 待复验 | `dbt3.json`、`rc3.json` | Codex |
+| 生产模式 401/503/断网不回退原型 | 通过 | `node scripts/browser_failure_modes.mjs`、`browser_e2e.mjs` | Codex · 2026-12-23 |
+| CDC 分阶段统计与对账/负载分离判定 | 通过 | `mixed.json`、`overloaded.json`、`over3.json`、`pressure3.json` 等 | Codex · 2026-12-23 |
+| 无损背压与 WAL 配额回收 | 通过 | `pressure3.json`、`go test ./internal/cdc` | Codex · 2026-12-23 |
+| 稳态/饱和/过载与 30 分钟连续运行 | 容量验证完成 | `long.json`、`steady.json`、`saturation1-3.json` | Codex · 2026-12-23 |
+| 真实 dbt 并发与故障恢复 | 通过 | `dbt3.json`、`rc3.json` | Codex · 2026-12-23 |
+
+一期按功能和性能边界验证范围通过，可进入二期。e9aa4a8 仅补充文档与证据。HEAD 在 Linux 容器执行 go test -count=1 ./... 通过，模板测试 4/4 通过。应用镜像 a4e946d 复跑 Chrome 与 HTTP，导入、预览、发布、追加后 GMV 从 150 到 175、回滚、撤销令牌、重启读取和跨空间拒绝均通过。
+
+本轮用 scripts/check_cdc_reports.py 校验本目录 11 份 JSON，其中 long、steady、mixed、overloaded、saturation1–3 的 SHA-256 与 VM 原始文件一致。沿用此前实跑的长测，未重复计时。千万行底表下，目标 1000 条/秒持续 30 分钟、2000 条/秒持续 10 分钟均完成，后者内存接近上限。5000 条/秒混测在纯写阶段积压增加 20002 条，超过 20000 条阈值，最终对账通过但负载未达标。万条档每轮仅 10 秒，实际发布约 8000 条/秒，不能据此承诺持续吞吐。亿行底表和真实源端日志采集仍待验证。

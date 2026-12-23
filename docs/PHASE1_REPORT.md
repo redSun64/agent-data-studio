@@ -182,3 +182,5 @@ PLAYWRIGHT_CORE=file:///…/playwright-core/index.mjs node scripts/browser_e2e.m
 | 安全拒绝（错误类型、跨空间、无令牌、任意文件读取、写入 SQL） | 已复验 | API 测试 + `e2e_http.py` + SQL 拒绝清单 | Codex |
 | CDC 稳定档/过载档/崩溃恢复复跑 | 已复验 | `docs/reports/CDC_REPORT.md` 第 5 节命令；`cdcbench recover` | Codex |
 | 依赖样例复跑（dbt/dlt/Toolbox/go-workflows） | 已复验 | `samples/deps/*` 与 `DEPS_REPORT.md` | Codex |
+
+2026-12-23 [修复轮独立复验](reports/phase1-fix/README.md)通过，可进入二期。5000 条/秒混合负载未达标，当前仅完成容量边界验证。

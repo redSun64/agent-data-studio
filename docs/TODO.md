@@ -16,7 +16,7 @@
 
 | 阶段 | 交付范围 | DeepSeek 提交与自测 | Codex 独立复验 |
 | --- | --- | --- | --- |
-| 一期 | 单容器、文件入仓、查询、真实 MCP 消费、依赖验证与 [CDC 压测](CDC.md) | 已自测通过，提交 `5a84cc9a91fcd956fa1dd381bf5cdae855431cf0`；修复提交 `a4e946d`、`91a3d63`；报告 [PHASE1_REPORT.md](PHASE1_REPORT.md)、[CDC_REPORT.md](reports/CDC_REPORT.md)、[DEPS_REPORT.md](reports/DEPS_REPORT.md)、[修复轮证据](reports/phase1-fix/README.md) | [6d1c482 独立复验](reports/codex-6d1c482/README.md) · 主链通过，整期待修复；修复轮待复验 |
+| 一期 | 单容器、文件入仓、查询、真实 MCP 消费、依赖验证与 [CDC 压测](CDC.md) | 已自测通过，提交 `5a84cc9a91fcd956fa1dd381bf5cdae855431cf0`；修复提交 `a4e946d`、`91a3d63`；报告 [PHASE1_REPORT.md](PHASE1_REPORT.md)、[CDC_REPORT.md](reports/CDC_REPORT.md)、[DEPS_REPORT.md](reports/DEPS_REPORT.md)、[修复轮证据](reports/phase1-fix/README.md) | [6d1c482 独立复验](reports/codex-6d1c482/README.md) · 初验主链通过，修复轮独立复验通过，可进入二期 |
 | 二期 | 只读直连、dlt 增量、dbt 建模、质量与资产版本、S3 | 未开始 | 未验证 |
 | 三期 | 持久 DAG、补数恢复、Control MCP、升级与回归 | 未开始 | 未验证 |
 
@@ -27,7 +27,8 @@
 - [x] DeepSeek 提交压测程序、真实 DuckDB 并发与恢复报告、逐档瓶颈和未测范围（`cmd/cdcbench`、`internal/cdc`、`docs/reports/cdc/*.json`、`docs/reports/CDC_REPORT.md`；未测的亿行/10 分钟稳态/30 分钟饱和已在报告列明）。
 - [x] Codex 已复跑标称稳定档、过载档及恢复，见独立复验报告。
 - [x] 修复生产降级、CDC 分阶段统计与无损背压，补齐稳态/饱和/过载、真实 dbt 并发、配额与故障恢复证据（`a4e946d`、`91a3d63`；见 [phase1-fix](reports/phase1-fix/README.md)；亿行与 5000/s 30 分钟稳态未跑，已在报告列明）。
-- [ ] 修复轮次待 Codex 独立复验（复验栏位留空待填）。
+- [x] Codex 已完成修复轮独立复验。
+- [ ] 扩容后验证亿行底表、5000 条/秒混合负载与真实源端采集。
 
 ## 后续扩展
 
