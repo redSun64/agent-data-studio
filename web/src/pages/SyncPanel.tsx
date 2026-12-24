@@ -135,6 +135,16 @@ function tableKey(t: { schema: string; name: string }) {
   return `${t.schema}.${t.name}`;
 }
 
+function defaultPrimaryKeyForTable(t: TableSchema): string {
+  const cols = t.columns || [];
+  return (
+    cols.find((c) => c.primaryKey)?.name ||
+    cols.find((c) => c.name.toLowerCase() === "id")?.name ||
+    cols[0]?.name ||
+    "id"
+  );
+}
+
 function toSyncJobYaml(job: SyncJobDef, connName: string): string {
   return YAML.stringify({
     apiVersion: "ads.io/v1",
@@ -375,6 +385,9 @@ export function SyncPanel() {
   const syncConns = workspace.connections.filter(
     (c) => c.role === "source" && isSupportedSyncConnection(c),
   );
+  const cdcConns = syncConns.filter((c) =>
+    /mysql|maria|oceanbase|postgres|kingbase/i.test(`${c.family || ""} ${c.kind || ""}`),
+  );
   const jobs = workspace.syncJobs ?? [];
   const connById = (id: string) => workspace.connections.find((c) => c.id === id);
 
@@ -408,7 +421,11 @@ export function SyncPanel() {
 
   // Create wizard state (aligned with prototype PipelineWizard)
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardScenario, setWizardScenario] = useState<"batch" | "cdc">("batch");
   const [cdcOpen, setCdcOpen] = useState(false);
+  const [cdcSourceKey, setCdcSourceKey] = useState("");
+  const [cdcTargetTable, setCdcTargetTable] = useState("");
+  const [cdcPrimaryKey, setCdcPrimaryKey] = useState("");
   const [wizardStep, setWizardStep] = useState(0);
   const [wizardSourceId, setWizardSourceId] = useState("");
   const [wizardTableQuery, setWizardTableQuery] = useState("");
@@ -668,13 +685,18 @@ export function SyncPanel() {
   };
 
   // ---------- Create Wizard Logic ----------
-  const openWizard = (connId?: string) => {
-    const initialConn = connId || syncConns[0]?.id || "";
+  const openWizard = (connId?: string, scenario: "batch" | "cdc" = "batch") => {
+    const list = scenario === "cdc" ? cdcConns : syncConns;
+    const initialConn = connId || list[0]?.id || "";
+    setWizardScenario(scenario);
     setWizardSourceId(initialConn);
     setWizardStep(0);
     setWizardStorage("local");
     setWizardStreams({});
     setWizardActiveMapKey("");
+    setCdcSourceKey("");
+    setCdcTargetTable("");
+    setCdcPrimaryKey("");
     setManualTable({
       schema: defaultSchemaForConnection(connById(initialConn)) || "",
       table: "",
@@ -686,8 +708,23 @@ export function SyncPanel() {
     setWizardOpen(true);
   };
 
-  const wizardConn = syncConns.find((c) => c.id === wizardSourceId) || syncConns[0];
+  const selectScenario = (scenario: "batch" | "cdc") => {
+    setWizardScenario(scenario);
+    const list = scenario === "cdc" ? cdcConns : syncConns;
+    if (!list.some((c) => c.id === wizardSourceId)) {
+      setWizardSourceId(list[0]?.id || "");
+    }
+    setWizardStep(0);
+  };
+
+  const wizardConn =
+    (wizardScenario === "cdc" ? cdcConns : syncConns).find((c) => c.id === wizardSourceId) ||
+    (wizardScenario === "cdc" ? cdcConns[0] : syncConns[0]);
   const wizardTables = wizardConn?.tables || [];
+  const wizardSteps =
+    wizardScenario === "cdc"
+      ? ["1. 场景与源", "2. 选表与主键", "3. 确认并启动"]
+      : WIZARD_STEPS;
 
   useEffect(() => {
     if (!wizardOpen || !wizardConn) return;
@@ -730,6 +767,22 @@ export function SyncPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wizardConn?.id, wizardOpen]);
 
+  useEffect(() => {
+    if (!wizardOpen || wizardScenario !== "cdc" || !wizardConn) return;
+    const tables = wizardConn.tables || [];
+    if (tables.length === 0) {
+      setManualTable((m) => ({ ...m, schema: defaultSchemaForConnection(wizardConn) || m.schema }));
+      return;
+    }
+    const current = tables.find((t) => tableKey(t) === cdcSourceKey);
+    if (current) return;
+    const first = tables[0];
+    setCdcSourceKey(tableKey(first));
+    setCdcTargetTable(`raw_${first.name}`);
+    setCdcPrimaryKey(defaultPrimaryKeyForTable(first));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wizardOpen, wizardScenario, wizardConn?.id, wizardTables.length]);
+
   const selectedWizardStreams = useMemo(
     () => Object.values(wizardStreams).filter((s) => s.enabled),
     [wizardStreams],
@@ -749,6 +802,17 @@ export function SyncPanel() {
   const currentWizardMapStream =
     selectedWizardStreams.find((s) => tableKey(s.table) === wizardActiveMapKey) ||
     selectedWizardStreams[0];
+  const cdcSelectedTable = wizardTables.find((t) => tableKey(t) === cdcSourceKey);
+  const filteredCdcTables = useMemo(() => {
+    const q = wizardTableQuery.trim().toLowerCase();
+    if (!q) return wizardTables;
+    return wizardTables.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.schema.toLowerCase().includes(q) ||
+        `raw_${t.name}`.toLowerCase().includes(q),
+    );
+  }, [wizardTables, wizardTableQuery]);
 
   const refreshWizardMetadata = async (connId: string) => {
     if (!connId) return;
@@ -842,6 +906,50 @@ export function SyncPanel() {
           void triggerSync(jid);
         }
       }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const submitCDC = async (start: boolean) => {
+    if (!wizardConn) return toast.error("请先选择同步连接");
+    let schema = "";
+    let sourceTable = "";
+    let targetTable = "";
+    let primaryKey = "";
+    if (wizardTables.length > 0) {
+      const t = wizardTables.find((x) => tableKey(x) === cdcSourceKey);
+      if (!t) return toast.error("请选择一张源表");
+      schema = t.schema;
+      sourceTable = t.name;
+      targetTable = cdcTargetTable.trim() || `raw_${t.name}`;
+      primaryKey = cdcPrimaryKey.trim() || defaultPrimaryKeyForTable(t);
+    } else {
+      if (!manualTable.table.trim()) return toast.error("请填写源表名");
+      schema = manualTable.schema.trim() || defaultSchemaForConnection(wizardConn) || "";
+      sourceTable = manualTable.table.trim();
+      targetTable = manualTable.targetTable.trim() || `raw_${sourceTable}`;
+      primaryKey = manualTable.primaryKey.trim() || "id";
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(targetTable)) {
+      return toast.error("目标表名必须是合法标识符（字母、数字、下划线）");
+    }
+    setCreating(true);
+    try {
+      await api.createCDCJob(workspace.id, {
+        name: `${targetTable}_cdc`,
+        connectionId: wizardConn.id,
+        sourceSchema: schema,
+        sourceTable,
+        targetTable,
+        primaryKeys: primaryKey ? [primaryKey] : undefined,
+        start,
+      });
+      toast.success(start ? "CDC 管道已创建并启动，正在建立一致快照" : "CDC 管道已保存");
+      setWizardOpen(false);
+      setCdcOpen(true);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1677,14 +1785,16 @@ export function SyncPanel() {
       <Dialog open={wizardOpen} onOpenChange={setWizardOpen}>
         <DialogContent className="flex max-h-[88vh] w-[95vw] flex-col sm:max-w-5xl">
           <DialogHeader>
-            <DialogTitle>新建同步任务</DialogTitle>
+            <DialogTitle>{wizardScenario === "cdc" ? "新建 CDC 实时同步" : "新建同步任务"}</DialogTitle>
             <DialogDescription>
-              支持多表批量配置、字段映射与脱敏规则，写入 DuckLake 事务表并实时推送阶段进度。
+              {wizardScenario === "cdc"
+                ? "通过 MySQL Binlog / PostgreSQL 逻辑复制持续采集，微批写入 DuckLake 并保留历史快照；流程与批量同步任务一致。"
+                : "支持多表批量配置、字段映射与脱敏规则，写入 DuckLake 事务表并实时推送阶段进度。"}
             </DialogDescription>
           </DialogHeader>
 
           <div className="flex flex-wrap gap-1.5 border-b pb-3">
-            {WIZARD_STEPS.map((label, i) => (
+            {wizardSteps.map((label, i) => (
               <button
                 key={label}
                 type="button"
@@ -1708,44 +1818,59 @@ export function SyncPanel() {
             {wizardStep === 0 && (
               <div className="space-y-4">
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="rounded-xl border border-teal-600/60 bg-teal-600/5 p-3.5">
+                  <button
+                    type="button"
+                    onClick={() => selectScenario("batch")}
+                    className={`rounded-xl border p-3.5 text-left transition-colors ${
+                      wizardScenario === "batch"
+                        ? "border-teal-600/60 bg-teal-600/5"
+                        : "border-dashed hover:border-teal-600/60 hover:bg-teal-600/5"
+                    }`}
+                  >
                     <div className="flex items-center gap-2 text-[13px] font-semibold">
                       <TableProperties className="h-4 w-4 text-teal-600" />
                       单表 / 多表离线增量
-                      <Badge variant="secondary" className="text-[10.5px]">当前可用</Badge>
+                      <Badge variant={wizardScenario === "batch" ? "secondary" : "outline"} className="text-[10.5px]">
+                        当前可用
+                      </Badge>
                     </div>
                     <p className="mt-1 text-[12px] text-muted-foreground">
                       基于 dlt 全量或水位增量抽取，支持字段映射/脱敏与 DuckLake 原子发布。
                     </p>
-                  </div>
+                  </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setWizardOpen(false);
-                      setCdcOpen(true);
-                    }}
-                    className="rounded-xl border border-dashed p-3.5 text-left transition-colors hover:border-teal-600/60 hover:bg-teal-600/5"
+                    onClick={() => selectScenario("cdc")}
+                    className={`rounded-xl border p-3.5 text-left transition-colors ${
+                      wizardScenario === "cdc"
+                        ? "border-teal-600/60 bg-teal-600/5"
+                        : "border-dashed hover:border-teal-600/60 hover:bg-teal-600/5"
+                    }`}
                   >
                     <div className="flex items-center gap-2 text-[13px] font-semibold">
                       <GitBranch className="h-4 w-4 text-teal-600" />
                       整库实时 CDC
-                      <Badge variant="secondary" className="text-[10.5px]">已开放</Badge>
+                      <Badge variant={wizardScenario === "cdc" ? "secondary" : "outline"} className="text-[10.5px]">
+                        已开放
+                      </Badge>
                     </div>
                     <p className="mt-1 text-[12px] text-muted-foreground">
-                      MySQL Binlog / PostgreSQL 逻辑复制原生采集，实时写入 DuckLake；点击进入 CDC 实时同步。
+                      MySQL Binlog / PostgreSQL 逻辑复制原生采集，单表持续写入 DuckLake 并保留历史快照。
                     </p>
                   </button>
                 </div>
 
                 <div className="space-y-2">
-                  <Label className="text-[12.5px]">选择同步入仓数据源</Label>
+                  <Label className="text-[12.5px]">
+                    {wizardScenario === "cdc" ? "选择 CDC 源数据源" : "选择同步入仓数据源"}
+                  </Label>
                   <div className="flex flex-wrap items-center gap-2">
                     <Select value={wizardSourceId} onValueChange={setWizardSourceId}>
                       <SelectTrigger className="w-80">
                         <SelectValue placeholder="请选择同步连接" />
                       </SelectTrigger>
                       <SelectContent>
-                        {syncConns.map((c) => (
+                        {(wizardScenario === "cdc" ? cdcConns : syncConns).map((c) => (
                           <SelectItem key={c.id} value={c.id}>
                             <span className="inline-flex items-center gap-2">
                               <DbIcon kind={c.kind} size="xs" />
@@ -1766,9 +1891,16 @@ export function SyncPanel() {
                       </Button>
                     )}
                   </div>
-                  {syncConns.length === 0 && (
+                  {(wizardScenario === "cdc" ? cdcConns : syncConns).length === 0 && (
                     <p className="text-[12px] text-amber-700 dark:text-amber-300">
-                      当前还没有同步入仓连接，请先前往左侧「数据源」页面添加。
+                      {wizardScenario === "cdc"
+                        ? "当前还没有可用于 CDC 的 MySQL / PostgreSQL 同步连接，请先前往左侧「数据源」页面添加。"
+                        : "当前还没有同步入仓连接，请先前往左侧「数据源」页面添加。"}
+                    </p>
+                  )}
+                  {wizardScenario === "cdc" && (
+                    <p className="text-[12px] text-muted-foreground">
+                      CDC 要求 MySQL：binlog_format=ROW、binlog_row_image=FULL；PostgreSQL：wal_level=logical 且表有主键。
                     </p>
                   )}
                 </div>
@@ -1776,7 +1908,7 @@ export function SyncPanel() {
             )}
 
             {/* Step 1: Table selection & policy */}
-            {wizardStep === 1 && (
+            {wizardStep === 1 && wizardScenario === "batch" && (
               <div className="space-y-3">
                 {wizardTables.length > 0 ? (
                   <>
@@ -2032,8 +2164,190 @@ export function SyncPanel() {
               </div>
             )}
 
+            {/* Step 1 (CDC): single table, target and primary key */}
+            {wizardStep === 1 && wizardScenario === "cdc" && (
+              <div className="space-y-3">
+                {wizardTables.length > 0 ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                        <Input
+                          className="h-8 w-64 pl-8 text-[12.5px]"
+                          placeholder="搜索表名或目标表..."
+                          value={wizardTableQuery}
+                          onChange={(e) => setWizardTableQuery(e.target.value)}
+                        />
+                      </div>
+                      <span className="text-[12px] text-muted-foreground tabular-nums">
+                        显示 {filteredCdcTables.length} / {wizardTables.length} 张表 · 单选
+                      </span>
+                    </div>
+                    <div className="ads-grid-scroll max-h-[390px] overflow-auto rounded-lg border">
+                      <table className="w-max min-w-full text-left text-[12px]">
+                        <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11.5px] text-muted-foreground backdrop-blur">
+                          <tr>
+                            <th className="w-10 p-2.5 text-center">选</th>
+                            <th className="min-w-[230px] p-2.5">源表</th>
+                            <th className="min-w-[200px] p-2.5">目标表（main.）</th>
+                            <th className="min-w-[155px] p-2.5">主键</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y">
+                          {filteredCdcTables.map((t) => {
+                            const k = tableKey(t);
+                            const selected = cdcSourceKey === k;
+                            return (
+                              <tr
+                                key={k}
+                                className={selected ? "bg-teal-600/[0.04]" : "cursor-pointer hover:bg-muted/30"}
+                                onClick={() => {
+                                  setCdcSourceKey(k);
+                                  setCdcTargetTable(`raw_${t.name}`);
+                                  setCdcPrimaryKey(defaultPrimaryKeyForTable(t));
+                                }}
+                              >
+                                <td className="p-2.5 text-center" onClick={(e) => e.stopPropagation()}>
+                                  <input
+                                    type="radio"
+                                    checked={selected}
+                                    onChange={() => {
+                                      setCdcSourceKey(k);
+                                      setCdcTargetTable(`raw_${t.name}`);
+                                      setCdcPrimaryKey(defaultPrimaryKeyForTable(t));
+                                    }}
+                                    className="h-3.5 w-3.5 accent-teal-600"
+                                  />
+                                </td>
+                                <td className="p-2.5">
+                                  <div className="font-mono text-[12px] font-medium whitespace-nowrap text-foreground">
+                                    {t.name}
+                                  </div>
+                                  <div className="font-mono text-[11px] whitespace-nowrap text-muted-foreground">
+                                    {t.schema} · {t.columns.length} 列
+                                  </div>
+                                </td>
+                                <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
+                                  {selected ? (
+                                    <Input
+                                      className="h-8 w-44 text-[12px]"
+                                      value={cdcTargetTable}
+                                      onChange={(e) => setCdcTargetTable(e.target.value)}
+                                      placeholder={`raw_${t.name}`}
+                                    />
+                                  ) : (
+                                    <span className="font-mono text-[11.5px] text-muted-foreground">raw_{t.name}</span>
+                                  )}
+                                </td>
+                                <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
+                                  {selected ? (
+                                    <Select value={cdcPrimaryKey} onValueChange={setCdcPrimaryKey}>
+                                      <SelectTrigger className="h-8 w-36 text-[12px]">
+                                        <SelectValue placeholder="主键列" />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        {t.columns.map((c) => (
+                                          <SelectItem key={c.name} value={c.name}>
+                                            {c.name}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectContent>
+                                    </Select>
+                                  ) : (
+                                    <span className="font-mono text-[11.5px] text-muted-foreground">
+                                      {defaultPrimaryKeyForTable(t)}
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div className="rounded-lg border bg-muted/20 px-3 py-2 text-[12px] text-muted-foreground">
+                      已选：{cdcSelectedTable ? `${cdcSelectedTable.schema}.${cdcSelectedTable.name} → main.${cdcTargetTable || "raw_" + cdcSelectedTable.name}` : "尚未选择"} · 主键 {cdcPrimaryKey || "—"}
+                    </div>
+                  </>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="min-w-0 space-y-1">
+                      <Label className="text-[12px]">源 Schema / 数据库</Label>
+                      <Input
+                        value={manualTable.schema}
+                        onChange={(e) => setManualTable({ ...manualTable, schema: e.target.value })}
+                      />
+                    </div>
+                    <div className="min-w-0 space-y-1">
+                      <Label className="text-[12px]">源表</Label>
+                      <Input
+                        value={manualTable.table}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setManualTable({
+                            ...manualTable,
+                            table: v,
+                            targetTable: manualTable.targetTable || (v ? `raw_${v}` : ""),
+                          });
+                        }}
+                        placeholder="orders"
+                      />
+                    </div>
+                    <div className="min-w-0 space-y-1">
+                      <Label className="text-[12px]">目标表（DuckLake）</Label>
+                      <Input
+                        value={manualTable.targetTable}
+                        onChange={(e) => setManualTable({ ...manualTable, targetTable: e.target.value })}
+                        placeholder={manualTable.table ? `raw_${manualTable.table}` : "orders"}
+                      />
+                    </div>
+                    <div className="min-w-0 space-y-1">
+                      <Label className="text-[12px]">主键列</Label>
+                      <Input
+                        value={manualTable.primaryKey}
+                        onChange={(e) => setManualTable({ ...manualTable, primaryKey: e.target.value })}
+                        placeholder="id"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Step 2 (CDC): confirm & start */}
+            {wizardStep === 2 && wizardScenario === "cdc" && (
+              <div className="space-y-4">
+                <div className="rounded-lg border bg-muted/20 p-3.5 space-y-2 text-[12.5px]">
+                  <div className="flex items-center gap-2 font-medium">
+                    <Settings2 className="h-3.5 w-3.5 text-teal-600" />
+                    CDC 任务摘要
+                  </div>
+                  <div className="space-y-1 font-mono text-[11.5px] text-muted-foreground">
+                    {cdcSelectedTable ? (
+                      <div>
+                        {wizardConn?.name} · {cdcSelectedTable.schema}.{cdcSelectedTable.name} → main.
+                        {cdcTargetTable || `raw_${cdcSelectedTable.name}`} · PK {cdcPrimaryKey || defaultPrimaryKeyForTable(cdcSelectedTable)}
+                      </div>
+                    ) : manualTable.table ? (
+                      <div>
+                        {wizardConn?.name} · {manualTable.schema}.{manualTable.table} → main.
+                        {manualTable.targetTable || `raw_${manualTable.table}`} · PK {manualTable.primaryKey || "id"}
+                      </div>
+                    ) : (
+                      <div>尚未选择表</div>
+                    )}
+                    <div>存储：DuckLake（本地 Parquet 事务表 + 历史快照）</div>
+                    <div>首次启动：自动建立一致快照，随后持续消费源端增量日志</div>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-[12px] text-amber-800 dark:text-amber-200">
+                  启动前确认源端已开启日志并授权：MySQL 需 binlog_format=ROW、binlog_row_image=FULL；PostgreSQL 需 wal_level=logical 且目标表具备主键。
+                </div>
+              </div>
+            )}
+
             {/* Step 2: Column Mapping */}
-            {wizardStep === 2 && (
+            {wizardStep === 2 && wizardScenario === "batch" && (
               <div className="space-y-3">
                 {currentWizardMapStream ? (
                   <ColumnMappingEditor
@@ -2063,7 +2377,7 @@ export function SyncPanel() {
             )}
 
             {/* Step 3: Storage & Confirm */}
-            {wizardStep === 3 && (
+            {wizardStep === 3 && wizardScenario === "batch" && (
               <div className="space-y-4">
                 <div className="space-y-2">
                   <Label className="text-[12.5px]">存储方式</Label>
@@ -2158,13 +2472,17 @@ export function SyncPanel() {
             <Button variant="ghost" onClick={() => setWizardOpen(false)}>
               取消
             </Button>
-            {wizardStep < WIZARD_STEPS.length - 1 ? (
+            {wizardStep < wizardSteps.length - 1 ? (
               <Button
                 onClick={() => {
                   if (wizardStep === 0 && !wizardConn) {
-                    return toast.error("请先选择或新建同步连接");
+                    return toast.error(
+                      wizardScenario === "cdc"
+                        ? "请先选择 MySQL / PostgreSQL 同步连接"
+                        : "请先选择或新建同步连接",
+                    );
                   }
-                  if (wizardStep === 1) {
+                  if (wizardStep === 1 && wizardScenario === "batch") {
                     if (!selectedWizardStreams.length && !manualTable.table.trim()) {
                       return toast.error("请至少选择一张源表或手动填写表名");
                     }
@@ -2178,11 +2496,30 @@ export function SyncPanel() {
                       return toast.error("增量模式请填写水位字段，或切换为全量模式");
                     }
                   }
+                  if (wizardStep === 1 && wizardScenario === "cdc") {
+                    if (wizardTables.length > 0) {
+                      if (!cdcSelectedTable) return toast.error("请选择一张源表");
+                      if (!cdcTargetTable.trim()) return toast.error("请填写目标表名");
+                      if (!cdcPrimaryKey.trim()) return toast.error("请选择主键列");
+                    } else {
+                      if (!manualTable.table.trim()) return toast.error("请填写源表名");
+                      if (!manualTable.primaryKey.trim()) return toast.error("请填写主键列");
+                    }
+                  }
                   setWizardStep((s) => s + 1);
                 }}
               >
                 下一步
               </Button>
+            ) : wizardScenario === "cdc" ? (
+              <>
+                <Button variant="outline" disabled={creating} onClick={() => void submitCDC(false)}>
+                  {creating ? "创建中…" : "仅保存"}
+                </Button>
+                <Button disabled={creating} onClick={() => void submitCDC(true)}>
+                  <Play /> {creating ? "创建中…" : "保存并立即启动"}
+                </Button>
+              </>
             ) : (
               <>
                 <Button variant="outline" disabled={creating} onClick={() => void submitWizard(false)}>
@@ -2200,7 +2537,10 @@ export function SyncPanel() {
         open={cdcOpen}
         onOpenChange={setCdcOpen}
         workspaceId={workspace.id}
-        connections={workspace.connections}
+        onCreate={() => {
+          setCdcOpen(false);
+          openWizard(undefined, "cdc");
+        }}
       />
     </div>
   );
