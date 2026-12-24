@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, Plus, RotateCcw } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, Plus, RotateCcw, Search } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -66,6 +66,7 @@ interface Props {
   mappings: ColumnMapping[];
   defaultMappings?: ColumnMapping[];
   customScript?: string;
+  productionMode?: boolean;
   onChange: (next: ColumnMapping[], generatedScript: string) => void;
   onScriptOverride?: (script: string) => void;
 }
@@ -78,12 +79,21 @@ export function ColumnMappingEditor({
   mappings,
   defaultMappings,
   customScript,
+  productionMode = false,
   onChange,
   onScriptOverride,
 }: Props) {
   const [scriptOpen, setScriptOpen] = useState(false);
+  const [fieldQuery, setFieldQuery] = useState("");
   const autoScript = useMemo(() => generateBloblangFromMappings(mappings), [mappings]);
   const displayScript = customScript !== undefined ? customScript : autoScript;
+  const visibleMappings = useMemo(() => {
+    const q = fieldQuery.trim().toLowerCase();
+    return mappings
+      .map((m, idx) => ({ m, idx }))
+      .filter(({ m }) => !q || m.sourceColumn.toLowerCase().includes(q) || m.targetColumn.toLowerCase().includes(q));
+  }, [mappings, fieldQuery]);
+  const enabledCount = mappings.filter((m) => m.enabled && m.transform !== "drop").length;
 
   const commit = (next: ColumnMapping[]) => {
     onChange(next, generateBloblangFromMappings(next));
@@ -150,28 +160,74 @@ export function ColumnMappingEditor({
               <span className="font-mono text-2xs font-medium text-foreground">{streamLabel}</span>
             )
           )}
-          <Badge variant="outline" className="text-3xs font-normal text-muted-foreground">
-            自动注入 <span className="mx-0.5 font-mono text-foreground">_ads_op</span> ·{" "}
-            <span className="font-mono text-foreground">_ads_synced_at</span>
-          </Badge>
+          {!productionMode && (
+            <Badge variant="outline" className="text-3xs font-normal text-muted-foreground">
+              自动注入 <span className="mx-0.5 font-mono text-foreground">_ads_op</span> ·{" "}
+              <span className="font-mono text-foreground">_ads_synced_at</span>
+            </Badge>
+          )}
+          {productionMode && (
+            <span className="text-[12px] text-muted-foreground tabular-nums">
+              已启用 {enabledCount} / {mappings.length} 列
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              className="h-7 w-40 pl-7 text-[12px]"
+              placeholder="搜索字段"
+              value={fieldQuery}
+              onChange={(e) => setFieldQuery(e.target.value)}
+            />
+          </div>
+          {productionMode && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-3xs"
+                onClick={() =>
+                  commit(
+                    mappings.map((m) => ({
+                      ...m,
+                      enabled: true,
+                      transform: m.transform === "drop" ? "passthrough" : m.transform,
+                    })),
+                  )
+                }
+              >
+                全选
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-3xs"
+                onClick={() => commit(mappings.map((m) => ({ ...m, enabled: false })))}
+              >
+                清空
+              </Button>
+            </>
+          )}
           <Button variant="outline" size="sm" className="h-7 text-3xs" onClick={handleSameName}>
             同名映射
           </Button>
           <Button variant="outline" size="sm" className="h-7 gap-1 text-3xs" onClick={handleReset}>
             <RotateCcw className="h-3 w-3" /> 重置默认
           </Button>
-          <Button variant="outline" size="sm" className="h-7 gap-1 text-3xs" onClick={handleAddComputed}>
-            <Plus className="h-3 w-3" /> 添加计算列
-          </Button>
+          {!productionMode && (
+            <Button variant="outline" size="sm" className="h-7 gap-1 text-3xs" onClick={handleAddComputed}>
+              <Plus className="h-3 w-3" /> 添加计算列
+            </Button>
+          )}
         </div>
       </div>
 
       {/* Mapping Table */}
-      <div className="overflow-x-auto rounded-lg border bg-card">
+      <div className="ads-grid-scroll max-h-[380px] overflow-auto rounded-lg border bg-card">
         <table className="w-full text-left text-2xs">
-          <thead className="border-b bg-muted/40 text-3xs text-muted-foreground">
+          <thead className="sticky top-0 z-10 border-b bg-muted/95 text-3xs text-muted-foreground backdrop-blur">
             <tr>
               <th className="w-10 p-2 text-center">启用</th>
               <th className="p-2">源字段</th>
@@ -182,7 +238,7 @@ export function ColumnMappingEditor({
             </tr>
           </thead>
           <tbody className="divide-y">
-            {mappings.map((m, idx) => {
+            {visibleMappings.map(({ m, idx }) => {
               const disabled = !m.enabled || m.transform === "drop";
               return (
                 <tr key={`${m.sourceColumn}-${idx}`} className={disabled ? "bg-muted/15 opacity-60" : ""}>
@@ -249,14 +305,16 @@ export function ColumnMappingEditor({
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {(Object.keys(TRANSFORM_LABEL) as ColumnTransformKind[]).map((k) => (
-                            <SelectItem key={k} value={k} className="text-3xs">
-                              {TRANSFORM_LABEL[k]}
-                            </SelectItem>
-                          ))}
+                          {(Object.keys(TRANSFORM_LABEL) as ColumnTransformKind[])
+                            .filter((k) => !productionMode || k !== "expr")
+                            .map((k) => (
+                              <SelectItem key={k} value={k} className="text-3xs">
+                                {TRANSFORM_LABEL[k]}
+                              </SelectItem>
+                            ))}
                         </SelectContent>
                       </Select>
-                      {m.transform === "expr" && (
+                      {!productionMode && m.transform === "expr" && (
                         <Input
                           value={m.expression || ""}
                           onChange={(e) => updateRow(idx, { expression: e.target.value })}
@@ -269,10 +327,10 @@ export function ColumnMappingEditor({
                 </tr>
               );
             })}
-            {mappings.length === 0 && (
+            {visibleMappings.length === 0 && (
               <tr>
                 <td colSpan={6} className="p-6 text-center text-muted-foreground">
-                  暂无字段映射，请先在源端选择表或点击「添加计算列」。
+                  {fieldQuery ? "没有匹配的字段。" : "暂无字段映射，请先在源端选择表。"}
                 </td>
               </tr>
             )}
@@ -280,7 +338,8 @@ export function ColumnMappingEditor({
         </table>
       </div>
 
-      {/* Collapsible Bloblang Advanced Script */}
+      {/* Collapsible Bloblang Advanced Script (prototype only) */}
+      {!productionMode && (
       <Collapsible open={scriptOpen} onOpenChange={setScriptOpen}>
         <CollapsibleTrigger asChild>
           <button className="flex items-center gap-1.5 rounded px-1 py-1 text-2xs font-medium text-muted-foreground hover:text-foreground">
@@ -301,6 +360,7 @@ export function ColumnMappingEditor({
           </p>
         </CollapsibleContent>
       </Collapsible>
+      )}
     </div>
   );
 }

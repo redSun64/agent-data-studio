@@ -17,6 +17,7 @@ import {
   Save,
   Search,
   Settings2,
+  Square,
   TableProperties,
   Terminal,
   Trash2,
@@ -58,7 +59,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodeEditor } from "@/components/code-editor";
 import { ColumnMappingEditor } from "@/components/column-mapping-editor";
-import { ConnectionDialog } from "@/components/connection-dialog";
 import { DbIcon } from "@/components/db-icon";
 import { CopyButton, PageHeader, StatusDot, SyncModeBadge } from "@/components/studio-bits";
 import { api } from "@/lib/api";
@@ -66,7 +66,6 @@ import { defaultSchemaForConnection, isSupportedSyncConnection } from "@/lib/con
 import { useStudio } from "@/lib/store";
 import type {
   ColumnMapping,
-  Connection,
   SyncBatchDef,
   SyncJobDef,
   SyncProgressEvent,
@@ -185,18 +184,21 @@ function StageProgressBar({
   compact?: boolean;
 }) {
   const isFailed = status === "failed" || stage === "failed";
-  const activeIdx = isFailed ? -1 : STAGE_INDEX[stage || ""] ?? -1;
+  const isCanceled = status === "canceled" || stage === "canceled";
+  const activeIdx = isFailed || isCanceled ? -1 : STAGE_INDEX[stage || ""] ?? -1;
   const isConfirmed = stage === "confirmed" || status === "confirmed" || status === "success";
 
   if (compact) {
     const label = isFailed
       ? "同步失败"
-      : isConfirmed
-        ? "完成"
-        : STAGES.find((s) => s.id === stage)?.label || "运行中";
+      : isCanceled
+        ? "已中止"
+        : isConfirmed
+          ? "完成"
+          : STAGES.find((s) => s.id === stage)?.label || "运行中";
     return (
       <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
-        <span className={isFailed ? "text-destructive" : "text-teal-700 dark:text-teal-300"}>{label}</span>
+        <span className={isFailed ? "text-destructive" : isCanceled ? "text-amber-600" : "text-teal-700 dark:text-teal-300"}>{label}</span>
         {typeof rows === "number" && rows > 0 && <span>{rows.toLocaleString()} 行</span>}
         {typeof durationMs === "number" && durationMs > 0 && <span>{formatDuration(durationMs)}</span>}
       </div>
@@ -209,12 +211,23 @@ function StageProgressBar({
         <div className="flex items-center gap-2 font-medium">
           {isFailed ? (
             <AlertTriangle className="h-3.5 w-3.5 text-destructive" />
+          ) : isCanceled ? (
+            <Square className="h-3.5 w-3.5 text-amber-600" />
           ) : isConfirmed ? (
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
           ) : (
             <RefreshCw className="h-3.5 w-3.5 animate-spin text-teal-600" />
           )}
-          <span>{message || (isConfirmed ? "最近一次同步已完成" : isFailed ? "同步失败" : "正在执行同步…")}</span>
+          <span>
+            {message ||
+              (isConfirmed
+                ? "最近一次同步已完成"
+                : isFailed
+                  ? "同步失败"
+                  : isCanceled
+                    ? "同步已中止"
+                    : "正在执行同步…")}
+          </span>
         </div>
         <div className="flex items-center gap-3 font-mono text-[11.5px] text-muted-foreground tabular-nums">
           <span>已处理 {(rows ?? 0).toLocaleString()} 行</span>
@@ -231,11 +244,13 @@ function StageProgressBar({
                 className={`h-1.5 rounded-full transition-colors ${
                   isFailed
                     ? "bg-destructive/30"
-                    : done
-                      ? "bg-emerald-500"
-                      : current
-                        ? "bg-teal-500 animate-pulse"
-                        : "bg-border"
+                    : isCanceled
+                      ? "bg-amber-500/35"
+                      : done
+                        ? "bg-emerald-500"
+                        : current
+                          ? "bg-teal-500 animate-pulse"
+                          : "bg-border"
                 }`}
               />
               <div
@@ -303,7 +318,8 @@ export function SyncPanel() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState(0);
   const [wizardSourceId, setWizardSourceId] = useState("");
-  const [wizardConnDialogOpen, setWizardConnDialogOpen] = useState(false);
+  const [wizardTableQuery, setWizardTableQuery] = useState("");
+  const [wizardOnlySelected, setWizardOnlySelected] = useState(false);
   const [wizardTestingConn, setWizardTestingConn] = useState(false);
   const [wizardStorage, setWizardStorage] = useState<"local" | "s3">("local");
   const [wizardS3, setWizardS3] = useState({
@@ -342,13 +358,16 @@ export function SyncPanel() {
       const detail = (evt as CustomEvent<SyncProgressEvent>).detail;
       if (!detail?.jobId) return;
       setProgressByJob((prev) => ({ ...prev, [detail.jobId]: detail }));
-      if (detail.stage === "confirmed" || detail.stage === "failed") {
+      if (detail.stage === "confirmed" || detail.stage === "failed" || detail.stage === "canceled") {
         setRunningJobs((prev) => ({ ...prev, [detail.jobId]: false }));
+        void refreshWorkspace(workspace.id).catch(() => undefined);
         if (detail.jobId === activeJobId) {
           void loadBatches(detail.jobId);
         }
         if (detail.stage === "confirmed") {
           toast.success(`同步完成：${detail.rows.toLocaleString()} 行`);
+        } else if (detail.stage === "canceled") {
+          toast.info("同步任务已中止");
         } else {
           toast.error(detail.message || "同步失败");
         }
@@ -360,6 +379,21 @@ export function SyncPanel() {
     return () => window.removeEventListener("ads:sync-progress", handler);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeJobId, workspace.id]);
+
+  // Keep local runningJobs map consistent with authoritative backend status.
+  useEffect(() => {
+    setRunningJobs((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const j of jobs) {
+        if (next[j.id] && j.status && j.status !== "running") {
+          next[j.id] = false;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [jobs]);
 
   const loadBatches = async (jobId: string) => {
     if (!jobId) return;
@@ -432,6 +466,18 @@ export function SyncPanel() {
         })),
     [batches],
   );
+
+  const cancelSync = async (jobId: string) => {
+    try {
+      const r = await api.cancelSyncJob(workspace.id, jobId);
+      setRunningJobs((prev) => ({ ...prev, [jobId]: false }));
+      await refreshWorkspace(workspace.id).catch(() => undefined);
+      if (activeJobId === jobId) await loadBatches(jobId);
+      toast.info(r.message || "已发送中止信号");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const triggerSync = async (jobId: string, customRunKey?: string) => {
     setRunningJobs((prev) => ({ ...prev, [jobId]: true }));
@@ -552,9 +598,22 @@ export function SyncPanel() {
     const next: Record<string, WizardStreamDraft> = {};
     for (const [idx, t] of (wizardConn.tables || []).entries()) {
       const k = tableKey(t);
-      const pk = t.columns.find((c) => c.primaryKey)?.name || t.columns[0]?.name || "id";
+      const cols = t.columns || [];
+      // Smarter primary key default: explicit PK -> "id" -> first column.
+      const pk =
+        cols.find((c) => c.primaryKey)?.name ||
+        cols.find((c) => c.name.toLowerCase() === "id")?.name ||
+        cols[0]?.name ||
+        "id";
+      // Smarter watermark default: ONLY time/update columns, NEVER foreign keys like ticket_id!
+      const isTimeCol = (c: { name: string; type: string }) =>
+        /timestamp|datetime|date/i.test(c.type || "");
       const cursor =
-        t.columns.find((c) => /update|modify|modified|mtime|time|date/i.test(c.name))?.name || pk;
+        cols.find((c) => /^(update_time|updated_at|modify_time|modified_at|gmt_modified|last_modified)$/i.test(c.name))?.name ||
+        cols.find((c) => /update|modif/i.test(c.name) && isTimeCol(c))?.name ||
+        cols.find((c) => /^(create_time|created_at|gmt_create)$/i.test(c.name))?.name ||
+        cols.find((c) => isTimeCol(c))?.name ||
+        "";
       next[k] = {
         table: t,
         enabled: idx === 0,
@@ -566,6 +625,8 @@ export function SyncPanel() {
       };
     }
     setWizardStreams(next);
+    setWizardTableQuery("");
+    setWizardOnlySelected(false);
     const first = wizardConn.tables?.[0];
     setWizardActiveMapKey(first ? tableKey(first) : "");
     setManualTable((m) => ({ ...m, schema: defaultSchemaForConnection(wizardConn) || m.schema }));
@@ -576,6 +637,18 @@ export function SyncPanel() {
     () => Object.values(wizardStreams).filter((s) => s.enabled),
     [wizardStreams],
   );
+  const filteredWizardEntries = useMemo(() => {
+    const q = wizardTableQuery.trim().toLowerCase();
+    return Object.entries(wizardStreams).filter(([, s]) => {
+      if (wizardOnlySelected && !s.enabled) return false;
+      if (!q) return true;
+      return (
+        s.table.name.toLowerCase().includes(q) ||
+        s.table.schema.toLowerCase().includes(q) ||
+        s.targetTable.toLowerCase().includes(q)
+      );
+    });
+  }, [wizardStreams, wizardTableQuery, wizardOnlySelected]);
   const currentWizardMapStream =
     selectedWizardStreams.find((s) => tableKey(s.table) === wizardActiveMapKey) ||
     selectedWizardStreams[0];
@@ -860,7 +933,9 @@ export function SyncPanel() {
                                   ? "成功"
                                   : j.status === "failed"
                                     ? "失败"
-                                    : "待运行"
+                                    : j.status === "canceled"
+                                      ? "已中止"
+                                      : "待运行"
                             }
                           />
                         </TableCell>
@@ -882,15 +957,26 @@ export function SyncPanel() {
                             >
                               详情
                             </Button>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              disabled={isRun}
-                              onClick={() => void triggerSync(j.id)}
-                            >
-                              <RefreshCw className={isRun ? "animate-spin" : ""} />
-                              同步
-                            </Button>
+                            {isRun ? (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                                onClick={() => void cancelSync(j.id)}
+                              >
+                                <Square className="h-3 w-3" />
+                                中止
+                              </Button>
+                            ) : (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                onClick={() => void triggerSync(j.id)}
+                              >
+                                <RefreshCw />
+                                同步
+                              </Button>
+                            )}
                           </div>
                         </TableCell>
                       </TableRow>
@@ -936,7 +1022,9 @@ export function SyncPanel() {
                             ? "成功"
                             : activeJob.status === "failed"
                               ? "失败"
-                              : "待运行"
+                              : activeJob.status === "canceled"
+                                ? "已中止"
+                                : "待运行"
                       }
                     />
                     <Badge variant="outline" className="text-[11px]">
@@ -944,9 +1032,20 @@ export function SyncPanel() {
                     </Badge>
                   </SheetTitle>
                   <div className="flex items-center gap-2">
-                    <Button size="sm" disabled={isActiveRunning} onClick={() => void triggerSync(activeJob.id)}>
-                      <Play /> {isActiveRunning ? "运行中…" : "立即同步"}
-                    </Button>
+                    {isActiveRunning ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                        onClick={() => void cancelSync(activeJob.id)}
+                      >
+                        <Square className="h-3.5 w-3.5" /> 中止同步
+                      </Button>
+                    ) : (
+                      <Button size="sm" onClick={() => void triggerSync(activeJob.id)}>
+                        <Play /> 立即同步
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -1148,9 +1247,11 @@ export function SyncPanel() {
                                       ? "已确认"
                                       : b.status === "failed"
                                         ? "失败"
-                                        : b.stage
-                                          ? STAGES.find((s) => s.id === b.stage)?.label || b.stage
-                                          : b.status}
+                                        : b.status === "canceled"
+                                          ? "已中止"
+                                          : b.stage
+                                            ? STAGES.find((s) => s.id === b.stage)?.label || b.stage
+                                            : b.status}
                                   </Badge>
                                 </td>
                                 <td className="p-2.5 text-right font-mono tabular-nums">
@@ -1299,6 +1400,7 @@ export function SyncPanel() {
 
                         <div className="rounded-lg border p-3.5">
                           <ColumnMappingEditor
+                            productionMode
                             streamLabel={`${editDraft.sourceSchema}.${editDraft.sourceTable} → main.${editDraft.targetTable}`}
                             mappings={editDraft.columnMappings || []}
                             onChange={(next) => setEditDraft({ ...editDraft, columnMappings: next })}
@@ -1449,7 +1551,7 @@ export function SyncPanel() {
 
       {/* 4-step Create Wizard (aligned with prototype PipelineWizard) */}
       <Dialog open={wizardOpen} onOpenChange={setWizardOpen}>
-        <DialogContent className="flex max-h-[88vh] flex-col sm:max-w-4xl">
+        <DialogContent className="flex max-h-[88vh] w-[95vw] flex-col sm:max-w-5xl">
           <DialogHeader>
             <DialogTitle>新建同步任务</DialogTitle>
             <DialogDescription>
@@ -1505,12 +1607,7 @@ export function SyncPanel() {
                 </div>
 
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-[12.5px]">选择同步入仓数据源</Label>
-                    <Button size="xs" variant="outline" onClick={() => setWizardConnDialogOpen(true)}>
-                      <Plus /> 当场新建连接
-                    </Button>
-                  </div>
+                  <Label className="text-[12.5px]">选择同步入仓数据源</Label>
                   <div className="flex flex-wrap items-center gap-2">
                     <Select value={wizardSourceId} onValueChange={setWizardSourceId}>
                       <SelectTrigger className="w-80">
@@ -1540,7 +1637,7 @@ export function SyncPanel() {
                   </div>
                   {syncConns.length === 0 && (
                     <p className="text-[12px] text-amber-700 dark:text-amber-300">
-                      当前还没有同步入仓连接，请点击右上角「当场新建连接」。
+                      当前还没有同步入仓连接，请先前往左侧「数据源」页面添加。
                     </p>
                   )}
                 </div>
@@ -1552,19 +1649,43 @@ export function SyncPanel() {
               <div className="space-y-3">
                 {wizardTables.length > 0 ? (
                   <>
-                    <div className="flex items-center justify-between text-[12px] text-muted-foreground">
-                      <span>已勾选 {selectedWizardStreams.length} / {wizardTables.length} 张源表</span>
-                      <div className="flex gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                          <Input
+                            className="h-8 w-64 pl-8 text-[12.5px]"
+                            placeholder="搜索表名或目标表..."
+                            value={wizardTableQuery}
+                            onChange={(e) => setWizardTableQuery(e.target.value)}
+                          />
+                        </div>
+                        <Button
+                          size="xs"
+                          variant={wizardOnlySelected ? "secondary" : "outline"}
+                          onClick={() => setWizardOnlySelected((v) => !v)}
+                        >
+                          仅看已选 ({selectedWizardStreams.length})
+                        </Button>
+                      </div>
+                      <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
+                        <span className="tabular-nums">
+                          显示 {filteredWizardEntries.length} / {wizardTables.length} 张表
+                        </span>
                         <Button
                           size="xs"
                           variant="ghost"
                           onClick={() =>
-                            setWizardStreams((prev) =>
-                              Object.fromEntries(Object.entries(prev).map(([k, v]) => [k, { ...v, enabled: true }])),
-                            )
+                            setWizardStreams((prev) => {
+                              const next = { ...prev };
+                              for (const [k] of filteredWizardEntries) {
+                                next[k] = { ...next[k], enabled: true };
+                              }
+                              return next;
+                            })
                           }
                         >
-                          全选
+                          全选当前
                         </Button>
                         <Button
                           size="xs"
@@ -1579,22 +1700,37 @@ export function SyncPanel() {
                         </Button>
                       </div>
                     </div>
-                    <div className="overflow-x-auto rounded-lg border">
-                      <table className="w-full text-left text-[12px]">
-                        <thead className="border-b bg-muted/40 text-[11.5px] text-muted-foreground">
+                    <div className="ads-grid-scroll max-h-[390px] overflow-auto rounded-lg border">
+                      <table className="w-max min-w-full text-left text-[12px]">
+                        <thead className="sticky top-0 z-10 border-b bg-muted/95 text-[11.5px] text-muted-foreground backdrop-blur">
                           <tr>
-                            <th className="w-9 p-2.5">选</th>
-                            <th className="p-2.5">源表</th>
-                            <th className="p-2.5">目标表（main.）</th>
-                            <th className="p-2.5">模式</th>
-                            <th className="p-2.5">主键</th>
-                            <th className="p-2.5">水位字段</th>
+                            <th className="w-10 p-2.5 text-center">选</th>
+                            <th className="min-w-[230px] p-2.5">源表</th>
+                            <th className="min-w-[200px] p-2.5">目标表（main.）</th>
+                            <th className="w-[100px] p-2.5">模式</th>
+                            <th className="min-w-[130px] p-2.5">主键</th>
+                            <th className="min-w-[150px] p-2.5">水位字段</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y">
-                          {Object.entries(wizardStreams).map(([k, s]) => (
-                            <tr key={k} className={s.enabled ? "bg-teal-600/[0.03]" : ""}>
-                              <td className="p-2.5">
+                          {filteredWizardEntries.map(([k, s]) => (
+                            <tr
+                              key={k}
+                              className={
+                                s.enabled
+                                  ? "bg-teal-600/[0.04]"
+                                  : "cursor-pointer hover:bg-muted/30"
+                              }
+                              onClick={() => {
+                                if (!s.enabled) {
+                                  setWizardStreams((prev) => ({
+                                    ...prev,
+                                    [k]: { ...prev[k], enabled: true },
+                                  }));
+                                }
+                              }}
+                            >
+                              <td className="p-2.5 text-center" onClick={(e) => e.stopPropagation()}>
                                 <Checkbox
                                   checked={s.enabled}
                                   onCheckedChange={(v) =>
@@ -1605,73 +1741,106 @@ export function SyncPanel() {
                                   }
                                 />
                               </td>
-                              <td className="p-2.5 font-mono text-[11.5px]">
-                                <div>{s.table.schema}.{s.table.name}</div>
-                                <div className="font-sans text-[11px] text-muted-foreground">
-                                  {s.table.columns.length} 列
+                              <td className="p-2.5">
+                                <div className="font-mono text-[12px] font-medium whitespace-nowrap text-foreground">
+                                  {s.table.name}
+                                </div>
+                                <div className="font-mono text-[11px] whitespace-nowrap text-muted-foreground">
+                                  {s.table.schema} · {s.table.columns.length} 列
                                 </div>
                               </td>
-                              <td className="p-2.5">
-                                <Input
-                                  className="h-7 w-40 font-mono text-[11.5px]"
-                                  value={s.targetTable}
-                                  onChange={(e) =>
-                                    setWizardStreams((prev) => ({
-                                      ...prev,
-                                      [k]: { ...prev[k], targetTable: e.target.value },
-                                    }))
-                                  }
-                                />
-                              </td>
-                              <td className="p-2.5">
-                                <Select
-                                  value={s.mode}
-                                  onValueChange={(v) =>
-                                    setWizardStreams((prev) => ({
-                                      ...prev,
-                                      [k]: { ...prev[k], mode: v as "incremental" | "full" },
-                                    }))
-                                  }
-                                >
-                                  <SelectTrigger className="h-7 w-24 text-[11.5px]">
-                                    <SelectValue />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="incremental">增量</SelectItem>
-                                    <SelectItem value="full">全量</SelectItem>
-                                  </SelectContent>
-                                </Select>
-                              </td>
-                              <td className="p-2.5">
-                                <Input
-                                  className="h-7 w-24 font-mono text-[11.5px]"
-                                  value={s.primaryKey}
-                                  onChange={(e) =>
-                                    setWizardStreams((prev) => ({
-                                      ...prev,
-                                      [k]: { ...prev[k], primaryKey: e.target.value },
-                                    }))
-                                  }
-                                />
-                              </td>
-                              <td className="p-2.5">
-                                {s.mode === "incremental" ? (
+                              <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
+                                {s.enabled ? (
                                   <Input
-                                    className="h-7 w-28 font-mono text-[11.5px]"
-                                    value={s.cursorField}
+                                    className="h-7 w-48 font-mono text-[11.5px]"
+                                    value={s.targetTable}
                                     onChange={(e) =>
                                       setWizardStreams((prev) => ({
                                         ...prev,
-                                        [k]: { ...prev[k], cursorField: e.target.value },
+                                        [k]: { ...prev[k], targetTable: e.target.value },
                                       }))
                                     }
                                   />
+                                ) : (
+                                  <span className="font-mono text-[11.5px] text-muted-foreground whitespace-nowrap">
+                                    {s.targetTable}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
+                                {s.enabled ? (
+                                  <Select
+                                    value={s.mode}
+                                    onValueChange={(v) =>
+                                      setWizardStreams((prev) => ({
+                                        ...prev,
+                                        [k]: { ...prev[k], mode: v as "incremental" | "full" },
+                                      }))
+                                    }
+                                  >
+                                    <SelectTrigger className="h-7 w-24 text-[11.5px]">
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="incremental">增量</SelectItem>
+                                      <SelectItem value="full">全量</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                ) : (
+                                  <span className="text-[11.5px] text-muted-foreground">
+                                    {s.mode === "incremental" ? "增量" : "全量"}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
+                                {s.enabled ? (
+                                  <Input
+                                    className="h-7 w-32 font-mono text-[11.5px]"
+                                    value={s.primaryKey}
+                                    onChange={(e) =>
+                                      setWizardStreams((prev) => ({
+                                        ...prev,
+                                        [k]: { ...prev[k], primaryKey: e.target.value },
+                                      }))
+                                    }
+                                  />
+                                ) : (
+                                  <span className="font-mono text-[11.5px] text-muted-foreground whitespace-nowrap">
+                                    {s.primaryKey}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
+                                {s.mode === "incremental" ? (
+                                  s.enabled ? (
+                                    <Input
+                                      className="h-7 w-36 font-mono text-[11.5px]"
+                                      value={s.cursorField}
+                                      onChange={(e) =>
+                                        setWizardStreams((prev) => ({
+                                          ...prev,
+                                          [k]: { ...prev[k], cursorField: e.target.value },
+                                        }))
+                                      }
+                                    />
+                                  ) : (
+                                    <span className="font-mono text-[11.5px] text-muted-foreground whitespace-nowrap">
+                                      {s.cursorField || "—"}
+                                    </span>
+                                  )
                                 ) : (
                                   <span className="text-muted-foreground">—</span>
                                 )}
                               </td>
                             </tr>
                           ))}
+                          {filteredWizardEntries.length === 0 && (
+                            <tr>
+                              <td colSpan={6} className="p-8 text-center text-muted-foreground">
+                                没有匹配的源表
+                              </td>
+                            </tr>
+                          )}
                         </tbody>
                       </table>
                     </div>
@@ -1731,6 +1900,7 @@ export function SyncPanel() {
               <div className="space-y-3">
                 {currentWizardMapStream ? (
                   <ColumnMappingEditor
+                    productionMode
                     streamLabel={`${currentWizardMapStream.table.schema}.${currentWizardMapStream.table.name} → main.${currentWizardMapStream.targetTable}`}
                     streams={selectedWizardStreams.map((s) => ({
                       id: tableKey(s.table),
@@ -1878,18 +2048,6 @@ export function SyncPanel() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {wizardConnDialogOpen && (
-        <ConnectionDialog
-          usage="sync"
-          onClose={() => setWizardConnDialogOpen(false)}
-          onSaved={(conn: Connection) => {
-            setWizardConnDialogOpen(false);
-            setWizardSourceId(conn.id);
-            void refreshWorkspace(workspace.id);
-          }}
-        />
-      )}
     </div>
   );
 }

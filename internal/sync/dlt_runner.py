@@ -238,23 +238,38 @@ def main() -> int:
     preparer = engine.dialect.identifier_preparer
     q_schema = preparer.quote(schema)
     q_table = preparer.quote(table)
-    q_pk = preparer.quote(pk)
     q_cursor = preparer.quote(cursor) if cursor else ""
+
+    # Only fetch columns we actually need (avoid SELECT * waste on wide tables).
+    if active_mappings:
+        select_cols = []
+        seen_src = set()
+        for m in active_mappings:
+            if m["src"] not in seen_src:
+                select_cols.append(preparer.quote(m["src"]))
+                seen_src.add(m["src"])
+        # Ensure primary key / cursor columns exist if needed for merge/watermark checks.
+        if pk not in seen_src:
+            select_cols.append(preparer.quote(pk))
+            seen_src.add(pk)
+        if cursor and cursor not in seen_src:
+            select_cols.append(preparer.quote(cursor))
+            seen_src.add(cursor)
+        select_expr = ", ".join(select_cols)
+    else:
+        select_expr = "*"
 
     state = {"rows_yielded": 0}
 
     @dlt.resource(name=cfg.get("resource_name") or table, primary_key=effective_pk, write_disposition="merge")
     def rows():
         params = {}
+        # Avoid forcing ORDER BY on source DB for full extracts (prevents expensive filesort).
         if mode == "incremental" and cursor and watermark:
-            stmt_text = (
-                f"SELECT * FROM {q_schema}.{q_table} "
-                f"WHERE {q_cursor} >= :ads_watermark "
-                f"ORDER BY {q_cursor} ASC, {q_pk} ASC"
-            )
+            stmt_text = f"SELECT {select_expr} FROM {q_schema}.{q_table} WHERE {q_cursor} >= :ads_watermark"
             params["ads_watermark"] = watermark
         else:
-            stmt_text = f"SELECT * FROM {q_schema}.{q_table} ORDER BY {q_pk} ASC"
+            stmt_text = f"SELECT {select_expr} FROM {q_schema}.{q_table}"
         with engine.connect() as conn:
             trans = conn.begin()
             try:

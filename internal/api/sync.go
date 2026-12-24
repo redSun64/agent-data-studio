@@ -371,11 +371,50 @@ func (s *Server) handleRunSyncJob(w http.ResponseWriter, r *http.Request) {
 		}
 		actor := principalFrom(r).Actor
 		runKey := strings.TrimSpace(req.RunKey)
+		// Replace any stale cancel handle and allow user cancellation.
+		runCtx, cancel := context.WithCancel(context.Background())
+		if old, loaded := s.syncCancels.LoadAndDelete(jobID); loaded {
+			old.(context.CancelFunc)()
+		}
+		s.syncCancels.Store(jobID, cancel)
 		go func() {
-			outcome, runErr := runner.Run(context.Background(), ws.ID, jobID, runKey)
+			defer func() {
+				cancel()
+				s.syncCancels.Delete(jobID)
+			}()
+			// Respect workspace concurrency limit so multi-table batches don't flood source DB.
+			s.hub.Publish(ws.ID, "sync_progress", map[string]any{
+				"jobId": jobID, "runKey": runKey, "stage": "preflight", "status": "running",
+				"rows": 0, "durationMs": 0, "message": "已加入同步队列，等待执行槽位…",
+			})
+			select {
+			case s.syncSem <- struct{}{}:
+				defer func() { <-s.syncSem }()
+			case <-runCtx.Done():
+				_ = s.store.UpdateSyncJobRuntime(context.Background(), ws.ID, jobID, "canceled", model.NowISO(), "同步任务在排队期间被中止", "", "")
+				s.hub.Publish(ws.ID, "sync_progress", map[string]any{
+					"jobId": jobID, "runKey": runKey, "stage": "canceled", "status": "canceled",
+					"rows": 0, "durationMs": 0, "message": "同步任务已中止",
+				})
+				s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": jobID, "status": "canceled"})
+				return
+			}
+			outcome, runErr := runner.Run(runCtx, ws.ID, jobID, runKey)
 			if runErr != nil {
-				s.audit(ws.ID, "sync", "error", actor, "run_sync_job_failed", job.Name, 0, runErr.Error())
-				s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": jobID, "runKey": outcome.Batch.RunKey, "status": "failed", "error": runErr.Error()})
+				finalStatus := "failed"
+				if runCtx.Err() != nil {
+					finalStatus = "canceled"
+				}
+				level := "error"
+				if finalStatus == "canceled" {
+					level = "warn"
+				}
+				s.audit(ws.ID, "sync", level, actor, "run_sync_job_"+finalStatus, job.Name, 0, runErr.Error())
+				s.hub.Publish(ws.ID, "sync_progress", map[string]any{
+					"jobId": jobID, "runKey": outcome.Batch.RunKey, "stage": finalStatus, "status": finalStatus,
+					"rows": outcome.Batch.ProgressRows, "durationMs": outcome.Batch.DurationMs, "message": runErr.Error(),
+				})
+				s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": jobID, "runKey": outcome.Batch.RunKey, "status": finalStatus, "error": runErr.Error()})
 				return
 			}
 			s.audit(ws.ID, "sync", "info", actor, "run_sync_job", outcome.Job.Name, outcome.Batch.DurationMs,
@@ -464,4 +503,34 @@ func (s *Server) handleGetSyncBatchLog(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeError(w, http.StatusNotFound, "not_found", "批次不存在")
+}
+
+func (s *Server) handleCancelSyncJob(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	jobID := chi.URLParam(r, "jobId")
+	job, err := s.store.GetSyncJob(r.Context(), ws.ID, jobID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	if v, ok := s.syncCancels.Load(jobID); ok {
+		v.(context.CancelFunc)()
+		writeJSON(w, http.StatusOK, map[string]any{"canceled": true, "jobId": jobID, "message": "已发送中止信号"})
+		return
+	}
+	// If the job is stuck in "running" after a crash/restart, reset status cleanly.
+	if job.Status == "running" {
+		_ = s.store.UpdateSyncJobRuntime(r.Context(), ws.ID, jobID, "canceled", model.NowISO(), "任务已手动中止", "", "")
+		s.hub.Publish(ws.ID, "sync_progress", map[string]any{
+			"jobId": jobID, "stage": "canceled", "status": "canceled", "rows": 0, "durationMs": 0, "message": "任务已手动中止",
+		})
+		s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": jobID, "status": "canceled"})
+		writeJSON(w, http.StatusOK, map[string]any{"canceled": true, "jobId": jobID, "message": "已清除卡住的运行状态"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"canceled": false, "jobId": jobID, "message": "任务当前不在运行中"})
 }

@@ -36,11 +36,17 @@ type Server struct {
 	controlMCPHTTP http.Handler
 	importMu       sync.Mutex
 	wf             *workflow.Manager
+	syncCancels    sync.Map // jobId -> context.CancelFunc
+	syncSem        chan struct{}
 	duckLake       *ducklake.Manager
 }
 
 func NewServer(cfg config.Config, st *store.Store, eng *engine.Engine, webFS fs.FS) *Server {
-	s := &Server{cfg: cfg, store: st, engine: eng, hub: NewHub(), webFS: webFS}
+	maxConcurrent := cfg.MaxConcurrentRuns
+	if maxConcurrent <= 0 {
+		maxConcurrent = 2
+	}
+	s := &Server{cfg: cfg, store: st, engine: eng, hub: NewHub(), webFS: webFS, syncSem: make(chan struct{}, maxConcurrent)}
 	dl := ducklake.NewManager(st, cfg.DataDir)
 	eng.PinResolver = dl
 	s.duckLake = dl
@@ -100,6 +106,7 @@ func (s *Server) routes() http.Handler {
 			ws.Patch("/sync-jobs/{jobId}", s.handleUpdateSyncJob)
 			ws.Delete("/sync-jobs/{jobId}", s.handleDeleteSyncJob)
 			ws.Post("/sync-jobs/{jobId}/run", s.handleRunSyncJob)
+			ws.Post("/sync-jobs/{jobId}/cancel", s.handleCancelSyncJob)
 			ws.Post("/sync-jobs/{jobId}/reset-state", s.handleResetSyncJobState)
 			ws.Get("/sync-jobs/{jobId}/batches", s.handleListSyncBatches)
 			ws.Get("/sync-jobs/{jobId}/batches/{batchId}/log", s.handleGetSyncBatchLog)

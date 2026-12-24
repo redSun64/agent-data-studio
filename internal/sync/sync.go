@@ -371,11 +371,14 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 			}
 		}
 	}
-	runnerRes := runner.RunStream(ctx, 2*time.Minute, scriptDir, runner.SafeEnv(env), onLine, py, scriptPath, cfgPath)
+	runnerRes := runner.RunStream(ctx, 10*time.Minute, scriptDir, runner.SafeEnv(env), onLine, py, scriptPath, cfgPath)
 	logText := runner.Redact(strings.TrimSpace(runnerRes.Stdout+"\n"+runnerRes.Stderr), []string{password, env["AWS_SECRET_ACCESS_KEY"]})
 	if runnerRes.ExitCode != 0 {
+		if ctx.Err() != nil {
+			msg := "同步任务已被用户中止"
+			return r.finishFailed(context.Background(), job, batch, "canceled", msg, logText, jobRoot)
+		}
 		msg := fmt.Sprintf("dlt 同步失败（退出码 %d）: %s", runnerRes.ExitCode, lastLines(logText, 2000))
-		r.emitProgress(wsID, job.ID, runKey, "failed", "failed", lastRows, started, msg)
 		return r.finishFailed(ctx, job, batch, "failed", msg, logText, jobRoot)
 	}
 	batch.Stage = "staging"
@@ -531,14 +534,19 @@ func (r *Runner) finishFailed(ctx context.Context, job model.SyncJob, batch mode
 	if saved, err := r.Store.UpsertSyncBatch(ctx, batch); err == nil {
 		batch = saved
 	}
-	_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, "failed", model.NowISO(), errMsg, "", "")
+	_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, status, model.NowISO(), errMsg, "", "")
+	if status != "canceled" {
+		status = "failed"
+	}
+	r.emitProgress(job.WorkspaceID, job.ID, batch.RunKey, status, status, batch.ProgressRows, time.Now(), errMsg)
 	return RunOutcome{Job: job, Batch: batch}, fmt.Errorf("%s", errMsg)
 }
 
 func (r *Runner) failBatch(ctx context.Context, job model.SyncJob, batch model.SyncBatch, status, errMsg, logText string) {
-	batch.Status, batch.Stage, batch.FinishedAt, batch.Error, batch.LogText = status, "failed", model.NowISO(), errMsg, logText
+	batch.Status, batch.Stage, batch.FinishedAt, batch.Error, batch.LogText = status, status, model.NowISO(), errMsg, logText
 	_, _ = r.Store.UpsertSyncBatch(ctx, batch)
-	_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, "failed", model.NowISO(), errMsg, "", "")
+	_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, status, model.NowISO(), errMsg, "", "")
+	r.emitProgress(job.WorkspaceID, job.ID, batch.RunKey, status, status, batch.ProgressRows, time.Now(), errMsg)
 }
 
 func (r *Runner) publishStaged(ctx context.Context, job model.SyncJob, conn model.Connection, batch model.SyncBatch, runKey, jobRoot string, reused bool) (RunOutcome, error) {

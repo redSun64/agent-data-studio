@@ -251,6 +251,11 @@ export const api = {
       `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/run${asyncMode ? "?async=1" : ""}`,
       { method: "POST", body: JSON.stringify({ runKey: runKey || undefined }) },
     ),
+  cancelSyncJob: (ws: string, id: string) =>
+    request<{ canceled: boolean; jobId: string; message: string }>(
+      `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/cancel`,
+      { method: "POST" },
+    ),
   resetSyncJobState: (ws: string, id: string) =>
     request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/reset-state`, {
       method: "POST",

@@ -1598,7 +1598,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
         try {
           const parsed = JSON.parse((evt as MessageEvent).data);
           window.dispatchEvent(new CustomEvent("ads:sync-progress", { detail: parsed }));
-          if (parsed?.stage === "confirmed" || parsed?.stage === "failed") {
+          if (parsed?.stage === "confirmed" || parsed?.stage === "failed" || parsed?.stage === "canceled") {
             scheduleRefresh();
           }
         } catch {

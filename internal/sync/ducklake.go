@@ -290,6 +290,9 @@ func (r *Runner) publishStagedDuckLake(ctx context.Context, ws model.Workspace, 
 		}
 		return RunOutcome{Job: job, Batch: batch}, err
 	}
+	if ctx.Err() != nil {
+		return r.finishFailed(context.Background(), job, batch, "canceled", "同步任务已被用户中止", batch.LogText, jobRoot)
+	}
 	batch, err = r.Store.GetSyncBatchByRunKey(ctx, job.ID, runKey)
 	if err != nil {
 		return RunOutcome{}, err
