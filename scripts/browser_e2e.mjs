@@ -48,12 +48,13 @@ try {
   await page.getByRole("button", { name: "确认导入" }).click();
   const importResp = await importRespP;
   assert.equal(importResp.status(), 201);
-  await page.waitForFunction(() => document.body.innerText.includes("资产与 SQL"));
+  await page.waitForFunction(() => document.body.innerText.includes("数据目录"));
   await page.getByText("orders", { exact: true }).first().waitFor({ timeout: 10000 });
   summary.importedAsset = "orders";
   await page.screenshot({ path: path.join(screenshots, "01-asset.png"), fullPage: true }).catch(() => {});
 
   // 2) Run a real DuckDB query from the SQL editor (Monaco) and verify 150.
+  await page.getByRole("button", { name: "SQL 编辑器" }).click();
   await page.getByRole("button", { name: "新建查询" }).click();
   await page.locator(".monaco-editor").first().waitFor({ timeout: 10000 });
   await page.waitForTimeout(600);

@@ -78,7 +78,7 @@ export function OverviewPage() {
   const actions = [
     { icon: FileUp, name: "导入文件", desc: "上传 Excel 或 CSV 快速建表", disabled: false, run: () => go("import") },
     { icon: Database, name: "连接数据源", desc: "直连只读查询，或同步入仓 DuckLake", disabled: false, run: () => go("connections", "new") },
-    { icon: SquareTerminal, name: "SQL 开发", desc: "按目录浏览资产并加工建模", disabled: false, run: () => go("sql") },
+    { icon: SquareTerminal, name: "SQL 编辑器", desc: "编写并执行只读 SQL，需要时保存为模型", disabled: false, run: () => go("sql") },
     { icon: Workflow, name: "编排工作流", desc: "通过任务 DAG 配置依赖与调度", disabled: false, run: () => go("flows") },
   ];
   return (
@@ -197,7 +197,7 @@ export function OverviewPage() {
         <section className="rounded-xl border bg-card">
           <div className="flex items-center justify-between border-b px-4 py-3 2xl:px-5 2xl:py-3.5">
             <h2 className="text-[14px] font-semibold 2xl:text-[15px]">数据资产</h2>
-            <Button size="xs" variant="ghost" onClick={() => go("assets")}>
+            <Button size="xs" variant="ghost" onClick={() => go("catalog")}>
               查看全部 →
             </Button>
           </div>
@@ -206,7 +206,7 @@ export function OverviewPage() {
               <button
                 key={a.id}
                 className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[13px] transition-colors hover:bg-muted/40 2xl:px-5 2xl:py-3 2xl:text-[14px]"
-                onClick={() => go("assets", a.id)}
+                onClick={() => go("catalog", a.id)}
               >
                 <Table2 className="h-3.5 w-3.5 shrink-0 text-teal-600" />
                 <div className="min-w-0 flex-1">

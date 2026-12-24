@@ -304,7 +304,7 @@ export function PipelineWizard({ open, initialScenario = "cdc_database", onOpenC
     });
     toast.success(`已创建「${name}」，同步注册 ${streams.length} 张落地表资产`);
     onOpenChange(false);
-    dispatch({ type: "SET_PAGE", page: "assets", focus: pipelineId + "-" + streams[0].targetTable });
+    dispatch({ type: "SET_PAGE", page: "catalog", focus: pipelineId + "-" + streams[0].targetTable });
   };
 
   return (

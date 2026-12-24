@@ -241,7 +241,7 @@ export interface SqlModel {
   params?: SqlModelParam[];
   upstreamAssetIds: string[];
   sql: string;
-  status: "published" | "draft";
+  status: "published" | "draft" | "modified";
   lastBuiltAt: string;
   lastDurationMs: number;
   rowCount: number;
@@ -595,7 +595,7 @@ export interface DuckdbStorageConfig {
 
 export interface Workspace {
   flows?: Flow[];
-  queries?: { name: string; sql: string; connectionId: string }[];
+  queries?: { id?: string; name: string; sql: string; connectionId: string }[];
   schedules?: Record<string, { time: string; enabled: boolean }>;
   assetFolders?: string[];
   ducklakeEnabled?: boolean;
@@ -636,6 +636,8 @@ export type NavPageId =
   | "connections"
   | "pipelines"
   | "assets"
+  | "catalog"
+  | "models"
   | "tools"
   | "apps"
   | "endpoints"

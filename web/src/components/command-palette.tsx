@@ -12,6 +12,7 @@ import {
   Radio,
   Search,
   Settings,
+  SquareTerminal,
   Table2,
   Workflow,
   Wrench,
@@ -70,17 +71,19 @@ export function CommandPalette({
     const list: CommandItem[] = [
       { id: "nav-overview", group: "页面", label: "工作台", icon: LayoutDashboard, onSelect: () => jump("overview") },
       { id: "nav-connections", group: "页面", label: "数据源", icon: Database, onSelect: () => jump("connections") },
-      { id: "nav-sql", group: "页面", label: "数据资产与 SQL", icon: Layers, onSelect: () => jump("sql") },
+      { id: "nav-catalog", group: "页面", label: "数据目录", icon: Table2, onSelect: () => jump("catalog") },
+      { id: "nav-sql", group: "页面", label: "SQL 编辑器", icon: SquareTerminal, onSelect: () => jump("sql") },
+      { id: "nav-models", group: "页面", label: "数据建模", icon: Layers, onSelect: () => jump("models") },
       { id: "nav-import", group: "页面", label: "文件导入", meta: "CSV / XLSX", icon: Layers, onSelect: () => jump("import") },
       { id: "nav-pipelines", group: "页面", label: "数据集成", icon: GitBranch, onSelect: () => jump("pipelines") },
       { id: "nav-flows", group: "页面", label: "工作流", icon: Workflow, onSelect: () => jump("flows") },
-      { id: "nav-schedule", group: "页面", label: "调度任务", icon: Clock, onSelect: () => jump("schedule") },
+      { id: "nav-schedule", group: "页面", label: "调度管理", icon: Clock, onSelect: () => jump("schedule") },
       { id: "nav-runs", group: "页面", label: "运行实例", icon: Activity, onSelect: () => jump("runs") },
       { id: "nav-tools", group: "页面", label: "工具开发", icon: Wrench, onSelect: () => jump("tools") },
       { id: "nav-endpoints", group: "页面", label: "端点与发布", icon: Radio, onSelect: () => jump("endpoints") },
       { id: "nav-agent", group: "页面", label: "AI 协同与 Control MCP", icon: Bot, onSelect: () => jump("agent") },
       { id: "nav-yaml", group: "页面", label: "YAML 配置", icon: FileCode2, onSelect: () => jump("yaml") },
-      { id: "nav-logs", group: "页面", label: "运行日志与审计", icon: Activity, onSelect: () => jump("logs") },
+      { id: "nav-logs", group: "页面", label: "运行日志", icon: Activity, onSelect: () => jump("logs") },
       { id: "nav-settings", group: "页面", label: "工作空间设置", icon: Settings, onSelect: () => jump("settings") },
     ];
 
@@ -102,7 +105,7 @@ export function CommandPalette({
         label: a.name,
         meta: `${a.schema}.${a.name} · ${a.rowCount.toLocaleString()} 行`,
         icon: Table2,
-        onSelect: () => jump("assets", a.id),
+        onSelect: () => jump("catalog", a.id),
       });
     }
 

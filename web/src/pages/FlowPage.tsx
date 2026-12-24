@@ -557,10 +557,10 @@ export function FlowPage() {
                     size="sm"
                     variant="outline"
                     className="w-full"
-                    onClick={() => go("sql", node.ref)}
+                    onClick={() => go("models", node.ref)}
                   >
                     <SquareTerminal />
-                    在 SQL 开发中编辑模型
+                    在数据建模中编辑模型
                   </Button>
                 )}
 

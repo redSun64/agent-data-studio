@@ -1685,7 +1685,7 @@ export function SyncPanel() {
                               className="h-7 gap-1 text-[12px]"
                               onClick={() => {
                                 setActiveJobId("");
-                                dispatch({ type: "SET_PAGE", page: "sql", focus: activeAsset.id });
+                                dispatch({ type: "SET_PAGE", page: "catalog", focus: activeAsset.id });
                               }}
                             >
                               <Layers className="h-3 w-3" /> 查看资产表

@@ -216,7 +216,7 @@ export function OpsPage() {
     return (
       <>
         <Head
-          title="调度任务"
+          title="调度管理"
           description={
             production
               ? "工作流周期调度：启用后由服务端按工作流时区触发，关闭浏览器不影响运行。"
@@ -358,7 +358,7 @@ export function OpsPage() {
                       variant="link"
                       onClick={() => {
                         if (pipe) dispatch({ type: "SELECT_PIPELINE", id: t.id });
-                        go(pipe ? "pipelines" : "sql", t.id);
+                        go(pipe ? "pipelines" : "models", t.id);
                       }}
                     >
                       {t.name}
@@ -575,7 +575,7 @@ export function OpsPage() {
                         </span>
                         <span className="text-muted-foreground">{x.detail}</span>
                         {a && (
-                          <Button variant="link" onClick={() => go("assets", a.id)}>
+                          <Button variant="link" onClick={() => go("catalog", a.id)}>
                             查看资产
                           </Button>
                         )}

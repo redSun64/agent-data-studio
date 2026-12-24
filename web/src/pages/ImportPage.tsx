@@ -167,7 +167,7 @@ export function ImportPage() {
         await refreshWorkspace(w.id);
         const asset = res.asset as unknown as DataAsset;
         toast.success("已导入 " + (sheet.rowCount ?? rows.length) + " 行");
-        dispatch({ type: "SET_PAGE", page: "assets", focus: asset.id });
+        dispatch({ type: "SET_PAGE", page: "catalog", focus: asset.id });
       } catch (e) {
         toast.error(e instanceof Error ? e.message : String(e));
       } finally {
@@ -202,7 +202,7 @@ export function ImportPage() {
       sampleRows,
     };
     patch({ assets: [a, ...w.assets.filter((x) => x.id !== a.id)] });
-    go("assets", a.id);
+    go("catalog", a.id);
     toast.success("已导入 " + rows.length + " 行");
   }
 
@@ -216,8 +216,8 @@ export function ImportPage() {
             : "上传 CSV 或 Excel (.xlsx) 直接写入平台内置存储（仅在浏览器保存非敏感样本）。"
         }
       >
-        <Button size="sm" variant="outline" onClick={() => go("assets")}>
-          查看数据资产
+        <Button size="sm" variant="outline" onClick={() => go("catalog")}>
+          查看数据目录
         </Button>
       </Head>
       <div className="mx-auto max-w-4xl space-y-5">
