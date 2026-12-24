@@ -48,6 +48,7 @@ type AssetVersion struct {
 	Version       int               `json:"version"`
 	StoragePath   string            `json:"storagePath,omitempty"`
 	Files         []string          `json:"files,omitempty"`
+	DuckLake      *DuckLakeRef      `json:"ducklake,omitempty"`
 	Manifest      json.RawMessage   `json:"manifest,omitempty"`
 	ModelID       string            `json:"modelId,omitempty"`
 	InputVersions map[string]string `json:"inputVersions,omitempty"`
@@ -98,14 +99,15 @@ type Tool struct {
 }
 
 type AssetPin struct {
-	AssetID   string   `json:"assetId"`
-	Name      string   `json:"name"`
-	Schema    string   `json:"schema"`
-	Version   int      `json:"version"`
-	VersionID string   `json:"versionId"`
-	Path      string   `json:"path"`
-	Files     []string `json:"files,omitempty"`
-	Columns   []Column `json:"columns"`
+	AssetID   string       `json:"assetId"`
+	Name      string       `json:"name"`
+	Schema    string       `json:"schema"`
+	Version   int          `json:"version"`
+	VersionID string       `json:"versionId"`
+	Path      string       `json:"path"`
+	Files     []string     `json:"files,omitempty"`
+	Columns   []Column     `json:"columns"`
+	DuckLake  *DuckLakeRef `json:"ducklake,omitempty"`
 }
 
 type ToolVersion struct {
@@ -260,15 +262,18 @@ type Credential struct {
 }
 
 type Workspace struct {
-	ID             string   `json:"id"`
-	Slug           string   `json:"slug"`
-	Name           string   `json:"name"`
-	Description    string   `json:"description"`
-	ControlPlane   string   `json:"controlPlane"`
-	AutonomyPolicy string   `json:"autonomyPolicy"`
-	AssetFolders   []string `json:"assetFolders,omitempty"`
-	CreatedAt      string   `json:"createdAt,omitempty"`
-	UpdatedAt      string   `json:"updatedAt,omitempty"`
+	ID                string   `json:"id"`
+	Slug              string   `json:"slug"`
+	Name              string   `json:"name"`
+	Description       string   `json:"description"`
+	ControlPlane      string   `json:"controlPlane"`
+	AutonomyPolicy    string   `json:"autonomyPolicy"`
+	AssetFolders      []string `json:"assetFolders,omitempty"`
+	DuckLakeEnabled   bool     `json:"ducklakeEnabled"`
+	DuckLakeCatalogID string   `json:"ducklakeCatalogId,omitempty"`
+	DuckLakeLastError string   `json:"ducklakeLastError,omitempty"`
+	CreatedAt         string   `json:"createdAt,omitempty"`
+	UpdatedAt         string   `json:"updatedAt,omitempty"`
 }
 
 const LocalConnectionID = "local-duckdb"
@@ -317,60 +322,70 @@ type Connection struct {
 }
 
 type SyncJob struct {
-	ID                 string `json:"id"`
-	WorkspaceID        string `json:"workspaceId"`
-	ConnectionID       string `json:"connectionId"`
-	Name               string `json:"name"`
-	Description        string `json:"description"`
-	SourceSchema       string `json:"sourceSchema"`
-	SourceTable        string `json:"sourceTable"`
-	TargetTable        string `json:"targetTable"`
-	PrimaryKey         string `json:"primaryKey"`
-	CursorField        string `json:"cursorField"`
-	Mode               string `json:"mode"`
-	StorageMode        string `json:"storageMode"`
-	S3Endpoint         string `json:"s3Endpoint,omitempty"`
-	S3Bucket           string `json:"s3Bucket,omitempty"`
-	S3Prefix           string `json:"s3Prefix,omitempty"`
-	S3Region           string `json:"s3Region,omitempty"`
-	S3PathStyle        bool   `json:"s3PathStyle"`
-	S3AccessRef        string `json:"s3AccessRef,omitempty"`
-	S3SecretRef        string `json:"s3SecretRef,omitempty"`
-	Status             string `json:"status"`
-	LastRunAt          string `json:"lastRunAt"`
-	LastError          string `json:"lastError"`
-	ConfirmedWatermark string `json:"confirmedWatermark"`
-	CurrentAssetID     string `json:"currentAssetId"`
-	Revision           int    `json:"revision"`
-	CreatedAt          string `json:"createdAt,omitempty"`
-	UpdatedAt          string `json:"updatedAt,omitempty"`
+	ID                     string `json:"id"`
+	WorkspaceID            string `json:"workspaceId"`
+	ConnectionID           string `json:"connectionId"`
+	Name                   string `json:"name"`
+	Description            string `json:"description"`
+	SourceSchema           string `json:"sourceSchema"`
+	SourceTable            string `json:"sourceTable"`
+	TargetTable            string `json:"targetTable"`
+	PrimaryKey             string `json:"primaryKey"`
+	CursorField            string `json:"cursorField"`
+	Mode                   string `json:"mode"`
+	StorageMode            string `json:"storageMode"`
+	S3Endpoint             string `json:"s3Endpoint,omitempty"`
+	S3Bucket               string `json:"s3Bucket,omitempty"`
+	S3Prefix               string `json:"s3Prefix,omitempty"`
+	S3Region               string `json:"s3Region,omitempty"`
+	S3PathStyle            bool   `json:"s3PathStyle"`
+	S3AccessRef            string `json:"s3AccessRef,omitempty"`
+	S3SecretRef            string `json:"s3SecretRef,omitempty"`
+	Status                 string `json:"status"`
+	LastRunAt              string `json:"lastRunAt"`
+	LastError              string `json:"lastError"`
+	ConfirmedWatermark     string `json:"confirmedWatermark"`
+	CurrentAssetID         string `json:"currentAssetId"`
+	ConfirmedBatchID       string `json:"confirmedBatchId,omitempty"`
+	ConfirmedBatchKey      string `json:"confirmedBatchKey,omitempty"`
+	ConfirmedPublicationID string `json:"confirmedPublicationId,omitempty"`
+	Revision               int    `json:"revision"`
+	CreatedAt              string `json:"createdAt,omitempty"`
+	UpdatedAt              string `json:"updatedAt,omitempty"`
 }
 
 type SyncFile struct {
 	Path      string `json:"path"`
 	Key       string `json:"key,omitempty"`
 	SizeBytes int64  `json:"sizeBytes"`
+	SHA256    string `json:"sha256,omitempty"`
 }
 
 type SyncBatch struct {
-	ID             string     `json:"id"`
-	WorkspaceID    string     `json:"workspaceId"`
-	JobID          string     `json:"jobId"`
-	RunKey         string     `json:"runKey"`
-	Status         string     `json:"status"`
-	StagingPath    string     `json:"stagingPath"`
-	StorageMode    string     `json:"storageMode"`
-	Files          []SyncFile `json:"files"`
-	ManifestPath   string     `json:"manifestPath"`
-	WatermarkStart string     `json:"watermarkStart"`
-	WatermarkEnd   string     `json:"watermarkEnd"`
-	RowCount       int64      `json:"rowCount"`
-	AssetVersionID string     `json:"assetVersionId,omitempty"`
-	DLTStatePath   string     `json:"dltStatePath"`
-	LogText        string     `json:"logText"`
-	Error          string     `json:"error"`
-	CreatedAt      string     `json:"createdAt"`
-	UpdatedAt      string     `json:"updatedAt"`
+	ID                 string     `json:"id"`
+	WorkspaceID        string     `json:"workspaceId"`
+	JobID              string     `json:"jobId"`
+	RunKey             string     `json:"runKey"`
+	Status             string     `json:"status"`
+	StagingPath        string     `json:"stagingPath"`
+	StorageMode        string     `json:"storageMode"`
+	Files              []SyncFile `json:"files"`
+	ManifestPath       string     `json:"manifestPath"`
+	WatermarkStart     string     `json:"watermarkStart"`
+	WatermarkEnd       string     `json:"watermarkEnd"`
+	RowCount           int64      `json:"rowCount"`
+	AssetVersionID     string     `json:"assetVersionId,omitempty"`
+	DLTStatePath       string     `json:"dltStatePath"`
+	LogText            string     `json:"logText"`
+	Error              string     `json:"error"`
+	BatchKey           string     `json:"batchKey,omitempty"`
+	PublicationID      string     `json:"publicationId,omitempty"`
+	DefinitionHash     string     `json:"definitionHash,omitempty"`
+	InputHash          string     `json:"inputHash,omitempty"`
+	CandidateHash      string     `json:"candidateHash,omitempty"`
+	DuckLakeSnapshotID int64      `json:"ducklakeSnapshotId,omitempty"`
+	CreatedAt          string     `json:"createdAt"`
+	UpdatedAt          string     `json:"updatedAt"`
 }
 
 type ModelParam struct {
@@ -414,6 +429,7 @@ type SqlModel struct {
 
 type ModelBuild struct {
 	ID                  string            `json:"id"`
+	PublicationID       string            `json:"publicationId,omitempty"`
 	WorkspaceID         string            `json:"workspaceId"`
 	ModelID             string            `json:"modelId"`
 	RunKey              string            `json:"runKey"`

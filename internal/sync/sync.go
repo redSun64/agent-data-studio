@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/redSun64/agent-data-studio/internal/direct"
+	"github.com/redSun64/agent-data-studio/internal/ducklake"
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/policy"
@@ -27,15 +28,18 @@ import (
 var dltRunnerScript string
 
 type Runner struct {
-	Snapshot  *model.SyncJob
-	SecretDir string
-	Store     *store.Store
-	Engine    *engine.Engine
-	DataDir   string
+	Snapshot       *model.SyncJob
+	SecretDir      string
+	Store          *store.Store
+	Engine         *engine.Engine
+	DataDir        string
+	DuckLake       *ducklake.Manager
+	TestCrashPoint string
 }
 
 type RunRequest struct {
-	RunKey string `json:"runKey"`
+	RunKey         string `json:"runKey"`
+	TestCrashPoint string `json:"testCrashPoint,omitempty"`
 }
 
 type RunOutcome struct {
@@ -157,6 +161,13 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	if r.Snapshot != nil {
 		job = *r.Snapshot
 	}
+	ws, err := r.Store.GetWorkspace(ctx, wsID)
+	if err != nil {
+		return RunOutcome{}, err
+	}
+	if ws.DuckLakeEnabled && job.StorageMode != "local" {
+		return RunOutcome{}, fmt.Errorf("启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，不支持 S3 存储")
+	}
 	conn, err := r.Store.GetConnection(ctx, wsID, job.ConnectionID)
 	if err != nil {
 		return RunOutcome{}, fmt.Errorf("同步任务引用的连接不存在")
@@ -170,6 +181,11 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	runKey, batch, reuse, err := chooseRunKey(r.Store, ctx, job, requestedRunKey)
 	if err != nil {
 		return RunOutcome{}, err
+	}
+	if ws.DuckLakeEnabled && !reuse {
+		if err := r.checkDuckLakeWritable(ctx, ws, ""); err != nil {
+			return RunOutcome{}, err
+		}
 	}
 	started := time.Now()
 	jobRoot := filepath.Join(r.DataDir, "workspaces", wsID, "sync", job.ID)
@@ -467,6 +483,13 @@ func (r *Runner) publishStaged(ctx context.Context, job model.SyncJob, conn mode
 				batch.Files = append(batch.Files, model.SyncFile{Path: f, SizeBytes: st.Size()})
 			}
 		}
+	}
+	ws, werr := r.Store.GetWorkspace(ctx, job.WorkspaceID)
+	if werr != nil {
+		return RunOutcome{}, werr
+	}
+	if ws.DuckLakeEnabled {
+		return r.publishStagedDuckLake(ctx, ws, job, conn, batch, runKey, jobRoot, reused)
 	}
 	if len(batch.Files) == 0 {
 		msg := "暂存批次缺少文件清单，请重新运行同步"

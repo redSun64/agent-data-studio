@@ -118,9 +118,10 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 }
 
 type createWorkspaceReq struct {
-	Slug        string `json:"slug"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Slug            string `json:"slug"`
+	Name            string `json:"name"`
+	Description     string `json:"description"`
+	DuckLakeEnabled bool   `json:"ducklakeEnabled"`
 }
 
 func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +138,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = req.Slug
 	}
-	ws, err := s.store.CreateWorkspace(r.Context(), model.Workspace{Slug: req.Slug, Name: req.Name, Description: req.Description, AutonomyPolicy: "review_required"})
+	ws, err := s.store.CreateWorkspace(r.Context(), model.Workspace{Slug: req.Slug, Name: req.Name, Description: req.Description, AutonomyPolicy: "review_required", DuckLakeEnabled: req.DuckLakeEnabled})
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "conflict", "工作空间标识已存在")
 		return
@@ -256,10 +257,11 @@ func (s *Server) handleGetWorkspace(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePatchWorkspace(w http.ResponseWriter, r *http.Request) {
 	ws := workspaceFrom(r)
 	var req struct {
-		Name           *string   `json:"name"`
-		Description    *string   `json:"description"`
-		AutonomyPolicy *string   `json:"autonomyPolicy"`
-		AssetFolders   *[]string `json:"assetFolders"`
+		Name            *string   `json:"name"`
+		Description     *string   `json:"description"`
+		AutonomyPolicy  *string   `json:"autonomyPolicy"`
+		AssetFolders    *[]string `json:"assetFolders"`
+		DuckLakeEnabled *bool     `json:"ducklakeEnabled"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
@@ -282,6 +284,12 @@ func (s *Server) handlePatchWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.AssetFolders != nil {
 		ws.AssetFolders = *req.AssetFolders
+	}
+	if req.DuckLakeEnabled != nil {
+		ws.DuckLakeEnabled = *req.DuckLakeEnabled
+		if ws.DuckLakeEnabled && ws.DuckLakeCatalogID == "" {
+			ws.DuckLakeCatalogID = store.NewID("dl")
+		}
 	}
 	if err := s.store.UpdateWorkspace(r.Context(), ws); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())

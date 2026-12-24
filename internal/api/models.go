@@ -15,7 +15,7 @@ import (
 )
 
 func (s *Server) modelRunner() *models.Runner {
-	return &models.Runner{Store: s.store, Engine: s.engine, DataDir: s.cfg.DataDir}
+	return &models.Runner{Store: s.store, Engine: s.engine, DataDir: s.cfg.DataDir, DuckLake: s.duckLake}
 }
 
 func validateModelPayload(m *model.SqlModel) error {
@@ -238,7 +238,12 @@ func (s *Server) handleBuildModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "runKey 格式非法")
 		return
 	}
-	build, err := s.modelRunner().Build(r.Context(), ws.ID, modelID, req.RunKey)
+	mrunner := s.modelRunner()
+	if !s.allowDuckLakeTestFault(w, r, req.TestCrashPoint) {
+		return
+	}
+	mrunner.TestCrashPoint = req.TestCrashPoint
+	build, err := mrunner.Build(r.Context(), ws.ID, modelID, req.RunKey)
 	if build.ID != "" {
 		diags, compiled := models.ParseBuildResponse(build)
 		if err != nil {

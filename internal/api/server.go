@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/redSun64/agent-data-studio/internal/config"
+	"github.com/redSun64/agent-data-studio/internal/ducklake"
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/store"
@@ -34,17 +36,25 @@ type Server struct {
 	controlMCPHTTP http.Handler
 	importMu       sync.Mutex
 	wf             *workflow.Manager
+	duckLake       *ducklake.Manager
 }
 
 func NewServer(cfg config.Config, st *store.Store, eng *engine.Engine, webFS fs.FS) *Server {
 	s := &Server{cfg: cfg, store: st, engine: eng, hub: NewHub(), webFS: webFS}
+	dl := ducklake.NewManager(st, cfg.DataDir)
+	eng.PinResolver = dl
+	s.duckLake = dl
 	s.initMCPHandler()
 	mgr := workflow.NewManager(st, eng, cfg.DataDir, cfg.MaxConcurrentRuns)
+	mgr.DuckLake = dl
 	mgr.Notify = func(wsID, typ string, data any) { s.hub.Publish(wsID, typ, data) }
 	mgr.Audit = func(wsID, category, level, actor, action, target string, durationMs int64, detail string) {
 		s.audit(wsID, category, level, actor, action, target, durationMs, detail)
 	}
 	s.wf = mgr
+	if err := dl.RecoverAll(context.Background()); err != nil {
+		slog.Warn("ducklake startup recovery", "err", err)
+	}
 	mgr.Start(context.Background())
 	s.mux = s.routes()
 	return s
@@ -147,6 +157,9 @@ func (s *Server) routes() http.Handler {
 			ws.Post("/yaml/validate", s.handleValidateYAML)
 			ws.Post("/yaml/apply", s.handleApplyYAML)
 			ws.Get("/audit", s.handleListAudit)
+			ws.Get("/ducklake/status", s.handleDuckLakeStatus)
+			ws.Post("/ducklake/recover", s.handleDuckLakeRecover)
+			ws.Post("/ducklake/unblock", s.handleDuckLakeUnblock)
 			ws.Get("/api-keys", s.handleListAPIKeys)
 			ws.Post("/api-keys", s.handleCreateAPIKey)
 			ws.Delete("/api-keys/{keyId}", s.handleRevokeAPIKey)

@@ -78,7 +78,7 @@ func validateSyncJob(j model.SyncJob) error {
 }
 
 func (s *Server) syncRunner() *sync.Runner {
-	return &sync.Runner{Store: s.store, Engine: s.engine, DataDir: s.cfg.DataDir}
+	return &sync.Runner{Store: s.store, Engine: s.engine, DataDir: s.cfg.DataDir, DuckLake: s.duckLake}
 }
 
 func (s *Server) handleListSyncJobs(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +128,10 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validateSyncJob(j); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	if ws.DuckLakeEnabled && j.StorageMode != "local" {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，S3 同步未覆盖")
 		return
 	}
 	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
@@ -230,6 +234,10 @@ func (s *Server) handleUpdateSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
+	if ws.DuckLakeEnabled && j.StorageMode != "local" {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，S3 同步未覆盖")
+		return
+	}
 	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
 	if err != nil || conn.Purpose != "sync" || !conn.AllowSync || conn.AllowDirectQuery {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务只能使用同步入仓用途的连接")
@@ -263,7 +271,12 @@ func (s *Server) handleRunSyncJob(w http.ResponseWriter, r *http.Request) {
 	jobID := chi.URLParam(r, "jobId")
 	var req sync.RunRequest
 	_ = decodeJSON(r, &req)
-	outcome, err := s.syncRunner().Run(r.Context(), ws.ID, jobID, req.RunKey)
+	runner := s.syncRunner()
+	if !s.allowDuckLakeTestFault(w, r, req.TestCrashPoint) {
+		return
+	}
+	runner.TestCrashPoint = req.TestCrashPoint
+	outcome, err := runner.Run(r.Context(), ws.ID, jobID, req.RunKey)
 	if err != nil {
 		if outcome.Batch.ID != "" {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{

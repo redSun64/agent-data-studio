@@ -15,6 +15,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"github.com/redSun64/agent-data-studio/internal/ducklake"
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/store"
@@ -28,6 +29,7 @@ type Manager struct {
 	Store         *store.Store
 	Engine        *engine.Engine
 	DataDir       string
+	DuckLake      *ducklake.Manager
 	MaxConcurrent int
 	Notify        func(wsID, typ string, data any)
 	Audit         func(wsID, category, level, actor, action, target string, durationMs int64, detail string)
@@ -47,7 +49,7 @@ func NewManager(st *store.Store, eng *engine.Engine, dataDir string, maxConcurre
 		maxConcurrent = 2
 	}
 	return &Manager{
-		Store: st, Engine: eng, DataDir: dataDir, MaxConcurrent: maxConcurrent,
+		Store: st, Engine: eng, DataDir: dataDir, DuckLake: ducklake.NewManager(st, dataDir), MaxConcurrent: maxConcurrent,
 		active: map[string]context.CancelFunc{}, wakeCh: make(chan struct{}, 1),
 	}
 }

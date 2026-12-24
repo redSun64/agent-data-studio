@@ -186,7 +186,7 @@ func (s *Server) callMCPTool(ctx context.Context, mc *mcpReqCtx, tv model.ToolVe
 	}
 	pins := make([]model.AssetPin, 0, len(tv.Assets))
 	for _, a := range tv.Assets {
-		pins = append(pins, model.AssetPin{AssetID: a.AssetID, Name: a.Name, Schema: a.Schema, Version: a.Version, VersionID: a.VersionID, Path: a.Path, Columns: a.Columns})
+		pins = append(pins, model.AssetPin{AssetID: a.AssetID, Name: a.Name, Schema: a.Schema, Version: a.Version, VersionID: a.VersionID, Path: a.Path, Files: a.Files, Columns: a.Columns, DuckLake: a.DuckLake})
 	}
 	cfg := toolPayload{
 		ID: tv.ToolID, Name: tv.Name, Description: tv.Description, SourceMode: tv.SourceMode, ConnectionID: tv.ConnectionID,

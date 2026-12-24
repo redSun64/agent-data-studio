@@ -17,6 +17,7 @@ import (
 
 	_ "github.com/marcboeker/go-duckdb/v2"
 
+	"github.com/redSun64/agent-data-studio/internal/ducklake"
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/policy"
@@ -25,11 +26,13 @@ import (
 )
 
 type Runner struct {
-	InputVersions map[string]string
-	BizDate       string
-	Store         *store.Store
-	Engine        *engine.Engine
-	DataDir       string
+	InputVersions  map[string]string
+	BizDate        string
+	Store          *store.Store
+	Engine         *engine.Engine
+	DataDir        string
+	DuckLake       *ducklake.Manager
+	TestCrashPoint string
 }
 
 var activeBuilds sync.Map
@@ -43,7 +46,8 @@ type PreviewRequest struct {
 }
 
 type BuildRequest struct {
-	RunKey string `json:"runKey"`
+	RunKey         string `json:"runKey"`
+	TestCrashPoint string `json:"testCrashPoint,omitempty"`
 }
 
 type Diagnostic struct {
@@ -423,6 +427,11 @@ func parquetExpr(files []string) string {
 // preloadInputs creates the isolated DuckDB target database with immutable
 // input snapshots loaded as main.<asset>.
 func (r *Runner) preloadInputs(ctx context.Context, dbPath string, pins []model.AssetPin, closure []model.SqlModel, previous map[string]model.AssetPin) error {
+	resolvedPins, err := r.Engine.ResolvePins(ctx, pins)
+	if err != nil {
+		return err
+	}
+	pins = resolvedPins
 	db, err := sql.Open("duckdb", dbPath)
 	if err != nil {
 		return err
@@ -454,7 +463,17 @@ func (r *Runner) preloadInputs(ctx context.Context, dbPath string, pins []model.
 			continue
 		}
 		prev, ok := previous[m.ID]
-		if !ok || (prev.Path == "" && len(prev.Files) == 0) {
+		if !ok {
+			continue
+		}
+		if prev.DuckLake != nil {
+			resolved, rerr := r.Engine.ResolvePins(ctx, []model.AssetPin{prev})
+			if rerr != nil {
+				return rerr
+			}
+			prev = resolved[0]
+		}
+		if prev.Path == "" && len(prev.Files) == 0 {
 			continue
 		}
 		files := prev.Files
@@ -576,6 +595,13 @@ func (r *Runner) BuildWithModels(ctx context.Context, wsID string, target model.
 }
 
 func (r *Runner) buildTarget(ctx context.Context, wsID string, target model.SqlModel, snapshot []model.SqlModel, runKey string) (model.ModelBuild, error) {
+	ws, werr := r.Store.GetWorkspace(ctx, wsID)
+	if werr != nil {
+		return model.ModelBuild{}, werr
+	}
+	if ws.DuckLakeEnabled {
+		return r.buildTargetDuckLake(ctx, ws, target, snapshot, runKey)
+	}
 	modelID := target.ID
 	if strings.TrimSpace(target.SQL) == "" {
 		return model.ModelBuild{}, fmt.Errorf("模型 SQL 不能为空")
@@ -628,7 +654,7 @@ func (r *Runner) buildTarget(ctx context.Context, wsID string, target model.SqlM
 				}
 				if a.CurrentVersionID != "" {
 					if v, err := r.Store.GetAssetVersion(ctx, a.CurrentVersionID); err == nil {
-						previous[m.ID] = model.AssetPin{AssetID: a.ID, Name: a.Name, Schema: a.Schema, Version: v.Version, VersionID: v.ID, Path: v.StoragePath, Files: v.Files, Columns: v.Columns}
+						previous[m.ID] = model.AssetPin{AssetID: a.ID, Name: a.Name, Schema: a.Schema, Version: v.Version, VersionID: v.ID, Path: v.StoragePath, Files: v.Files, Columns: v.Columns, DuckLake: v.DuckLake}
 						inputVersions[a.ID] = a.CurrentVersionID
 					}
 				}

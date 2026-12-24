@@ -187,12 +187,12 @@ func (s *Store) UpdateModelRuntime(ctx context.Context, wsID, id, status, buildI
 	return err
 }
 
-const buildCols = `id, workspace_id, model_id, run_key, status, exit_code, started_at, finished_at, duration_ms, log_text, compiled_sql, manifest_json, run_results_json, error, candidate_dir, output_files_json, input_versions_json, published_version_ids_json, published_at, created_at`
+const buildCols = `id, workspace_id, model_id, run_key, status, exit_code, started_at, finished_at, duration_ms, log_text, compiled_sql, manifest_json, run_results_json, error, candidate_dir, output_files_json, input_versions_json, published_version_ids_json, published_at, publication_id, created_at`
 
 func scanBuild(row interface{ Scan(...any) error }) (model.ModelBuild, error) {
 	var b model.ModelBuild
 	var manifest, runResults, outputFiles, inputs, published string
-	err := row.Scan(&b.ID, &b.WorkspaceID, &b.ModelID, &b.RunKey, &b.Status, &b.ExitCode, &b.StartedAt, &b.FinishedAt, &b.DurationMs, &b.LogText, &b.CompiledSQL, &manifest, &runResults, &b.Error, &b.CandidateDir, &outputFiles, &inputs, &published, &b.PublishedAt, &b.CreatedAt)
+	err := row.Scan(&b.ID, &b.WorkspaceID, &b.ModelID, &b.RunKey, &b.Status, &b.ExitCode, &b.StartedAt, &b.FinishedAt, &b.DurationMs, &b.LogText, &b.CompiledSQL, &manifest, &runResults, &b.Error, &b.CandidateDir, &outputFiles, &inputs, &published, &b.PublishedAt, &b.PublicationID, &b.CreatedAt)
 	if err != nil {
 		return b, err
 	}
@@ -279,9 +279,9 @@ func (s *Store) CreateModelBuild(ctx context.Context, b model.ModelBuild) (model
 	outputs, _ := json.Marshal(b.OutputFiles)
 	inputs, _ := json.Marshal(b.InputVersions)
 	published, _ := json.Marshal(b.PublishedVersionIDs)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO model_builds (id, workspace_id, model_id, run_key, status, exit_code, started_at, finished_at, duration_ms, log_text, compiled_sql, manifest_json, run_results_json, error, candidate_dir, output_files_json, input_versions_json, published_version_ids_json, published_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		b.ID, b.WorkspaceID, b.ModelID, b.RunKey, b.Status, b.ExitCode, b.StartedAt, b.FinishedAt, b.DurationMs, b.LogText, b.CompiledSQL, manifest, runResults, b.Error, b.CandidateDir, string(outputs), string(inputs), string(published), b.PublishedAt, b.CreatedAt)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO model_builds (id, workspace_id, model_id, run_key, status, exit_code, started_at, finished_at, duration_ms, log_text, compiled_sql, manifest_json, run_results_json, error, candidate_dir, output_files_json, input_versions_json, published_version_ids_json, published_at, publication_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		b.ID, b.WorkspaceID, b.ModelID, b.RunKey, b.Status, b.ExitCode, b.StartedAt, b.FinishedAt, b.DurationMs, b.LogText, b.CompiledSQL, manifest, runResults, b.Error, b.CandidateDir, string(outputs), string(inputs), string(published), b.PublishedAt, b.PublicationID, b.CreatedAt)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.ModelBuild{}, ErrConflict
@@ -297,8 +297,8 @@ func (s *Store) UpdateModelBuild(ctx context.Context, b model.ModelBuild) error 
 	outputs, _ := json.Marshal(b.OutputFiles)
 	inputs, _ := json.Marshal(b.InputVersions)
 	published, _ := json.Marshal(b.PublishedVersionIDs)
-	_, err := s.db.ExecContext(ctx, `UPDATE model_builds SET status=?, exit_code=?, finished_at=?, duration_ms=?, log_text=?, compiled_sql=?, manifest_json=?, run_results_json=?, error=?, candidate_dir=?, output_files_json=?, input_versions_json=?, published_version_ids_json=?, published_at=? WHERE id=?`,
-		b.Status, b.ExitCode, b.FinishedAt, b.DurationMs, b.LogText, b.CompiledSQL, manifest, runResults, b.Error, b.CandidateDir, string(outputs), string(inputs), string(published), b.PublishedAt, b.ID)
+	_, err := s.db.ExecContext(ctx, `UPDATE model_builds SET status=?, exit_code=?, finished_at=?, duration_ms=?, log_text=?, compiled_sql=?, manifest_json=?, run_results_json=?, error=?, candidate_dir=?, output_files_json=?, input_versions_json=?, published_version_ids_json=?, published_at=?, publication_id=? WHERE id=?`,
+		b.Status, b.ExitCode, b.FinishedAt, b.DurationMs, b.LogText, b.CompiledSQL, manifest, runResults, b.Error, b.CandidateDir, string(outputs), string(inputs), string(published), b.PublishedAt, b.PublicationID, b.ID)
 	return err
 }
 

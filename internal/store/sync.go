@@ -10,14 +10,14 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 )
 
-const syncJobCols = `id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, revision, created_at, updated_at`
+const syncJobCols = `id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, confirmed_batch_id, confirmed_batch_key, confirmed_publication_id, revision, created_at, updated_at`
 
 func scanSyncJob(row interface{ Scan(...any) error }) (model.SyncJob, error) {
 	var j model.SyncJob
 	var pathStyle int
 	err := row.Scan(&j.ID, &j.WorkspaceID, &j.ConnectionID, &j.Name, &j.Description, &j.SourceSchema, &j.SourceTable, &j.TargetTable, &j.PrimaryKey, &j.CursorField,
 		&j.Mode, &j.StorageMode, &j.S3Endpoint, &j.S3Bucket, &j.S3Prefix, &j.S3Region, &pathStyle, &j.S3AccessRef, &j.S3SecretRef,
-		&j.Status, &j.LastRunAt, &j.LastError, &j.ConfirmedWatermark, &j.CurrentAssetID, &j.Revision, &j.CreatedAt, &j.UpdatedAt)
+		&j.Status, &j.LastRunAt, &j.LastError, &j.ConfirmedWatermark, &j.CurrentAssetID, &j.ConfirmedBatchID, &j.ConfirmedBatchKey, &j.ConfirmedPublicationID, &j.Revision, &j.CreatedAt, &j.UpdatedAt)
 	j.S3PathStyle = pathStyle != 0
 	return j, err
 }
@@ -72,11 +72,11 @@ func (s *Store) CreateSyncJob(ctx context.Context, j model.SyncJob) (model.SyncJ
 	if j.S3PathStyle {
 		ps = 1
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_jobs (id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, revision, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_jobs (id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, confirmed_batch_id, confirmed_batch_key, confirmed_publication_id, revision, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		j.ID, j.WorkspaceID, j.ConnectionID, j.Name, j.Description, j.SourceSchema, j.SourceTable, j.TargetTable, j.PrimaryKey, j.CursorField,
 		j.Mode, j.StorageMode, j.S3Endpoint, j.S3Bucket, j.S3Prefix, j.S3Region, ps, j.S3AccessRef, j.S3SecretRef,
-		j.Status, j.LastRunAt, j.LastError, j.ConfirmedWatermark, j.CurrentAssetID, j.Revision, now, now)
+		j.Status, j.LastRunAt, j.LastError, j.ConfirmedWatermark, j.CurrentAssetID, j.ConfirmedBatchID, j.ConfirmedBatchKey, j.ConfirmedPublicationID, j.Revision, now, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.SyncJob{}, ErrConflict
@@ -138,13 +138,13 @@ func (s *Store) UpdateSyncJobRuntime(ctx context.Context, wsID, id, status, last
 	return err
 }
 
-const syncBatchCols = `id, workspace_id, job_id, run_key, status, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, asset_version_id, dlt_state_path, log_text, error, created_at, updated_at`
+const syncBatchCols = `id, workspace_id, job_id, run_key, status, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, asset_version_id, dlt_state_path, log_text, error, batch_key, publication_id, definition_hash, input_hash, candidate_hash, ducklake_snapshot_id, created_at, updated_at`
 
 func scanSyncBatch(row interface{ Scan(...any) error }) (model.SyncBatch, error) {
 	var b model.SyncBatch
 	var files string
 	err := row.Scan(&b.ID, &b.WorkspaceID, &b.JobID, &b.RunKey, &b.Status, &b.StagingPath, &b.StorageMode, &files, &b.ManifestPath,
-		&b.WatermarkStart, &b.WatermarkEnd, &b.RowCount, &b.AssetVersionID, &b.DLTStatePath, &b.LogText, &b.Error, &b.CreatedAt, &b.UpdatedAt)
+		&b.WatermarkStart, &b.WatermarkEnd, &b.RowCount, &b.AssetVersionID, &b.DLTStatePath, &b.LogText, &b.Error, &b.BatchKey, &b.PublicationID, &b.DefinitionHash, &b.InputHash, &b.CandidateHash, &b.DuckLakeSnapshotID, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
 		return b, err
 	}
@@ -210,11 +210,11 @@ func (s *Store) UpsertSyncBatch(ctx context.Context, b model.SyncBatch) (model.S
 		b.CreatedAt = now
 	}
 	files, _ := json.Marshal(b.Files)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_batches (id, workspace_id, job_id, run_key, status, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, asset_version_id, dlt_state_path, log_text, error, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(job_id, run_key) DO UPDATE SET status=excluded.status, staging_path=excluded.staging_path, storage_mode=excluded.storage_mode, files_json=excluded.files_json, manifest_path=excluded.manifest_path, watermark_start=excluded.watermark_start, watermark_end=excluded.watermark_end, row_count=excluded.row_count, asset_version_id=excluded.asset_version_id, dlt_state_path=excluded.dlt_state_path, log_text=excluded.log_text, error=excluded.error, updated_at=excluded.updated_at`,
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_batches (id, workspace_id, job_id, run_key, status, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, asset_version_id, dlt_state_path, log_text, error, batch_key, publication_id, definition_hash, input_hash, candidate_hash, ducklake_snapshot_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(job_id, run_key) DO UPDATE SET status=excluded.status, staging_path=excluded.staging_path, storage_mode=excluded.storage_mode, files_json=excluded.files_json, manifest_path=excluded.manifest_path, watermark_start=excluded.watermark_start, watermark_end=excluded.watermark_end, row_count=excluded.row_count, asset_version_id=excluded.asset_version_id, dlt_state_path=excluded.dlt_state_path, log_text=excluded.log_text, error=excluded.error, batch_key=excluded.batch_key, publication_id=excluded.publication_id, definition_hash=excluded.definition_hash, input_hash=excluded.input_hash, candidate_hash=excluded.candidate_hash, ducklake_snapshot_id=excluded.ducklake_snapshot_id, updated_at=excluded.updated_at`,
 		b.ID, b.WorkspaceID, b.JobID, b.RunKey, b.Status, b.StagingPath, b.StorageMode, string(files), b.ManifestPath,
-		b.WatermarkStart, b.WatermarkEnd, b.RowCount, b.AssetVersionID, b.DLTStatePath, b.LogText, b.Error, b.CreatedAt, now)
+		b.WatermarkStart, b.WatermarkEnd, b.RowCount, b.AssetVersionID, b.DLTStatePath, b.LogText, b.Error, b.BatchKey, b.PublicationID, b.DefinitionHash, b.InputHash, b.CandidateHash, b.DuckLakeSnapshotID, b.CreatedAt, now)
 	if err != nil {
 		return b, err
 	}

@@ -130,6 +130,32 @@ func (e *Engine) InspectParquetFiles(ctx context.Context, files []string, limit 
 	return cols, data, count, nil
 }
 
+// CheckPrimaryKey validates that a staged batch has no NULL primary keys and
+// no duplicate primary keys. It is used before DuckLake raw publication.
+func (e *Engine) CheckPrimaryKey(ctx context.Context, files []string, primaryKey string) (int64, int64, error) {
+	if len(files) == 0 {
+		return 0, 0, fmt.Errorf("没有可校验的 Parquet 文件")
+	}
+	if primaryKey == "" {
+		return 0, 0, fmt.Errorf("主键字段不能为空")
+	}
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		return 0, 0, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	pk := quoteIdent(primaryKey)
+	sqlText := "SELECT COUNT(*) FILTER (WHERE " + pk + " IS NULL), " +
+		"COUNT(*) FILTER (WHERE " + pk + " IS NOT NULL) - COUNT(DISTINCT " + pk + ") " +
+		"FROM " + parquetReadExpr(files)
+	var nulls, dups int64
+	if err := db.QueryRowContext(ctx, sqlText).Scan(&nulls, &dups); err != nil {
+		return 0, 0, err
+	}
+	return nulls, dups, nil
+}
+
 // ScalarString computes a single text value from Parquet files, used for
 // watermark extraction.
 func (e *Engine) ScalarString(ctx context.Context, files []string, expr string) (string, error) {

@@ -16,8 +16,22 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 )
 
+type PinResolver interface {
+	ResolvePins(ctx context.Context, pins []model.AssetPin) ([]model.AssetPin, error)
+}
+
 type Engine struct {
-	DataDir string
+	DataDir     string
+	PinResolver PinResolver
+}
+
+// ResolvePins materializes storage references (e.g. DuckLake snapshots) into
+// readable immutable Parquet paths while keeping legacy pins unchanged.
+func (e *Engine) ResolvePins(ctx context.Context, pins []model.AssetPin) ([]model.AssetPin, error) {
+	if e.PinResolver == nil {
+		return pins, nil
+	}
+	return e.PinResolver.ResolvePins(ctx, pins)
 }
 
 type QueryOptions struct {
@@ -265,7 +279,7 @@ func CurrentPins(assets []model.Asset, versions map[string]model.AssetVersion) [
 		if !ok {
 			continue
 		}
-		out = append(out, model.AssetPin{AssetID: a.ID, Name: a.Name, Schema: a.Schema, Version: v.Version, VersionID: v.ID, Path: v.StoragePath, Columns: v.Columns})
+		out = append(out, model.AssetPin{AssetID: a.ID, Name: a.Name, Schema: a.Schema, Version: v.Version, VersionID: v.ID, Path: v.StoragePath, Files: v.Files, Columns: v.Columns, DuckLake: v.DuckLake})
 	}
 	return out
 }
@@ -290,6 +304,11 @@ func (e *Engine) ExecutePrepared(ctx context.Context, pins []model.AssetPin, exe
 	if err := ValidateSQL(execSQL); err != nil {
 		return QueryResult{}, err
 	}
+	resolvedPins, rerr := e.ResolvePins(ctx, pins)
+	if rerr != nil {
+		return QueryResult{}, rerr
+	}
+	pins = resolvedPins
 	if detectSQL == "" {
 		detectSQL = execSQL
 	}
@@ -323,7 +342,10 @@ func (e *Engine) ExecutePrepared(ctx context.Context, pins []model.AssetPin, exe
 	schemas := map[string]bool{"main": true}
 	for _, id := range inputs {
 		p := pinByID[id]
-		if p.Path == "" {
+		if p.Path == "" && len(p.Files) == 0 {
+			if p.DuckLake != nil {
+				return QueryResult{}, fmt.Errorf("资产 %s 的 DuckLake 快照未能解析为读取文件", p.Name)
+			}
 			continue
 		}
 		if p.Schema == "" {

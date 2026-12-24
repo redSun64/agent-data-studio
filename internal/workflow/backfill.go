@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/redSun64/agent-data-studio/internal/ducklake"
+	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/store"
 )
@@ -45,7 +47,14 @@ func (m *Manager) backfill(ctx context.Context, run model.Run) (*Manager, error)
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{Store: st, DataDir: dir, Engine: m.Engine}, nil
+	readRoot := dir
+	if m.DuckLake != nil && m.DuckLake.DataDir != "" {
+		readRoot = m.DuckLake.DataDir
+	}
+	isoLake := ducklake.NewIsolatedManager(st, dir, readRoot)
+	isoEngine := engine.New(dir)
+	isoEngine.PinResolver = isoLake
+	return &Manager{Store: st, DataDir: dir, Engine: isoEngine, DuckLake: isoLake}, nil
 }
 
 func applyOutputs(snap runSnapshot, step model.RunStep) {

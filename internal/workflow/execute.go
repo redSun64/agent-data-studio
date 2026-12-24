@@ -342,7 +342,7 @@ func (m *Manager) executeStep(ctx context.Context, run model.Run, rs model.RunSt
 	start := time.Now()
 	switch rs.Kind {
 	case "sync":
-		r := &syncpkg.Runner{Store: m.Store, Engine: m.Engine, DataDir: m.DataDir, SecretDir: owner.DataDir}
+		r := &syncpkg.Runner{Store: m.Store, Engine: m.Engine, DataDir: m.DataDir, SecretDir: owner.DataDir, DuckLake: m.DuckLake}
 		for _, job := range snap.SyncJobs {
 			if job.ID == rs.Ref {
 				if run.Trigger == "backfill" {
@@ -391,7 +391,7 @@ func (m *Manager) executeStep(ctx context.Context, run model.Run, rs model.RunSt
 		if !found {
 			return stepOutcome{}, fmt.Errorf("模型 %s 不存在或输入快照缺失", rs.Ref)
 		}
-		r := &models.Runner{Store: m.Store, Engine: m.Engine, DataDir: m.DataDir, InputVersions: snap.AssetVersions, BizDate: run.BizDate}
+		r := &models.Runner{Store: m.Store, Engine: m.Engine, DataDir: m.DataDir, DuckLake: m.DuckLake, InputVersions: snap.AssetVersions, BizDate: run.BizDate}
 		build, err := r.BuildWithModels(ctx, run.WorkspaceID, target, snap.Models, stepRunKey(run.ID, rs.StepID, "model"))
 		output := map[string]any{"modelId": target.ID, "buildId": build.ID, "runKey": build.RunKey}
 		if build.ID != "" {
@@ -498,7 +498,7 @@ func (m *Manager) scheduleStandaloneModel(ctx context.Context, wsID string, mdl 
 		defer m.wg.Done()
 		bg := context.Background()
 		_ = m.appendLog(bg, wsID, run.ID, "info", "", fmt.Sprintf("独立模型定时触发：%s，业务日 %s", mdl.Name, bizDate))
-		r := &models.Runner{Store: m.Store, Engine: m.Engine, DataDir: m.DataDir}
+		r := &models.Runner{Store: m.Store, Engine: m.Engine, DataDir: m.DataDir, DuckLake: m.DuckLake}
 		build, berr := r.Build(ctx, wsID, mdl.ID, runKey)
 		run.FinishedAt = model.NowISO()
 		run.DurationMs = 0
