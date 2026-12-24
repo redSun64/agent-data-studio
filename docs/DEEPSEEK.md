@@ -1,5 +1,7 @@
 # DeepSeek 交接提示词 · 仅二期
 
+> 二期历史交接记录。请从 [当前状态与模型交接](CURRENT_HANDOFF.md) 接手最新工作。
+
 请接手 D:/agent-data-studio。一期已验收，基线 adbd86e。先读 D:/agent-home/AGENTS.md，核对当前分支和本地改动，保留他人工作。读 README.md 和 docs/DEVELOPMENT.md 中的二期、SQL 模型执行契约与共用验收数据，按需查 docs/TECH_STACK.md、docs/WORKBENCH.md 和 samples/deps。直接实现，无需分步确认。
 
 本轮只做二期，交付两条可从现有页面操作的真实路径。

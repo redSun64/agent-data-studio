@@ -30,7 +30,9 @@
 - [x] Codex 已完成修复轮独立复验。
 - [ ] 最终性能专项（三期功能完成后）扩容后验证亿行底表、5000 条/秒混合负载与真实源端采集。
 
-## 后续扩展
+## 当前待办
+
+接手前先读[当前状态与模型交接](CURRENT_HANDOFF.md)。按本轮目标做快速验证，性能专项统一放在功能之后。
 
 - [x] DuckLake 独立验证通过，覆盖本地 Parquet、快照回读、发布中断和位点对账。见[复跑与验收记录](../samples/deps/ducklake/README.md)。
 - [x] DuckLake 正式路径试点通过。独立工作空间跑通 PostgreSQL 同步、dbt、快照回读、中断恢复、位点对账和 MCP 固定版本。见[试点验收](DUCKLAKE_INTEGRATION.md#正式路径试点验收)。
@@ -40,7 +42,10 @@
 - [ ] 最终性能专项覆盖大表同步、dbt 和查询并发、写入与导出成本、快照及小文件增长和恢复耗时。
 
 - [ ] 二期遗留：代码审查与 Linux/浏览器/MCP 全链路复验（见 PHASE2_REPORT.md 未测项）；S3 一致性与旧版本在途读取；预置工具包与 MCP Apps 完整页面接入。
-- [ ] MySQL、更多数据库与 HTTP 分页连接器，原生 Binlog / WAL 采集、位点衔接、模式演化、死信及背压。
+- [x] MySQL/MariaDB 与 SQL Server 正式入仓、直连和 MCP；OceanBase、Kingbase 的兼容方言路径已有协议夹具验证。见[多数据源验收](MULTIDATASOURCE.md)。
+- [ ] 用 OceanBase MySQL 模式、Kingbase PostgreSQL 兼容模式实库复核，覆盖元数据和水位增量；补企业证书配置验证。
+- [ ] 扩展 Oracle、达梦和 HTTP 分页同步，明确 Redis 适用的连接与工具能力。分别做一个真实样本。
+- [ ] 原生 Binlog / WAL 采集、位点衔接、模式演化、死信及背压。
 - [ ] 已有 dbt 项目导入、SQL 格式化、执行计划、导出及重命名影响分析。
 - [ ] 工具模板、工具集变更对比、AI 上下文辅助生成 SQL 和 DAG。
 - [ ] Parquet、JSON 导入及 S3 定期扫描，分区替换、条件分支、通知与告警。
