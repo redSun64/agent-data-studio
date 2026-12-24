@@ -1381,11 +1381,16 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
     cursorField: String(j.cursorField || ""),
     mode: j.mode === "full" ? "full" : "incremental",
     storageMode: j.storageMode === "s3" ? "s3" : "local",
+    whereClause: j.whereClause || "",
+    columnMappings: Array.isArray(j.columnMappings) ? j.columnMappings : [],
     status: j.status || "idle",
     lastRunAt: j.lastRunAt || "",
     lastError: j.lastError || "",
     confirmedWatermark: j.confirmedWatermark || "",
     currentAssetId: j.currentAssetId || "",
+    rowsSynced24h: Number(j.rowsSynced24h || 0),
+    lastDurationMs: Number(j.lastDurationMs || 0),
+    failedBatchCount: Number(j.failedBatchCount || 0),
     revision: Number(j.revision || 1),
   }));
   return {
@@ -1421,7 +1426,14 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
         }))
       : [],
     apiKeys: Array.isArray(r.apiKeys) ? r.apiKeys : [],
-    queries: [],
+    queries: Array.isArray(r.queries)
+      ? r.queries.map((q: any) => ({
+          id: q.id ? String(q.id) : undefined,
+          name: String(q.name || ""),
+          sql: String(q.sql || ""),
+          connectionId: String(q.connectionId || ""),
+        }))
+      : [],
     flows,
     schedules: r.schedules && typeof r.schedules === "object" ? r.schedules : {},
     externalEngines: [],
@@ -1582,6 +1594,17 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       for (const eventName of ["ready", "run", "run_log", "workflow", "change_request", "model", "sync", "tool", "audit"]) {
         es.addEventListener(eventName, scheduleRefresh);
       }
+      es.addEventListener("sync_progress", (evt) => {
+        try {
+          const parsed = JSON.parse((evt as MessageEvent).data);
+          window.dispatchEvent(new CustomEvent("ads:sync-progress", { detail: parsed }));
+          if (parsed?.stage === "confirmed" || parsed?.stage === "failed") {
+            scheduleRefresh();
+          }
+        } catch {
+          // ignore malformed progress payload
+        }
+      });
       es.onerror = () => {
         // EventSource reconnects automatically and sends Last-Event-ID.
       };

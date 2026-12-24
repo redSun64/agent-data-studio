@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -111,11 +112,45 @@ func validateSyncJob(j model.SyncJob, conn model.Connection) error {
 			return errors.New("S3 凭据只能保存 env: 或 secret:// 引用")
 		}
 	}
+	if len(j.ColumnMappings) > 0 {
+		seen := map[string]bool{}
+		kept := 0
+		for _, m := range j.ColumnMappings {
+			if !m.Enabled || m.Transform == "drop" {
+				continue
+			}
+			src := strings.TrimSpace(m.SourceColumn)
+			dst := strings.TrimSpace(m.TargetColumn)
+			if dst == "" {
+				dst = src
+			}
+			if !validSQLIdent(src) {
+				return errors.New("字段映射源列名非法: " + src)
+			}
+			if !validSQLIdent(dst) {
+				return errors.New("字段映射目标列名非法: " + dst)
+			}
+			k := strings.ToLower(dst)
+			if seen[k] {
+				return errors.New("字段映射存在重复的目标列名: " + dst)
+			}
+			seen[k] = true
+			kept++
+		}
+		if kept == 0 {
+			return errors.New("字段映射至少需要保留一列")
+		}
+	}
 	return nil
 }
 
 func (s *Server) syncRunner() *sync.Runner {
-	return &sync.Runner{Store: s.store, Engine: s.engine, DataDir: s.cfg.DataDir, DuckLake: s.duckLake}
+	return &sync.Runner{
+		Store: s.store, Engine: s.engine, DataDir: s.cfg.DataDir, DuckLake: s.duckLake,
+		OnProgress: func(wsID string, ev map[string]any) {
+			s.hub.Publish(wsID, "sync_progress", ev)
+		},
+	}
 }
 
 func (s *Server) handleListSyncJobs(w http.ResponseWriter, r *http.Request) {
@@ -324,6 +359,32 @@ func (s *Server) handleRunSyncJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runner.TestCrashPoint = req.TestCrashPoint
+	if r.URL.Query().Get("async") == "1" {
+		job, err := s.store.GetSyncJob(r.Context(), ws.ID, jobID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		actor := principalFrom(r).Actor
+		runKey := strings.TrimSpace(req.RunKey)
+		go func() {
+			outcome, runErr := runner.Run(context.Background(), ws.ID, jobID, runKey)
+			if runErr != nil {
+				s.audit(ws.ID, "sync", "error", actor, "run_sync_job_failed", job.Name, 0, runErr.Error())
+				s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": jobID, "runKey": outcome.Batch.RunKey, "status": "failed", "error": runErr.Error()})
+				return
+			}
+			s.audit(ws.ID, "sync", "info", actor, "run_sync_job", outcome.Job.Name, outcome.Batch.DurationMs,
+				"同步完成 runKey="+outcome.Batch.RunKey+" rows="+itoa(int(outcome.Batch.RowCount)))
+			s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": outcome.Job.ID, "runKey": outcome.Batch.RunKey, "status": outcome.Batch.Status, "rows": outcome.Batch.RowCount})
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "jobId": jobID, "runKey": runKey, "status": "running"})
+		return
+	}
 	outcome, err := runner.Run(r.Context(), ws.ID, jobID, req.RunKey)
 	if err != nil {
 		if outcome.Batch.ID != "" {
@@ -359,4 +420,48 @@ func (s *Server) handleListSyncBatches(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"batches": batches})
+}
+
+func (s *Server) handleResetSyncJobState(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	jobID := chi.URLParam(r, "jobId")
+	job, err := s.store.GetSyncJob(r.Context(), ws.ID, jobID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	if err := s.store.ResetSyncJobWatermark(r.Context(), ws.ID, jobID); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	s.audit(ws.ID, "sync", "warn", principalFrom(r).Actor, "reset_sync_state", job.Name, 0, "已重置同步位点，下次运行将重新抽取")
+	s.hub.Publish(ws.ID, "sync", map[string]any{"jobId": jobID, "status": "idle"})
+	updated, _ := s.store.GetSyncJob(r.Context(), ws.ID, jobID)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleGetSyncBatchLog(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	jobID := chi.URLParam(r, "jobId")
+	batchID := chi.URLParam(r, "batchId")
+	if _, err := s.store.GetSyncJob(r.Context(), ws.ID, jobID); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+		return
+	}
+	batches, err := s.store.ListSyncBatches(r.Context(), jobID, 200)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	for _, b := range batches {
+		if b.ID == batchID || b.RunKey == batchID {
+			writeJSON(w, http.StatusOK, map[string]any{"batchId": b.ID, "runKey": b.RunKey, "logText": b.LogText, "error": b.Error, "stage": b.Stage, "status": b.Status})
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "not_found", "批次不存在")
 }

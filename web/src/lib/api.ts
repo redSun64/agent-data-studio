@@ -246,14 +246,36 @@ export const api = {
     }),
   deleteSyncJob: (ws: string, id: string) =>
     request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  runSyncJob: (ws: string, id: string, runKey?: string) =>
-    request<{ job: Record<string, unknown>; batch: Record<string, unknown>; asset?: Record<string, unknown>; version?: Record<string, unknown>; reused: boolean }>(
-      `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/run`,
+  runSyncJob: (ws: string, id: string, runKey?: string, asyncMode = false) =>
+    request<{ accepted?: boolean; jobId?: string; job?: Record<string, unknown>; batch?: Record<string, unknown>; asset?: Record<string, unknown>; version?: Record<string, unknown>; reused?: boolean }>(
+      `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/run${asyncMode ? "?async=1" : ""}`,
       { method: "POST", body: JSON.stringify({ runKey: runKey || undefined }) },
     ),
+  resetSyncJobState: (ws: string, id: string) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/reset-state`, {
+      method: "POST",
+    }),
   listSyncBatches: (ws: string, jobId: string) =>
     request<{ batches: Record<string, unknown>[] }>(
       `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(jobId)}/batches`,
+    ),
+  getSyncBatchLog: (ws: string, jobId: string, batchId: string) =>
+    request<{ batchId: string; runKey: string; logText: string; error: string; stage: string; status: string }>(
+      `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(jobId)}/batches/${encodeURIComponent(batchId)}/log`,
+    ),
+  listSavedQueries: (ws: string) =>
+    request<{ queries: { id: string; name: string; sql: string; connectionId: string }[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/saved-queries`,
+    ),
+  saveQuery: (ws: string, q: { name: string; sql: string; connectionId?: string }) =>
+    request<{ id: string; name: string; sql: string; connectionId: string }>(
+      `/workspaces/${encodeURIComponent(ws)}/saved-queries`,
+      { method: "POST", body: JSON.stringify(q) },
+    ),
+  deleteSavedQuery: (ws: string, queryId: string) =>
+    request<{ deleted: boolean }>(
+      `/workspaces/${encodeURIComponent(ws)}/saved-queries/${encodeURIComponent(queryId)}`,
+      { method: "DELETE" },
     ),
 
   listModels: (ws: string) =>

@@ -52,6 +52,7 @@ func syncDefinitionHash(job model.SyncJob) string {
 		"jobId": job.ID, "connectionId": job.ConnectionID, "sourceSchema": job.SourceSchema,
 		"sourceTable": job.SourceTable, "targetTable": job.TargetTable, "primaryKey": job.PrimaryKey,
 		"cursorField": job.CursorField, "mode": job.Mode, "storageMode": job.StorageMode,
+		"columnMappings": job.ColumnMappings,
 	})
 	return sha256String(string(b))
 }
@@ -223,9 +224,10 @@ func (r *Runner) publishStagedDuckLake(ctx context.Context, ws model.Workspace, 
 		description := fmt.Sprintf("同步入仓自 %s.%s", job.SourceSchema, job.SourceTable)
 		folder := "ODS / 贴源层"
 		entryKey := batchKey
+		effPK := effectivePrimaryKey(job)
 		payloadHash := sha256String(strings.Join([]string{
 			entryKey, "sync", "main", job.TargetTable, assetID, versionID, candidateHash, defHash, inputHash,
-			job.ID, runKey, batchKey, batch.WatermarkStart, batch.WatermarkEnd, job.PrimaryKey, job.Mode,
+			job.ID, runKey, batchKey, batch.WatermarkStart, batch.WatermarkEnd, effPK, job.Mode,
 		}, "|"))
 		now := model.NowISO()
 		entry := model.DuckLakePublicationEntry{
@@ -248,7 +250,7 @@ func (r *Runner) publishStagedDuckLake(ctx context.Context, ws model.Workspace, 
 			ExpectedPrevWatermark:   freshJob.ConfirmedWatermark, ExpectedPrevBatchID: freshJob.ConfirmedBatchID,
 			ExpectedPrevBatchKey: freshJob.ConfirmedBatchKey, ExpectedParentAssetID: freshJob.CurrentAssetID,
 			WatermarkStart: batch.WatermarkStart, WatermarkEnd: batch.WatermarkEnd,
-			RawRowCount: batch.RowCount, Mode: job.Mode, PrimaryKey: job.PrimaryKey,
+			RawRowCount: batch.RowCount, Mode: job.Mode, PrimaryKey: effPK,
 			Description: description, Folder: folder, Entries: []model.DuckLakePublicationEntry{entry},
 			Status: "pending",
 		}
@@ -307,6 +309,18 @@ func (r *Runner) publishStagedDuckLake(ctx context.Context, ws model.Workspace, 
 	version, err := r.Store.GetAssetVersion(ctx, versionID)
 	if err != nil {
 		return RunOutcome{}, err
+	}
+	batch.Stage = "confirmed"
+	batch.ProgressRows = batch.RowCount
+	batch.FinishedAt = model.NowISO()
+	if saved, uerr := r.Store.UpsertSyncBatch(ctx, batch); uerr == nil {
+		batch = saved
+	}
+	if r.OnProgress != nil {
+		r.OnProgress(ws.ID, map[string]any{
+			"jobId": job.ID, "runKey": runKey, "stage": "confirmed", "status": "confirmed",
+			"rows": batch.RowCount, "durationMs": batch.DurationMs, "message": fmt.Sprintf("同步完成，共 %d 行", batch.RowCount),
+		})
 	}
 	return RunOutcome{Job: job, Batch: batch, Asset: &asset, Version: &version, Reused: reused}, nil
 }

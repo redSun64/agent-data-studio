@@ -238,6 +238,14 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 	if err != nil {
 		return workspaceState{}, err
 	}
+	savedQueries, err := s.store.ListSavedQueries(ctx, ws.ID)
+	if err != nil {
+		return workspaceState{}, err
+	}
+	queriesAny := make([]any, 0, len(savedQueries))
+	for _, sq := range savedQueries {
+		queriesAny = append(queriesAny, sq)
+	}
 	modelsAny := make([]any, 0, len(modelsList))
 	for _, m := range modelsList {
 		modelsAny = append(modelsAny, m)
@@ -245,7 +253,7 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 	return workspaceState{
 		Workspace: ws, Connections: connections, Assets: assets, Models: modelsAny, Pipelines: []any{},
 		DLQRecords: []any{}, RunInstances: runs, Tools: tools, Apps: []any{}, Endpoints: endpoints, Releases: releases,
-		ChangeRequests: changeRequestsAny, AuditEvents: audit, APIKeys: keys, SyncJobs: syncJobs, Queries: []any{}, Flows: workflowsAny,
+		ChangeRequests: changeRequestsAny, AuditEvents: audit, APIKeys: keys, SyncJobs: syncJobs, Queries: queriesAny, Flows: workflowsAny,
 		Schedules: schedules, ExternalEngines: []any{},
 	}, nil
 }

@@ -324,37 +324,62 @@ type Connection struct {
 	UpdatedAt        string      `json:"updatedAt,omitempty"`
 }
 
+type SyncColumnMapping struct {
+	SourceColumn string `json:"sourceColumn"`
+	SourceType   string `json:"sourceType,omitempty"`
+	TargetColumn string `json:"targetColumn"`
+	TargetType   string `json:"targetType,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	Transform    string `json:"transform,omitempty"` // passthrough | mask_phone | mask_email | sha256 | drop
+	Expression   string `json:"expression,omitempty"`
+}
+
+type SavedQuery struct {
+	ID           string `json:"id"`
+	WorkspaceID  string `json:"workspaceId"`
+	Name         string `json:"name"`
+	SQL          string `json:"sql"`
+	ConnectionID string `json:"connectionId,omitempty"`
+	CreatedAt    string `json:"createdAt,omitempty"`
+	UpdatedAt    string `json:"updatedAt,omitempty"`
+}
+
 type SyncJob struct {
-	ID                     string `json:"id"`
-	WorkspaceID            string `json:"workspaceId"`
-	ConnectionID           string `json:"connectionId"`
-	Name                   string `json:"name"`
-	Description            string `json:"description"`
-	SourceSchema           string `json:"sourceSchema"`
-	SourceTable            string `json:"sourceTable"`
-	TargetTable            string `json:"targetTable"`
-	PrimaryKey             string `json:"primaryKey"`
-	CursorField            string `json:"cursorField"`
-	Mode                   string `json:"mode"`
-	StorageMode            string `json:"storageMode"`
-	S3Endpoint             string `json:"s3Endpoint,omitempty"`
-	S3Bucket               string `json:"s3Bucket,omitempty"`
-	S3Prefix               string `json:"s3Prefix,omitempty"`
-	S3Region               string `json:"s3Region,omitempty"`
-	S3PathStyle            bool   `json:"s3PathStyle"`
-	S3AccessRef            string `json:"s3AccessRef,omitempty"`
-	S3SecretRef            string `json:"s3SecretRef,omitempty"`
-	Status                 string `json:"status"`
-	LastRunAt              string `json:"lastRunAt"`
-	LastError              string `json:"lastError"`
-	ConfirmedWatermark     string `json:"confirmedWatermark"`
-	CurrentAssetID         string `json:"currentAssetId"`
-	ConfirmedBatchID       string `json:"confirmedBatchId,omitempty"`
-	ConfirmedBatchKey      string `json:"confirmedBatchKey,omitempty"`
-	ConfirmedPublicationID string `json:"confirmedPublicationId,omitempty"`
-	Revision               int    `json:"revision"`
-	CreatedAt              string `json:"createdAt,omitempty"`
-	UpdatedAt              string `json:"updatedAt,omitempty"`
+	ID                     string              `json:"id"`
+	WorkspaceID            string              `json:"workspaceId"`
+	ConnectionID           string              `json:"connectionId"`
+	Name                   string              `json:"name"`
+	Description            string              `json:"description"`
+	SourceSchema           string              `json:"sourceSchema"`
+	SourceTable            string              `json:"sourceTable"`
+	TargetTable            string              `json:"targetTable"`
+	PrimaryKey             string              `json:"primaryKey"`
+	CursorField            string              `json:"cursorField"`
+	Mode                   string              `json:"mode"`
+	StorageMode            string              `json:"storageMode"`
+	WhereClause            string              `json:"whereClause,omitempty"`
+	ColumnMappings         []SyncColumnMapping `json:"columnMappings,omitempty"`
+	S3Endpoint             string              `json:"s3Endpoint,omitempty"`
+	S3Bucket               string              `json:"s3Bucket,omitempty"`
+	S3Prefix               string              `json:"s3Prefix,omitempty"`
+	S3Region               string              `json:"s3Region,omitempty"`
+	S3PathStyle            bool                `json:"s3PathStyle"`
+	S3AccessRef            string              `json:"s3AccessRef,omitempty"`
+	S3SecretRef            string              `json:"s3SecretRef,omitempty"`
+	Status                 string              `json:"status"`
+	LastRunAt              string              `json:"lastRunAt"`
+	LastError              string              `json:"lastError"`
+	ConfirmedWatermark     string              `json:"confirmedWatermark"`
+	CurrentAssetID         string              `json:"currentAssetId"`
+	ConfirmedBatchID       string              `json:"confirmedBatchId,omitempty"`
+	ConfirmedBatchKey      string              `json:"confirmedBatchKey,omitempty"`
+	ConfirmedPublicationID string              `json:"confirmedPublicationId,omitempty"`
+	RowsSynced24h          int64               `json:"rowsSynced24h"`
+	LastDurationMs         int64               `json:"lastDurationMs"`
+	FailedBatchCount       int                 `json:"failedBatchCount"`
+	Revision               int                 `json:"revision"`
+	CreatedAt              string              `json:"createdAt,omitempty"`
+	UpdatedAt              string              `json:"updatedAt,omitempty"`
 }
 
 type SyncFile struct {
@@ -370,6 +395,11 @@ type SyncBatch struct {
 	JobID              string     `json:"jobId"`
 	RunKey             string     `json:"runKey"`
 	Status             string     `json:"status"`
+	Stage              string     `json:"stage,omitempty"`
+	ProgressRows       int64      `json:"progressRows"`
+	DurationMs         int64      `json:"durationMs"`
+	StartedAt          string     `json:"startedAt,omitempty"`
+	FinishedAt         string     `json:"finishedAt,omitempty"`
 	StagingPath        string     `json:"stagingPath"`
 	StorageMode        string     `json:"storageMode"`
 	Files              []SyncFile `json:"files"`

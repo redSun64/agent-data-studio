@@ -35,6 +35,36 @@ type Runner struct {
 	DataDir        string
 	DuckLake       *ducklake.Manager
 	TestCrashPoint string
+	OnProgress     func(wsID string, ev map[string]any)
+}
+
+func (r *Runner) emitProgress(wsID, jobID, runKey, stage, status string, rows int64, started time.Time, msg string) {
+	if r.OnProgress == nil {
+		return
+	}
+	ev := map[string]any{
+		"jobId": jobID, "runKey": runKey, "stage": stage, "status": status,
+		"rows": rows, "durationMs": time.Since(started).Milliseconds(), "message": msg,
+	}
+	r.OnProgress(wsID, ev)
+}
+
+func effectivePrimaryKey(job model.SyncJob) string {
+	for _, m := range job.ColumnMappings {
+		if m.Enabled && m.Transform != "drop" && strings.EqualFold(m.SourceColumn, job.PrimaryKey) && m.TargetColumn != "" {
+			return m.TargetColumn
+		}
+	}
+	return job.PrimaryKey
+}
+
+func effectiveCursorField(job model.SyncJob) string {
+	for _, m := range job.ColumnMappings {
+		if m.Enabled && m.Transform != "drop" && strings.EqualFold(m.SourceColumn, job.CursorField) && m.TargetColumn != "" {
+			return m.TargetColumn
+		}
+	}
+	return job.CursorField
 }
 
 type RunRequest struct {
@@ -203,7 +233,16 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	if batch.Status == "" {
 		batch.Status = "running"
 	}
+	batch.Stage = "preflight"
+	batch.StartedAt = model.NowISO()
+	batch.FinishedAt = ""
+	batch.ProgressRows = 0
+	batch.DurationMs = 0
 	batch.StorageMode = job.StorageMode
+	if saved, uerr := r.Store.UpsertSyncBatch(ctx, batch); uerr == nil {
+		batch = saved
+	}
+	r.emitProgress(wsID, job.ID, runKey, "preflight", "running", 0, started, "正在校验源连接与凭据…")
 
 	if reuse {
 		return r.publishStaged(ctx, job, conn, batch, runKey, jobRoot, true)
@@ -243,9 +282,13 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		return RunOutcome{}, err
 	}
 	if _, preErr := direct.TestConnection(ctx, conn, "", r.secrets(), false); preErr != nil {
+		r.emitProgress(wsID, job.ID, runKey, "failed", "failed", 0, started, "源连接预检失败: "+preErr.Error())
 		r.failBatch(ctx, job, batch, "failed", "源连接预检失败: "+preErr.Error(), "")
 		return RunOutcome{}, preErr
 	}
+	batch.Stage = "extracting"
+	_ = r.Store.UpdateSyncBatchProgress(ctx, batch.ID, "extracting", 0, time.Since(started).Milliseconds())
+	r.emitProgress(wsID, job.ID, runKey, "extracting", "running", 0, started, "源连接就绪，开始通过 dlt 抽取数据…")
 	bucketURL := "file://" + filepath.ToSlash(localStagingDir)
 	env := map[string]string{"ADS_SOURCE_PASSWORD": password, "PYTHONUNBUFFERED": "1"}
 	if job.StorageMode == "s3" {
@@ -300,6 +343,7 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		"pipeline_name": pipelineName, "pipelines_dir": pipelinesDir,
 		"bucket_url": bucketURL, "dataset_name": "data",
 		"resource_name": job.TargetTable,
+		"column_mappings": job.ColumnMappings,
 	}
 	cfgBytes, _ := json.MarshalIndent(cfg, "", "  ")
 	cfgPath := filepath.Join(scriptDir, "config.json")
@@ -310,12 +354,34 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	if py == "" {
 		py = "python3"
 	}
-	runnerRes := runner.Run(ctx, 2*time.Minute, scriptDir, runner.SafeEnv(env), py, scriptPath, cfgPath)
+	var lastRows int64
+	lastPush := time.Now()
+	onLine := func(line string) {
+		if idx := strings.Index(line, "ADS_DLT_PROGRESS "); idx >= 0 {
+			var p struct {
+				Rows int64 `json:"rows"`
+			}
+			if json.Unmarshal([]byte(strings.TrimSpace(line[idx+len("ADS_DLT_PROGRESS "):])), &p) == nil {
+				lastRows = p.Rows
+				if time.Since(lastPush) >= 400*time.Millisecond || lastRows <= 1000 {
+					lastPush = time.Now()
+					_ = r.Store.UpdateSyncBatchProgress(ctx, batch.ID, "extracting", lastRows, time.Since(started).Milliseconds())
+					r.emitProgress(wsID, job.ID, runKey, "extracting", "running", lastRows, started, fmt.Sprintf("已抽取 %d 行…", lastRows))
+				}
+			}
+		}
+	}
+	runnerRes := runner.RunStream(ctx, 2*time.Minute, scriptDir, runner.SafeEnv(env), onLine, py, scriptPath, cfgPath)
 	logText := runner.Redact(strings.TrimSpace(runnerRes.Stdout+"\n"+runnerRes.Stderr), []string{password, env["AWS_SECRET_ACCESS_KEY"]})
 	if runnerRes.ExitCode != 0 {
 		msg := fmt.Sprintf("dlt 同步失败（退出码 %d）: %s", runnerRes.ExitCode, lastLines(logText, 2000))
+		r.emitProgress(wsID, job.ID, runKey, "failed", "failed", lastRows, started, msg)
 		return r.finishFailed(ctx, job, batch, "failed", msg, logText, jobRoot)
 	}
+	batch.Stage = "staging"
+	batch.ProgressRows = lastRows
+	_ = r.Store.UpdateSyncBatchProgress(ctx, batch.ID, "staging", lastRows, time.Since(started).Milliseconds())
+	r.emitProgress(wsID, job.ID, runKey, "staging", "running", lastRows, started, "抽取完成，正在校验 Parquet 暂存文件…")
 	loadIDs, dltStatePath := parseDLTSummary(runnerRes.Stdout, pipelinesDir, pipelineName)
 
 	// Collect staging files.
@@ -368,9 +434,10 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	batch.LogText = logText
 	batch.Status = "staged"
 	batch.WatermarkStart = job.ConfirmedWatermark
-	// Compute watermark end from staged snapshot.
-	if job.CursorField != "" && len(localFiles) > 0 {
-		wm, err := r.Engine.ScalarString(ctx, localFiles, `MAX("`+strings.ReplaceAll(job.CursorField, `"`, `""`)+`")`)
+	// Compute watermark end from staged snapshot using mapped cursor column name.
+	effCursor := effectiveCursorField(job)
+	if effCursor != "" && len(localFiles) > 0 {
+		wm, err := r.Engine.ScalarString(ctx, localFiles, `MAX("`+strings.ReplaceAll(effCursor, `"`, `""`)+`")`)
 		if err == nil && wm != "" && wm != "<nil>" {
 			batch.WatermarkEnd = wm
 		}
@@ -379,10 +446,14 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	if _, _, count, err := r.Engine.InspectParquetFiles(ctx, localFiles, 1); err == nil {
 		batch.RowCount = count
 	}
+	batch.ProgressRows = batch.RowCount
+	batch.DurationMs = time.Since(started).Milliseconds()
+	batch.Stage = "publishing"
 	batch, err = r.Store.UpsertSyncBatch(ctx, batch)
 	if err != nil {
 		return RunOutcome{}, err
 	}
+	r.emitProgress(wsID, job.ID, runKey, "publishing", "running", batch.RowCount, started, fmt.Sprintf("Parquet 校验通过（%d 行），正在发布到 DuckLake…", batch.RowCount))
 	// Persist manifest to staging before publish.
 	_ = writeStagingManifest(localStagingDir, map[string]any{
 		"jobId": job.ID, "runKey": runKey, "storageMode": job.StorageMode, "files": stagedFiles,
@@ -453,23 +524,19 @@ func writeStagingManifest(dir string, v any) error {
 
 func (r *Runner) finishFailed(ctx context.Context, job model.SyncJob, batch model.SyncBatch, status, errMsg, logText, jobRoot string) (RunOutcome, error) {
 	batch.Status = status
+	batch.Stage = "failed"
+	batch.FinishedAt = model.NowISO()
 	batch.Error = errMsg
 	batch.LogText = logText
-	if batch.ID == "" {
-		if saved, err := r.Store.UpsertSyncBatch(ctx, batch); err == nil {
-			batch = saved
-		}
-	} else {
-		if saved, err := r.Store.UpsertSyncBatch(ctx, batch); err == nil {
-			batch = saved
-		}
+	if saved, err := r.Store.UpsertSyncBatch(ctx, batch); err == nil {
+		batch = saved
 	}
 	_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, "failed", model.NowISO(), errMsg, "", "")
 	return RunOutcome{Job: job, Batch: batch}, fmt.Errorf("%s", errMsg)
 }
 
 func (r *Runner) failBatch(ctx context.Context, job model.SyncJob, batch model.SyncBatch, status, errMsg, logText string) {
-	batch.Status, batch.Error, batch.LogText = status, errMsg, logText
+	batch.Status, batch.Stage, batch.FinishedAt, batch.Error, batch.LogText = status, "failed", model.NowISO(), errMsg, logText
 	_, _ = r.Store.UpsertSyncBatch(ctx, batch)
 	_ = r.Store.UpdateSyncJobRuntime(ctx, job.WorkspaceID, job.ID, "failed", model.NowISO(), errMsg, "", "")
 }

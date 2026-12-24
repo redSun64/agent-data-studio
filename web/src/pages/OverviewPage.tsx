@@ -545,14 +545,16 @@ export function SettingsPage() {
                 {duckdbCfg.mode === "s3" ? "经 httpfs 读写 Parquet" : "支持挂载 S3 / RustFS"}
               </div>
             </div>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setDuckdbEditing({ ...duckdbCfg })}
-            >
-              <Settings2 />
-              配置
-            </Button>
+            {!isProduction() && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setDuckdbEditing({ ...duckdbCfg })}
+              >
+                <Settings2 />
+                配置
+              </Button>
+            )}
           </div>
         </div>
       </section>
@@ -630,7 +632,8 @@ export function SettingsPage() {
         </section>
       )}
 
-      {/* External Storage Media (selectable as destination when enabled) */}
+      {/* External Storage Media (prototype only until real multi-destination support) */}
+      {!isProduction() && (
       <section className="rounded-xl border bg-card">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5">
           <div className="space-y-0.5">
@@ -654,6 +657,7 @@ export function SettingsPage() {
           )}
         </div>
       </section>
+      )}
 
       {/* Workspace Governance */}
       <section className="rounded-xl border bg-card">

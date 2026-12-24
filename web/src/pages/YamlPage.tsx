@@ -254,14 +254,18 @@ export function YamlPage() {
               variant="outline"
               size="sm"
               className="gap-1.5"
-              disabled={production}
-              title={production ? "导出 ZIP 尚未接入生产 API" : undefined}
               onClick={() => {
-                if (production) return;
-                toast.success(`已导出 ${workspace.slug}-full-bundle.zip（含 HTML App 资产）`);
+                const blob = new Blob([text], { type: "application/x-yaml;charset=utf-8" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = `${workspace.slug}.${production || section === "all" ? "bundle" : section}.yaml`;
+                a.click();
+                URL.revokeObjectURL(url);
+                toast.success("已下载 YAML 配置文件");
               }}
             >
-              <FileArchive className="h-3.5 w-3.5" /> 导出 ZIP{production ? "（暂不可用）" : ""}
+              <FileArchive className="h-3.5 w-3.5" /> 导出 YAML
             </Button>
             <Button
               variant="outline"

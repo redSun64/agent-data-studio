@@ -1,13 +1,16 @@
 package runner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +26,12 @@ type Result struct {
 // Run executes a command in its own process group with a timeout. On timeout
 // or cancellation the whole process tree is terminated.
 func Run(ctx context.Context, timeout time.Duration, dir string, env []string, name string, args ...string) Result {
+	return RunStream(ctx, timeout, dir, env, nil, name, args...)
+}
+
+// RunStream behaves like Run and optionally invokes onStdoutLine for each
+// line printed to stdout as the process executes.
+func RunStream(ctx context.Context, timeout time.Duration, dir string, env []string, onStdoutLine func(line string), name string, args ...string) Result {
 	start := time.Now()
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -38,10 +47,39 @@ func Run(ctx context.Context, timeout time.Duration, dir string, env []string, n
 	}
 	configureProcess(cmd)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var mu sync.Mutex
+	var pipeR *io.PipeReader
+	var pipeW *io.PipeWriter
+	var scanDone chan struct{}
+	if onStdoutLine != nil {
+		pipeR, pipeW = io.Pipe()
+		cmd.Stdout = pipeW
+		scanDone = make(chan struct{})
+		go func() {
+			defer close(scanDone)
+			sc := bufio.NewScanner(pipeR)
+			sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+			for sc.Scan() {
+				line := sc.Text()
+				mu.Lock()
+				stdout.WriteString(line)
+				stdout.WriteByte('\n')
+				mu.Unlock()
+				onStdoutLine(line)
+			}
+		}()
+	} else {
+		cmd.Stdout = &stdout
+	}
 	cmd.Stderr = &stderr
 	err := cmd.Start()
 	if err != nil {
+		if pipeW != nil {
+			_ = pipeW.Close()
+		}
+		if scanDone != nil {
+			<-scanDone
+		}
 		return Result{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: -1, Err: err, Duration: time.Since(start)}
 	}
 	done := make(chan error, 1)
@@ -54,7 +92,16 @@ func Run(ctx context.Context, timeout time.Duration, dir string, env []string, n
 		<-done
 		waitErr = ctx.Err()
 	}
-	res := Result{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(start)}
+	if pipeW != nil {
+		_ = pipeW.Close()
+	}
+	if scanDone != nil {
+		<-scanDone
+	}
+	mu.Lock()
+	outStr := stdout.String()
+	mu.Unlock()
+	res := Result{Stdout: outStr, Stderr: stderr.String(), Duration: time.Since(start)}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {

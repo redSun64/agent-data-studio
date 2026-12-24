@@ -265,6 +265,8 @@ export interface SyncJobDef {
   cursorField: string;
   mode: "full" | "incremental";
   storageMode: "local" | "s3";
+  whereClause?: string;
+  columnMappings?: ColumnMapping[];
   s3Endpoint?: string;
   s3Bucket?: string;
   s3Prefix?: string;
@@ -277,6 +279,9 @@ export interface SyncJobDef {
   lastError: string;
   confirmedWatermark: string;
   currentAssetId: string;
+  rowsSynced24h?: number;
+  lastDurationMs?: number;
+  failedBatchCount?: number;
   revision: number;
 }
 
@@ -285,6 +290,11 @@ export interface SyncBatchDef {
   jobId: string;
   runKey: string;
   status: string;
+  stage?: string;
+  progressRows?: number;
+  durationMs?: number;
+  startedAt?: string;
+  finishedAt?: string;
   stagingPath: string;
   storageMode: string;
   files: { path?: string; key?: string; sizeBytes: number }[];
@@ -293,11 +303,22 @@ export interface SyncBatchDef {
   watermarkEnd: string;
   rowCount: number;
   assetVersionId?: string;
+  ducklakeSnapshotId?: number;
   dltStatePath: string;
   logText: string;
   error: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SyncProgressEvent {
+  jobId: string;
+  runKey: string;
+  stage: string;
+  status: string;
+  rows: number;
+  durationMs: number;
+  message: string;
 }
 
 export interface ModelDiagnostic {

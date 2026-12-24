@@ -7,12 +7,14 @@ Source families reuse SQLAlchemy drivers:
   - mysql      -> mysql+pymysql      (MySQL / MariaDB / OceanBase MySQL mode)
   - sqlserver  -> mssql+pymssql      (SQL Server; read_only=True session)
 """
+import hashlib
 import json
 import os
 import re
 import ssl as ssl_mod
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 import dlt
 import sqlalchemy
@@ -148,6 +150,47 @@ def sqlserver_watermark(conn, schema: str, table: str, column: str, watermark: s
     return parsed.replace(tzinfo=None).isoformat()
 
 
+def apply_transform(val, transform: str):
+    if val is None or not transform or transform == "passthrough":
+        return val
+    if transform == "mask_phone":
+        s = str(val)
+        if len(s) >= 7:
+            return s[:3] + "****" + s[-4:]
+        return "****"
+    if transform == "mask_email":
+        s = str(val)
+        if "@" in s:
+            local, domain = s.split("@", 1)
+            return (local[:1] if local else "") + "***@" + domain
+        return "***"
+    if transform == "sha256":
+        return hashlib.sha256(str(val).encode("utf-8")).hexdigest()[:16]
+    return val
+
+
+def cast_target_type(val, target_type: str):
+    if val is None or not target_type:
+        return val
+    t = target_type.strip().upper()
+    try:
+        if t in ("BIGINT", "INT", "INTEGER"):
+            return int(Decimal(str(val)))
+        if t == "DOUBLE":
+            return float(val)
+        if t.startswith("DECIMAL"):
+            return Decimal(str(val))
+        if t in ("VARCHAR", "TEXT"):
+            return str(val)
+        if t == "BOOLEAN":
+            if isinstance(val, bool):
+                return val
+            return str(val).strip().lower() in ("1", "true", "yes", "y", "t")
+    except (ValueError, TypeError, InvalidOperation):
+        return val
+    return val
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: dlt_runner.py <config.json>", file=sys.stderr)
@@ -173,6 +216,25 @@ def main() -> int:
     mode = cfg.get("mode") or "incremental"
     watermark = cfg.get("watermark") or ""
 
+    raw_mappings = cfg.get("column_mappings") or []
+    active_mappings = []
+    effective_pk = pk
+    for m in raw_mappings:
+        if not isinstance(m, dict):
+            continue
+        if not m.get("enabled", True) or m.get("transform") == "drop":
+            continue
+        src = safe_ident(m.get("sourceColumn"), "sourceColumn")
+        dst = safe_ident(m.get("targetColumn") or src, "targetColumn")
+        if src == pk:
+            effective_pk = dst
+        active_mappings.append({
+            "src": src,
+            "dst": dst,
+            "transform": str(m.get("transform") or "passthrough"),
+            "target_type": str(m.get("targetType") or ""),
+        })
+
     preparer = engine.dialect.identifier_preparer
     q_schema = preparer.quote(schema)
     q_table = preparer.quote(table)
@@ -181,7 +243,7 @@ def main() -> int:
 
     state = {"rows_yielded": 0}
 
-    @dlt.resource(name=cfg.get("resource_name") or table, primary_key=pk, write_disposition="merge")
+    @dlt.resource(name=cfg.get("resource_name") or table, primary_key=effective_pk, write_disposition="merge")
     def rows():
         params = {}
         if mode == "incremental" and cursor and watermark:
@@ -210,8 +272,21 @@ def main() -> int:
                     if not chunk:
                         break
                     for row in chunk:
+                        raw = dict(row._mapping)
+                        if active_mappings:
+                            mapped = {}
+                            for m in active_mappings:
+                                v = raw.get(m["src"])
+                                v = apply_transform(v, m["transform"])
+                                v = cast_target_type(v, m["target_type"])
+                                mapped[m["dst"]] = v
+                            raw = mapped
                         state["rows_yielded"] += 1
-                        yield dict(row._mapping)
+                        yield raw
+                    print(
+                        "ADS_DLT_PROGRESS " + json.dumps({"rows": state["rows_yielded"]}, ensure_ascii=False),
+                        flush=True,
+                    )
             finally:
                 trans.rollback()
 

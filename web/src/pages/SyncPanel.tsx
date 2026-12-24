@@ -1,25 +1,41 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import {
-  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  Check,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   Cloud,
   Database,
+  FileCode2,
+  GitBranch,
   HardDrive,
-  Pencil,
-  Plus,
+  Layers,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Settings2,
+  TableProperties,
+  Terminal,
   Trash2,
 } from "lucide-react";
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import { toast } from "sonner";
+import YAML from "yaml";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -29,1239 +45,1851 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { CodeEditor } from "@/components/code-editor";
+import { ColumnMappingEditor } from "@/components/column-mapping-editor";
 import { ConnectionDialog } from "@/components/connection-dialog";
-import { Head } from "@/components/workbench";
+import { DbIcon } from "@/components/db-icon";
+import { CopyButton, PageHeader, StatusDot, SyncModeBadge } from "@/components/studio-bits";
 import { api } from "@/lib/api";
 import { defaultSchemaForConnection, isSupportedSyncConnection } from "@/lib/connections";
 import { useStudio } from "@/lib/store";
-import type { Connection, SyncBatchDef, SyncJobDef } from "@/types/studio";
+import type {
+  ColumnMapping,
+  Connection,
+  SyncBatchDef,
+  SyncJobDef,
+  SyncProgressEvent,
+  TableSchema,
+} from "@/types/studio";
 
-const MANUAL = "__manual__";
+const STAGES: { id: string; label: string }[] = [
+  { id: "preflight", label: "连接预检" },
+  { id: "extracting", label: "dlt 抽取" },
+  { id: "staging", label: "Parquet 暂存" },
+  { id: "publishing", label: "DuckLake 发布" },
+  { id: "confirmed", label: "确认完成" },
+];
 
-const emptyJob = (connectionId = ""): SyncJobDef => ({
-  id: "",
-  connectionId,
-  name: "",
-  description: "",
-  sourceSchema: "",
-  sourceTable: "",
-  targetTable: "",
-  primaryKey: "",
-  cursorField: "",
-  mode: "incremental",
-  storageMode: "local",
-  s3Endpoint: "",
-  s3Bucket: "",
-  s3Prefix: "ads",
-  s3Region: "",
-  s3PathStyle: true,
-  s3AccessRef: "",
-  s3SecretRef: "",
-  status: "idle",
-  lastRunAt: "",
-  lastError: "",
-  confirmedWatermark: "",
-  currentAssetId: "",
-  revision: 1,
-});
+const STAGE_INDEX: Record<string, number> = {
+  preflight: 0,
+  extracting: 1,
+  staging: 2,
+  publishing: 3,
+  confirmed: 4,
+};
 
-const STEP_LABELS = ["连接与任务", "源表与字段", "存储与保存"] as const;
+const WIZARD_STEPS = ["1. 场景与源", "2. 选表与策略", "3. 字段映射", "4. 存储与确认"];
 
-function Field({
-  label,
-  hint,
-  required,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  required?: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <label className="space-y-1 text-[12px] text-muted-foreground">
-      <span>
-        {label}
-        {required ? " *" : ""}
-      </span>
-      {children}
-      {hint ? <span className="block text-[11.5px] leading-[16px]">{hint}</span> : null}
-    </label>
-  );
+function mapTargetType(raw: string): string {
+  const lower = (raw || "").toLowerCase();
+  if (lower.includes("bigint")) return "BIGINT";
+  if (lower.includes("int")) return "INT";
+  if (lower.includes("decimal") || lower.includes("numeric")) return "DECIMAL(18,2)";
+  if (lower.includes("double") || lower.includes("float") || lower.includes("real")) return "DOUBLE";
+  if (lower.includes("bool") || lower.includes("bit")) return "BOOLEAN";
+  if (lower === "date") return "DATE";
+  if (lower.includes("time") || lower.includes("date")) return "TIMESTAMP";
+  return "VARCHAR";
 }
 
-function MetaField({
-  label,
-  value,
-  options,
-  onChange,
-  placeholder,
-  hint,
-  required,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  options: string[];
-  onChange: (value: string) => void;
-  placeholder?: string;
-  hint?: string;
-  required?: boolean;
-  disabled?: boolean;
-}) {
-  const [manual, setManual] = useState(false);
-  const inOptions = value !== "" && options.includes(value);
-  const manualActive = options.length === 0 || manual || (value !== "" && !inOptions);
+function defaultMappingsForTable(t?: TableSchema): ColumnMapping[] {
+  if (!t?.columns?.length) return [];
+  return t.columns.map((c) => ({
+    sourceColumn: c.name,
+    sourceType: c.type,
+    targetColumn: c.name,
+    targetType: mapTargetType(c.type),
+    enabled: true,
+    transform: "passthrough",
+  }));
+}
 
-  if (options.length === 0) {
+function formatDuration(ms?: number): string {
+  if (!ms || ms <= 0) return "—";
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatShortTime(iso?: string): string {
+  if (!iso) return "尚未运行";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(
+    d.getHours(),
+  ).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function tableKey(t: { schema: string; name: string }) {
+  return `${t.schema}.${t.name}`;
+}
+
+function toSyncJobYaml(job: SyncJobDef, connName: string): string {
+  return YAML.stringify({
+    apiVersion: "ads.io/v1",
+    kind: "SyncJob",
+    metadata: {
+      name: job.name,
+      description: job.description || undefined,
+      revision: job.revision,
+    },
+    spec: {
+      connection: connName || job.connectionId,
+      source: {
+        schema: job.sourceSchema,
+        table: job.sourceTable,
+      },
+      target: {
+        schema: "main",
+        table: job.targetTable,
+        storage: job.storageMode,
+      },
+      mode: job.mode,
+      primaryKey: job.primaryKey,
+      cursorField: job.mode === "incremental" ? job.cursorField : undefined,
+      whereClause: job.whereClause || undefined,
+      columnMappings: (job.columnMappings || []).map((m) => ({
+        source: m.sourceColumn,
+        target: m.targetColumn,
+        type: m.targetType,
+        enabled: m.enabled,
+        transform: m.transform,
+      })),
+    },
+  });
+}
+
+function StageProgressBar({
+  stage,
+  status,
+  rows,
+  durationMs,
+  message,
+  compact = false,
+}: {
+  stage?: string;
+  status?: string;
+  rows?: number;
+  durationMs?: number;
+  message?: string;
+  compact?: boolean;
+}) {
+  const isFailed = status === "failed" || stage === "failed";
+  const activeIdx = isFailed ? -1 : STAGE_INDEX[stage || ""] ?? -1;
+  const isConfirmed = stage === "confirmed" || status === "confirmed" || status === "success";
+
+  if (compact) {
+    const label = isFailed
+      ? "同步失败"
+      : isConfirmed
+        ? "完成"
+        : STAGES.find((s) => s.id === stage)?.label || "运行中";
     return (
-      <Field label={label} hint={hint} required={required}>
-        <Input
-          value={value}
-          disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-        />
-      </Field>
+      <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+        <span className={isFailed ? "text-destructive" : "text-teal-700 dark:text-teal-300"}>{label}</span>
+        {typeof rows === "number" && rows > 0 && <span>{rows.toLocaleString()} 行</span>}
+        {typeof durationMs === "number" && durationMs > 0 && <span>{formatDuration(durationMs)}</span>}
+      </div>
     );
   }
 
   return (
-    <Field label={label} hint={hint} required={required}>
-      <Select
-        disabled={disabled}
-        value={manualActive ? MANUAL : value}
-        onValueChange={(next) => {
-          if (next === MANUAL) {
-            setManual(true);
-            onChange("");
-          } else {
-            setManual(false);
-            onChange(next);
-          }
-        }}
-      >
-        <SelectTrigger className="w-full text-[13px]" aria-label={label}>
-          <SelectValue placeholder={`请选择${label}`} />
-        </SelectTrigger>
-        <SelectContent>
-          {options.map((item) => (
-            <SelectItem key={item} value={item} className="text-[13px]">
-              <span className="font-mono">{item}</span>
-            </SelectItem>
-          ))}
-          <SelectItem value={MANUAL} className="text-[13px]">
-            手动填写…
-          </SelectItem>
-        </SelectContent>
-      </Select>
-      {manualActive ? (
-        <Input
-          className="mt-1.5 font-mono text-[12px]"
-          value={value}
-          disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-          aria-label={label + "（手动填写）"}
-        />
-      ) : null}
-    </Field>
+    <div className="rounded-lg border bg-muted/20 p-3.5 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+        <div className="flex items-center gap-2 font-medium">
+          {isFailed ? (
+            <AlertTriangle className="h-3.5 w-3.5 text-destructive" />
+          ) : isConfirmed ? (
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+          ) : (
+            <RefreshCw className="h-3.5 w-3.5 animate-spin text-teal-600" />
+          )}
+          <span>{message || (isConfirmed ? "最近一次同步已完成" : isFailed ? "同步失败" : "正在执行同步…")}</span>
+        </div>
+        <div className="flex items-center gap-3 font-mono text-[11.5px] text-muted-foreground tabular-nums">
+          <span>已处理 {(rows ?? 0).toLocaleString()} 行</span>
+          <span>耗时 {formatDuration(durationMs)}</span>
+        </div>
+      </div>
+      <div className="grid grid-cols-5 gap-1.5">
+        {STAGES.map((st, idx) => {
+          const done = isConfirmed || (activeIdx >= 0 && idx < activeIdx);
+          const current = !isConfirmed && activeIdx === idx;
+          return (
+            <div key={st.id} className="space-y-1">
+              <div
+                className={`h-1.5 rounded-full transition-colors ${
+                  isFailed
+                    ? "bg-destructive/30"
+                    : done
+                      ? "bg-emerald-500"
+                      : current
+                        ? "bg-teal-500 animate-pulse"
+                        : "bg-border"
+                }`}
+              />
+              <div
+                className={`truncate text-[11px] ${
+                  done || current ? "font-medium text-foreground" : "text-muted-foreground"
+                }`}
+              >
+                {st.label}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
+interface WizardStreamDraft {
+  table: TableSchema;
+  enabled: boolean;
+  targetTable: string;
+  mode: "incremental" | "full";
+  primaryKey: string;
+  cursorField: string;
+  mappings: ColumnMapping[];
+}
+
 export function SyncPanel() {
-  const { state, workspace, refreshWorkspace } = useStudio();
+  const { state, workspace, dispatch, refreshWorkspace } = useStudio();
   const syncConns = workspace.connections.filter(
     (c) => c.role === "source" && isSupportedSyncConnection(c),
   );
-  const otherSyncConns = workspace.connections.filter(
-    (c) => c.role === "source" && c.allowSync === true && c.allowDirectQuery !== true && !isSupportedSyncConnection(c),
-  );
+  const duckdbConn = workspace.connections.find((c) => c.role === "destination" && c.kind === "duckdb");
   const jobs = workspace.syncJobs ?? [];
-  const focusConn = state.focus?.startsWith("sync/") ? state.focus.slice(5) : "";
-  const [selectedId, setSelectedId] = useState<string>(() => {
-    if (focusConn && jobs.some((j) => j.id === focusConn)) return focusConn;
-    return jobs[0]?.id ?? "";
-  });
-  const selected = jobs.find((j) => j.id === selectedId);
+  const connById = (id: string) => workspace.connections.find((c) => c.id === id);
 
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [wizardStep, setWizardStep] = useState(0);
-  const [wizardMode, setWizardMode] = useState<"create" | "edit">("create");
-  const [draft, setDraft] = useState<SyncJobDef>(emptyJob(focusConn || syncConns[0]?.id || ""));
-  const [connDialogOpen, setConnDialogOpen] = useState(false);
-  const [testingConn, setTestingConn] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [runKey, setRunKey] = useState("");
+  const [search, setSearch] = useState("");
+  const [modeFilter, setModeFilter] = useState("all");
+  const [activeJobId, setActiveJobId] = useState<string>(() =>
+    state.focus?.startsWith("sync/") && jobs.some((j) => j.id === state.focus?.slice(5))
+      ? state.focus.slice(5)
+      : "",
+  );
+  const [detailTab, setDetailTab] = useState("overview");
+  const [editMode, setEditMode] = useState<"wizard" | "yaml">("wizard");
+
+  // Live SSE progress keyed by jobId
+  const [progressByJob, setProgressByJob] = useState<Record<string, SyncProgressEvent>>({});
+  const [runningJobs, setRunningJobs] = useState<Record<string, boolean>>({});
+
+  // Detail drawer state
   const [batches, setBatches] = useState<SyncBatchDef[]>([]);
   const [batchesLoading, setBatchesLoading] = useState(false);
-  const [batchesError, setBatchesError] = useState("");
-  const [busyBatchId, setBusyBatchId] = useState("");
+  const [batchStatusFilter, setBatchStatusFilter] = useState("all");
+  const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
+  const [logCache, setLogCache] = useState<Record<string, string>>({});
+  const [logLoadingId, setLogLoadingId] = useState("");
+  const [replayKey, setReplayKey] = useState("");
 
-  useEffect(() => {
-    if (selected) setRunKey("");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId]);
+  // Edit config draft
+  const [editDraft, setEditDraft] = useState<SyncJobDef | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
 
+  // Create wizard state (aligned with prototype PipelineWizard)
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardStep, setWizardStep] = useState(0);
+  const [wizardSourceId, setWizardSourceId] = useState("");
+  const [wizardConnDialogOpen, setWizardConnDialogOpen] = useState(false);
+  const [wizardTestingConn, setWizardTestingConn] = useState(false);
+  const [wizardStorage, setWizardStorage] = useState<"local" | "s3">("local");
+  const [wizardS3, setWizardS3] = useState({
+    endpoint: "",
+    bucket: "",
+    prefix: "",
+    region: "",
+    accessRef: "",
+    secretRef: "",
+    pathStyle: true,
+  });
+  const [wizardStreams, setWizardStreams] = useState<Record<string, WizardStreamDraft>>({});
+  const [wizardActiveMapKey, setWizardActiveMapKey] = useState("");
+  const [manualTable, setManualTable] = useState({
+    schema: "",
+    table: "",
+    targetTable: "",
+    mode: "incremental" as "incremental" | "full",
+    primaryKey: "id",
+    cursorField: "updated_at",
+  });
+  const [creating, setCreating] = useState(false);
+
+  const activeJob = jobs.find((j) => j.id === activeJobId) || null;
+  const activeAsset = activeJob
+    ? workspace.assets.find((a) => a.id === activeJob.currentAssetId)
+    : undefined;
+  const activeConn = activeJob ? connById(activeJob.connectionId) : undefined;
+  const activeConnTable = activeConn?.tables?.find(
+    (t) => t.schema === activeJob?.sourceSchema && t.name === activeJob?.sourceTable,
+  );
+
+  // Subscribe to SSE sync_progress events dispatched from store.tsx
   useEffect(() => {
-    if (!selectedId) {
-      setBatches([]);
-      setBatchesError("");
-      return;
-    }
-    let cancelled = false;
-    setBatchesLoading(true);
-    setBatchesError("");
-    void api
-      .listSyncBatches(workspace.id, selectedId)
-      .then((r) => {
-        if (!cancelled) setBatches((r.batches || []) as unknown as SyncBatchDef[]);
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setBatches([]);
-          setBatchesError(e instanceof Error ? e.message : String(e));
+    const handler = (evt: Event) => {
+      const detail = (evt as CustomEvent<SyncProgressEvent>).detail;
+      if (!detail?.jobId) return;
+      setProgressByJob((prev) => ({ ...prev, [detail.jobId]: detail }));
+      if (detail.stage === "confirmed" || detail.stage === "failed") {
+        setRunningJobs((prev) => ({ ...prev, [detail.jobId]: false }));
+        if (detail.jobId === activeJobId) {
+          void loadBatches(detail.jobId);
         }
-      })
-      .finally(() => {
-        if (!cancelled) setBatchesLoading(false);
-      });
-    return () => {
-      cancelled = true;
+        if (detail.stage === "confirmed") {
+          toast.success(`同步完成：${detail.rows.toLocaleString()} 行`);
+        } else {
+          toast.error(detail.message || "同步失败");
+        }
+      } else {
+        setRunningJobs((prev) => ({ ...prev, [detail.jobId]: true }));
+      }
     };
-  }, [selectedId, workspace.id, jobs]);
-
-  const currentAsset = useMemo(
-    () => workspace.assets.find((a) => a.id === selected?.currentAssetId),
-    [workspace.assets, selected?.currentAssetId],
-  );
-  const draftConn = workspace.connections.find((c) => c.id === draft.connectionId);
-  const draftConnSchema = defaultSchemaForConnection(draftConn);
-  const metadataTables = draftConn?.tables ?? [];
-  useEffect(() => {
-    if (!draftConn) return;
-    if (draft.sourceSchema && !(draftConn.dialect === "mysql" && draft.sourceSchema === "public")) return;
-    const firstSchema = metadataTables.find((t) => t.schema)?.schema;
-    if (firstSchema) setDraft((d) => ({ ...d, sourceSchema: firstSchema }));
+    window.addEventListener("ads:sync-progress", handler);
+    return () => window.removeEventListener("ads:sync-progress", handler);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftConn?.id, metadataTables.length, draft.sourceSchema]);
-  const schemaOptions = useMemo(() => {
-    const set = new Set<string>(metadataTables.map((t) => t.schema).filter(Boolean));
-    if (draftConnSchema) set.add(draftConnSchema);
-    if (draft.sourceSchema) set.add(draft.sourceSchema);
-    return [...set];
-  }, [metadataTables, draftConnSchema, draft.sourceSchema]);
-  const tablesInSchema = useMemo(
-    () =>
-      metadataTables.filter(
-        (t) => (t.schema || draftConnSchema || "public") === (draft.sourceSchema || draftConnSchema || "public"),
-      ),
-    [metadataTables, draftConnSchema, draft.sourceSchema],
-  );
-  const tableOptions = useMemo(() => {
-    const set = new Set<string>(tablesInSchema.map((t) => t.name));
-    if (draft.sourceTable) set.add(draft.sourceTable);
-    return [...set];
-  }, [tablesInSchema, draft.sourceTable]);
-  const currentTableMeta = metadataTables.find(
-    (t) =>
-      t.name === draft.sourceTable &&
-      (t.schema || draftConnSchema || "public") === (draft.sourceSchema || draftConnSchema || "public"),
-  );
-  const columnNames = useMemo(() => {
-    const set = new Set<string>(currentTableMeta?.columns.map((c) => c.name) ?? []);
-    if (draft.primaryKey) set.add(draft.primaryKey);
-    if (draft.cursorField) set.add(draft.cursorField);
-    return [...set];
-  }, [currentTableMeta, draft.primaryKey, draft.cursorField]);
+  }, [activeJobId, workspace.id]);
 
-  const setField = <K extends keyof SyncJobDef>(key: K, value: SyncJobDef[K]) =>
-    setDraft((d) => ({ ...d, [key]: value }));
-
-  const reload = async (jobId?: string) => {
-    const ws = await refreshWorkspace(workspace.id);
-    if (jobId) setSelectedId(jobId);
-    return ws;
-  };
-
-  const refreshBatches = async (jobId = selectedId) => {
+  const loadBatches = async (jobId: string) => {
     if (!jobId) return;
     setBatchesLoading(true);
-    setBatchesError("");
     try {
-      const res = await api.listSyncBatches(workspace.id, jobId);
-      setBatches((res.batches || []) as unknown as SyncBatchDef[]);
-    } catch (e) {
-      setBatchesError(e instanceof Error ? e.message : String(e));
+      const r = await api.listSyncBatches(workspace.id, jobId);
+      setBatches((r.batches || []) as unknown as SyncBatchDef[]);
+    } catch {
+      setBatches([]);
     } finally {
       setBatchesLoading(false);
     }
   };
 
-  const openCreateWizard = (connectionId?: string) => {
-    const preferred = connectionId || draft.connectionId || focusConn || syncConns[0]?.id || "";
-    const conn = workspace.connections.find((c) => c.id === preferred);
-    setWizardMode("create");
-    setDraft({
-      ...emptyJob(preferred),
-      sourceSchema: defaultSchemaForConnection(conn) || conn?.tables?.[0]?.schema || "",
-    });
-    setWizardStep(0);
-    setWizardOpen(true);
-  };
-
   useEffect(() => {
-    const target = state.focus?.startsWith("sync/") ? state.focus.slice(5) : "";
-    if (!target) return;
-    if (jobs.some((j) => j.id === target)) {
-      setSelectedId(target);
+    if (!activeJob) {
+      setEditDraft(null);
+      setBatches([]);
+      setExpandedLogId(null);
       return;
     }
-    const conn = workspace.connections.find((c) => c.id === target);
-    if (conn && conn.allowSync && !conn.allowDirectQuery && isSupportedSyncConnection(conn)) {
-      openCreateWizard(target);
-    }
-    // 入口 focus 变化时自动选中任务或按连接发起向导
+    const baseMappings =
+      activeJob.columnMappings && activeJob.columnMappings.length > 0
+        ? activeJob.columnMappings
+        : defaultMappingsForTable(activeConnTable);
+    setEditDraft({ ...activeJob, columnMappings: baseMappings });
+    setReplayKey("");
+    setExpandedLogId(null);
+    void loadBatches(activeJob.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.focus]);
+  }, [activeJob?.id, activeJob?.revision]);
 
-  const openEditWizard = (job: SyncJobDef) => {
-    setWizardMode("edit");
-    setDraft({ ...job });
-    setWizardStep(1);
-    setWizardOpen(true);
-  };
+  // Derived operational metrics (100% real from backend)
+  const runningCount = jobs.filter((j) => j.status === "running" || runningJobs[j.id]).length;
+  const totalSyncedRows = jobs.reduce((s, j) => s + (j.rowsSynced24h || 0), 0);
+  const maxDurationMs = jobs.reduce((m, j) => Math.max(m, j.lastDurationMs || 0), 0);
+  const totalFailedBatches = jobs.reduce((s, j) => s + (j.failedBatchCount || 0), 0);
 
-  const applyTable = (tableName: string, base: SyncJobDef = draft) => {
-    const next: SyncJobDef = { ...base, sourceTable: tableName };
-    const meta = metadataTables.find(
-      (t) =>
-        t.name === tableName &&
-        (t.schema || draftConnSchema || "public") === (base.sourceSchema || draftConnSchema || "public"),
-    );
-    if (meta) {
-      const pk = meta.columns.find((c) => c.primaryKey)?.name || (base.sourceTable === tableName ? next.primaryKey : "");
-      const cursor =
-        meta.columns.find((c) => /timestamp|datetime|date|time/i.test(c.type))?.name ||
-        meta.columns[0]?.name ||
-        next.cursorField;
-      next.primaryKey = pk || "";
-      if (next.mode === "incremental") next.cursorField = cursor || "";
-      if (!base.targetTable || base.targetTable === `raw_${base.sourceTable}`) {
-        next.targetTable = `raw_${tableName}`;
-      }
-      if (!base.name) next.name = `${tableName}_sync`;
-    }
-    return next;
-  };
-
-  const chooseSchema = (schema: string) => {
-    const firstTable = metadataTables.find(
-      (t) => (t.schema || draftConnSchema || "public") === schema,
-    );
-    let next: SyncJobDef = { ...draft, sourceSchema: schema };
-    if (firstTable) {
-      next = applyTable(firstTable.name, next);
-    }
-    setDraft(next);
-  };
-
-  const testConnection = async () => {
-    if (!draft.connectionId) {
-      toast.error("请先选择或创建同步连接");
-      return;
-    }
-    setTestingConn(true);
-    try {
-      const res = await api.testSavedConnection(workspace.id, draft.connectionId);
-      await refreshWorkspace(workspace.id);
-      toast.success(`${res.message || "连接测试通过"} · 发现 ${res.tables?.length ?? 0} 张表`);
-    } catch (e) {
-      await refreshWorkspace(workspace.id).catch(() => undefined);
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      setTestingConn(false);
-    }
-  };
-
-  const validateStep = (step: number): string => {
-    if (step === 0) {
-      if (!draft.connectionId) return "请选择同步连接，或当场新建一个同步入仓数据源";
-      if (!draft.name.trim()) return "请填写任务名称";
-    }
-    if (step === 1) {
-      if (!draft.sourceSchema.trim()) return "请选择或填写源 Schema";
-      if (!draft.sourceTable.trim()) return "请选择或填写源表";
-      if (!draft.targetTable.trim()) return "请填写目标表名";
-      if (!draft.primaryKey.trim()) return "请选择或填写主键字段";
-      if (draft.mode === "incremental" && !draft.cursorField.trim())
-        return "增量模式必须指定水位游标字段";
-    }
-    if (step === 2 && draft.storageMode === "s3") {
-      if (!draft.s3Bucket?.trim()) return "S3 存储必须填写桶名";
-      if (!draft.s3AccessRef?.trim() || !draft.s3SecretRef?.trim())
-        return "S3 存储必须填写 AccessKey / SecretKey 引用";
-    }
-    return "";
-  };
-
-  const nextStep = () => {
-    const error = validateStep(wizardStep);
-    if (error) return toast.error(error);
-    setWizardStep((s) => Math.min(2, s + 1));
-  };
-
-  const saveWizard = async () => {
-    for (let step = 0; step <= 2; step++) {
-      const error = validateStep(step);
-      if (error) {
-        setWizardStep(step);
-        toast.error(error);
-        return;
-      }
-    }
-    setSaving(true);
-    try {
-      const payload: SyncJobDef = {
-        ...draft,
-        name: draft.name.trim(),
-        sourceSchema: draft.sourceSchema.trim(),
-        sourceTable: draft.sourceTable.trim(),
-        targetTable: draft.targetTable.trim(),
-        primaryKey: draft.primaryKey.trim(),
-        cursorField: draft.mode === "incremental" ? draft.cursorField.trim() : "",
-        ...(draft.storageMode === "s3"
-          ? {}
-          : {
-              s3Endpoint: "",
-              s3Bucket: "",
-              s3Prefix: "",
-              s3Region: "",
-              s3AccessRef: "",
-              s3SecretRef: "",
-            }),
-      };
-      // 后端更新时空值表示沿用旧值，因此全量模式仅隐藏水位，不尝试清空历史字段。
-      if (draft.mode === "full" && draft.id) payload.cursorField = draft.cursorField;
-      let saved: any;
-      if (draft.id) saved = await api.updateSyncJob(workspace.id, draft.id, payload);
-      else saved = await api.createSyncJob(workspace.id, payload);
-      const savedId = String(saved.id || draft.id);
-      await reload(savedId);
-      setWizardOpen(false);
-      toast.success(`${wizardMode === "edit" ? "同步任务已更新" : "同步任务已保存"}：${saved.name || payload.name}`);
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const runJob = async (jobId: string, requestedRunKey?: string, replayLabel?: string) => {
-    if (!jobId) {
-      toast.error("请先保存同步任务");
-      return;
-    }
-    setRunning(true);
-    try {
-      const res = await api.runSyncJob(workspace.id, jobId, requestedRunKey?.trim() || undefined);
-      await reload(jobId);
-      await refreshBatches(jobId);
-      const batch = res.batch as any;
-      toast.success(
-        `${replayLabel || "同步完成"}：runKey=${String(batch?.runKey || "")}，${batch?.rowCount ?? 0} 行${res.reused ? "（复用已暂存批次）" : ""}`,
+  const visibleJobs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return jobs.filter((j) => {
+      if (modeFilter !== "all" && j.mode !== modeFilter) return false;
+      if (!q) return true;
+      return (
+        j.name.toLowerCase().includes(q) ||
+        j.sourceTable.toLowerCase().includes(q) ||
+        j.sourceSchema.toLowerCase().includes(q) ||
+        j.targetTable.toLowerCase().includes(q)
       );
+    });
+  }, [jobs, search, modeFilter]);
+
+  const visibleBatches = useMemo(
+    () => batches.filter((b) => batchStatusFilter === "all" || b.status === batchStatusFilter),
+    [batches, batchStatusFilter],
+  );
+  const failedBatches = useMemo(
+    () => batches.filter((b) => ["failed", "publish_blocked", "conflict"].includes(b.status)),
+    [batches],
+  );
+  const chartData = useMemo(
+    () =>
+      [...batches]
+        .reverse()
+        .slice(-20)
+        .map((b) => ({
+          label: b.runKey.slice(-8),
+          rows: b.rowCount || b.progressRows || 0,
+          duration: Number(((b.durationMs || 0) / 1000).toFixed(2)),
+        })),
+    [batches],
+  );
+
+  const triggerSync = async (jobId: string, customRunKey?: string) => {
+    setRunningJobs((prev) => ({ ...prev, [jobId]: true }));
+    setProgressByJob((prev) => ({
+      ...prev,
+      [jobId]: {
+        jobId,
+        runKey: customRunKey || "",
+        stage: "preflight",
+        status: "running",
+        rows: 0,
+        durationMs: 0,
+        message: "已提交同步任务，等待执行…",
+      },
+    }));
+    try {
+      await api.runSyncJob(workspace.id, jobId, customRunKey || undefined, true);
+      toast.success("已触发同步任务，可在运行监控查看实时进度");
+      // Fallback poll in case SSE is interrupted
+      setTimeout(() => {
+        void refreshWorkspace(workspace.id).catch(() => undefined);
+        if (activeJobId === jobId) void loadBatches(jobId);
+      }, 1500);
     } catch (e) {
-      await reload(jobId).catch(() => undefined);
-      await refreshBatches(jobId);
+      setRunningJobs((prev) => ({ ...prev, [jobId]: false }));
+      toast.error(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const toggleLog = async (b: SyncBatchDef) => {
+    if (expandedLogId === b.id) {
+      setExpandedLogId(null);
+      return;
+    }
+    setExpandedLogId(b.id);
+    if (logCache[b.id] !== undefined) return;
+    if (b.logText) {
+      setLogCache((prev) => ({ ...prev, [b.id]: b.logText }));
+      return;
+    }
+    setLogLoadingId(b.id);
+    try {
+      const r = await api.getSyncBatchLog(workspace.id, b.jobId, b.id);
+      setLogCache((prev) => ({ ...prev, [b.id]: r.logText || r.error || "暂无日志输出" }));
+    } catch {
+      setLogCache((prev) => ({ ...prev, [b.id]: b.error || "日志加载失败" }));
+    } finally {
+      setLogLoadingId("");
+    }
+  };
+
+  const saveEditConfig = async () => {
+    if (!editDraft) return;
+    setSavingEdit(true);
+    try {
+      const payload = {
+        ...editDraft,
+        columnMappings: editDraft.columnMappings || [],
+      };
+      await api.updateSyncJob(workspace.id, editDraft.id, payload);
+      await refreshWorkspace(workspace.id);
+      toast.success(`已保存 ${editDraft.name} 配置`);
+    } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
-      setRunning(false);
-      setBusyBatchId("");
+      setSavingEdit(false);
+    }
+  };
+
+  const resetJobState = async (job: SyncJobDef) => {
+    if (!confirm(`重置「${job.name}」的同步位点？下次运行将重新拉取数据。`)) return;
+    try {
+      await api.resetSyncJobState(workspace.id, job.id);
+      await refreshWorkspace(workspace.id);
+      toast.success("已重置同步位点");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
     }
   };
 
   const removeJob = async (job: SyncJobDef) => {
-    if (!job.id) return;
-    if (!confirm("删除同步任务 " + job.name + "？已发布资产版本会保留。")) return;
+    if (!confirm(`删除同步任务「${job.name}」？已发布资产表会保留。`)) return;
     try {
       await api.deleteSyncJob(workspace.id, job.id);
-      setSelectedId("");
-      await reload();
+      if (activeJobId === job.id) setActiveJobId("");
+      await refreshWorkspace(workspace.id);
       toast.success("同步任务已删除");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     }
   };
 
-  const saveDisabled = saving || running;
+  // ---------- Create Wizard Logic ----------
+  const openWizard = (connId?: string) => {
+    const initialConn = connId || syncConns[0]?.id || "";
+    setWizardSourceId(initialConn);
+    setWizardStep(0);
+    setWizardStorage("local");
+    setWizardStreams({});
+    setWizardActiveMapKey("");
+    setManualTable({
+      schema: defaultSchemaForConnection(connById(initialConn)) || "",
+      table: "",
+      targetTable: "",
+      mode: "incremental",
+      primaryKey: "id",
+      cursorField: "updated_at",
+    });
+    setWizardOpen(true);
+  };
+
+  const wizardConn = syncConns.find((c) => c.id === wizardSourceId) || syncConns[0];
+  const wizardTables = wizardConn?.tables || [];
+
+  useEffect(() => {
+    if (!wizardOpen || !wizardConn) return;
+    if (wizardSourceId !== wizardConn.id) setWizardSourceId(wizardConn.id);
+    const next: Record<string, WizardStreamDraft> = {};
+    for (const [idx, t] of (wizardConn.tables || []).entries()) {
+      const k = tableKey(t);
+      const pk = t.columns.find((c) => c.primaryKey)?.name || t.columns[0]?.name || "id";
+      const cursor =
+        t.columns.find((c) => /update|modify|modified|mtime|time|date/i.test(c.name))?.name || pk;
+      next[k] = {
+        table: t,
+        enabled: idx === 0,
+        targetTable: `raw_${t.name}`,
+        mode: cursor ? "incremental" : "full",
+        primaryKey: pk,
+        cursorField: cursor,
+        mappings: defaultMappingsForTable(t),
+      };
+    }
+    setWizardStreams(next);
+    const first = wizardConn.tables?.[0];
+    setWizardActiveMapKey(first ? tableKey(first) : "");
+    setManualTable((m) => ({ ...m, schema: defaultSchemaForConnection(wizardConn) || m.schema }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wizardConn?.id, wizardOpen]);
+
+  const selectedWizardStreams = useMemo(
+    () => Object.values(wizardStreams).filter((s) => s.enabled),
+    [wizardStreams],
+  );
+  const currentWizardMapStream =
+    selectedWizardStreams.find((s) => tableKey(s.table) === wizardActiveMapKey) ||
+    selectedWizardStreams[0];
+
+  const refreshWizardMetadata = async (connId: string) => {
+    if (!connId) return;
+    setWizardTestingConn(true);
+    try {
+      const r = await api.testSavedConnection(workspace.id, connId);
+      await refreshWorkspace(workspace.id);
+      toast.success(`已刷新源表元数据（${(r.tables || []).length} 张表）`);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWizardTestingConn(false);
+    }
+  };
+
+  const submitWizard = async (runImmediately: boolean) => {
+    if (!wizardConn) return toast.error("请先选择或新建同步连接");
+    const targets = selectedWizardStreams;
+    const useManual = targets.length === 0 && manualTable.table.trim();
+    if (!targets.length && !useManual) {
+      return toast.error("请至少选择一张源表，或手动填写表名");
+    }
+    if (wizardStorage === "s3" && (!wizardS3.bucket.trim() || !wizardS3.accessRef.trim() || !wizardS3.secretRef.trim())) {
+      return toast.error("S3 存储需要填写桶名与凭据引用");
+    }
+    setCreating(true);
+    try {
+      const createdIds: string[] = [];
+      const s3Fields =
+        wizardStorage === "s3"
+          ? {
+              s3Endpoint: wizardS3.endpoint.trim(),
+              s3Bucket: wizardS3.bucket.trim(),
+              s3Prefix: wizardS3.prefix.trim(),
+              s3Region: wizardS3.region.trim(),
+              s3PathStyle: wizardS3.pathStyle,
+              s3AccessRef: wizardS3.accessRef.trim(),
+              s3SecretRef: wizardS3.secretRef.trim(),
+            }
+          : {};
+      if (useManual) {
+        const tname = manualTable.table.trim();
+        const saved = (await api.createSyncJob(workspace.id, {
+          connectionId: wizardConn.id,
+          name: `${manualTable.targetTable.trim() || "raw_" + tname}_sync`,
+          sourceSchema: manualTable.schema.trim() || defaultSchemaForConnection(wizardConn),
+          sourceTable: tname,
+          targetTable: manualTable.targetTable.trim() || `raw_${tname}`,
+          primaryKey: manualTable.primaryKey.trim() || "id",
+          cursorField: manualTable.mode === "incremental" ? manualTable.cursorField.trim() : "",
+          mode: manualTable.mode,
+          storageMode: wizardStorage,
+          ...s3Fields,
+        })) as any;
+        createdIds.push(String(saved.id));
+      } else {
+        for (const s of targets) {
+          const saved = (await api.createSyncJob(workspace.id, {
+            connectionId: wizardConn.id,
+            name: `${s.targetTable}_sync`,
+            sourceSchema: s.table.schema,
+            sourceTable: s.table.name,
+            targetTable: s.targetTable.trim() || `raw_${s.table.name}`,
+            primaryKey: s.primaryKey.trim() || "id",
+            cursorField: s.mode === "incremental" ? s.cursorField.trim() : "",
+            mode: s.mode,
+            storageMode: wizardStorage,
+            columnMappings: s.mappings,
+            ...s3Fields,
+          })) as any;
+          createdIds.push(String(saved.id));
+        }
+      }
+      await refreshWorkspace(workspace.id);
+      setWizardOpen(false);
+      toast.success(`已创建 ${createdIds.length} 个同步任务`);
+      if (createdIds[0]) {
+        setActiveJobId(createdIds[0]);
+        setDetailTab("overview");
+      }
+      if (runImmediately) {
+        for (const jid of createdIds) {
+          void triggerSync(jid);
+        }
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const activeProgress = activeJob ? progressByJob[activeJob.id] : undefined;
+  const activeLatestBatch = batches[0];
+  const isActiveRunning = Boolean(activeJob && (runningJobs[activeJob.id] || activeJob.status === "running"));
 
   return (
-    <>
-      <Head
+    <div className="space-y-4">
+      <PageHeader
         title="数据集成"
-        description="使用同步入仓连接配置 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server 表全量或水位增量同步；批次先暂存并校验，原始层资产发布成功后才确认水位。"
-      >
-        <Button size="sm" onClick={() => openCreateWizard()}>
-          <Plus /> 新建同步任务
-        </Button>
-      </Head>
-
-      {otherSyncConns.length > 0 && (
-        <Card className="mb-4 border-amber-500/30 bg-amber-500/5">
-          <CardContent className="py-3 text-[13px] text-amber-800 dark:text-amber-300">
-            当前同步执行仅支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server；已忽略 {otherSyncConns.length} 个其他类型的同步连接（
-            {otherSyncConns.map((c) => c.name).join("、")}）。
-          </CardContent>
-        </Card>
-      )}
+        description="基于 dlt 将外部关系库同步入仓 DuckLake；支持多表批量、字段映射/脱敏、实时阶段进度与不可变快照发布。"
+        actions={
+          <Button size="sm" onClick={() => openWizard()}>
+            <Plus />
+            新建同步任务
+          </Button>
+        }
+      />
 
       {jobs.length === 0 ? (
-        <Card>
-          <CardContent className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-teal-600/10 text-teal-700 dark:text-teal-300">
+        <Card className="border-dashed">
+          <CardContent className="space-y-3 py-12 text-center">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-teal-600/10 text-teal-700 dark:text-teal-300">
               <Database className="h-5 w-5" />
             </div>
-            <div>
-              <div className="text-[15px] font-semibold">还没有同步任务</div>
-              <p className="mt-1 max-w-lg text-[13px] leading-[20px] text-muted-foreground">
-                选择已有同步连接，或在第一步新建连接，再选择要同步的表。
-              </p>
+            <div className="text-[14px] font-medium">当前空间无同步任务（零 ETL 直连模式）</div>
+            <p className="mx-auto max-w-md text-[12.5px] text-muted-foreground">
+              可直接基于只读数据源创建 MCP 工具，或通过向导勾选源表、配置字段映射并同步入仓 DuckLake。
+            </p>
+            <div className="flex justify-center gap-2 pt-1">
+              <Button variant="outline" size="sm" onClick={() => dispatch({ type: "SET_PAGE", page: "tools" })}>
+                创建直连工具
+              </Button>
+              <Button size="sm" onClick={() => openWizard()}>
+                <Plus /> 新建同步任务
+              </Button>
             </div>
-            <Button size="sm" onClick={() => openCreateWizard()}>
-              <Plus /> 新建同步任务
-            </Button>
           </CardContent>
         </Card>
       ) : (
-        <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
-          <Card className="h-fit">
-            <CardContent className="space-y-1 p-2">
-              <div className="flex items-center justify-between px-2 py-1.5">
-                <span className="text-[12px] font-semibold text-muted-foreground">同步任务</span>
-                <span className="text-[11.5px] text-muted-foreground tabular-nums">{jobs.length}</span>
+        <div className="space-y-3">
+          {/* 4-cell KPI summary bar matching prototype PipelinesPage */}
+          <div className="grid grid-cols-2 divide-y overflow-hidden rounded-xl border bg-card sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">运行中 / 总任务</div>
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
+                {runningCount}{" "}
+                <span className="text-[12px] font-normal text-muted-foreground">/ {jobs.length}</span>
               </div>
-              {jobs.map((j) => (
-                <button
-                  key={j.id}
-                  onClick={() => setSelectedId(j.id)}
-                  className={`flex w-full flex-col rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors ${
-                    selectedId === j.id ? "bg-teal-600/10 text-teal-800 dark:text-teal-300" : "hover:bg-muted"
-                  }`}
-                >
-                  <span className="flex items-center justify-between gap-2">
-                    <span className="truncate font-medium">{j.name}</span>
-                    <Badge
-                      variant={j.status === "success" ? "secondary" : j.status === "failed" ? "destructive" : "outline"}
-                      className="shrink-0 text-[10.5px]"
-                    >
-                      {j.status}
-                    </Badge>
-                  </span>
-                  <span className="truncate font-mono text-[11.5px] text-muted-foreground">
-                    {j.sourceSchema}.{j.sourceTable} → {j.targetTable}
-                  </span>
-                </button>
-              ))}
-            </CardContent>
-          </Card>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">累计已确认行数</div>
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
+                {totalSyncedRows.toLocaleString()}
+              </div>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">最近最大耗时</div>
+              <div className="mt-0.5 text-[15px] font-semibold tabular-nums">{formatDuration(maxDurationMs)}</div>
+            </div>
+            <div className="px-4 py-3">
+              <div className="text-[12px] text-muted-foreground">异常 / 阻塞批次</div>
+              <div
+                className={`mt-0.5 text-[15px] font-semibold tabular-nums ${
+                  totalFailedBatches > 0 ? "text-amber-600 dark:text-amber-400" : ""
+                }`}
+              >
+                {totalFailedBatches}
+              </div>
+            </div>
+          </div>
 
-          <div className="space-y-4">
-            {selected ? (
-              <>
-                <Card>
-                  <CardContent className="space-y-4 pt-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <h2 className="flex items-center gap-2 text-[15px] font-semibold">
-                          <Database className="h-4 w-4 text-teal-600" />
-                          <span className="truncate">{selected.name}</span>
-                          <Badge variant="outline" className="font-mono text-[11px]">
-                            rev {selected.revision}
-                          </Badge>
-                        </h2>
-                        <p className="mt-1 text-[12.5px] text-muted-foreground">
-                          {selected.description || "未填写任务说明"}
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button size="sm" variant="outline" disabled={running} onClick={() => openEditWizard(selected)}>
-                          <Pencil /> 编辑任务
-                        </Button>
-                        <Button size="sm" variant="ghost" disabled={running} onClick={() => void removeJob(selected)}>
-                          <Trash2 /> 删除
-                        </Button>
-                      </div>
-                    </div>
+          {/* Unified Filter & Table Shell */}
+          <div className="min-w-0 overflow-hidden rounded-xl border bg-card">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    className="w-60 pl-8"
+                    placeholder="搜索任务名、源表或目标表"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </div>
+                <Select value={modeFilter} onValueChange={setModeFilter}>
+                  <SelectTrigger className="w-32">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">全部模式</SelectItem>
+                    <SelectItem value="incremental">增量同步</SelectItem>
+                    <SelectItem value="full">全量同步</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <span className="text-[12px] text-muted-foreground tabular-nums">
+                {visibleJobs.length} 条同步任务
+              </span>
+            </div>
 
-                    <div className="grid gap-3 text-[12.5px] sm:grid-cols-2 xl:grid-cols-4">
-                      <div className="rounded-lg border bg-muted/20 px-3 py-2">
-                        <div className="text-[11.5px] text-muted-foreground">同步连接</div>
-                        <div className="mt-0.5 truncate font-medium">
-                          {workspace.connections.find((c) => c.id === selected.connectionId)?.name || "连接不存在"}
-                        </div>
-                        <div className="truncate font-mono text-[11px] text-muted-foreground">
-                          {workspace.connections.find((c) => c.id === selected.connectionId)?.endpointLabel}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border bg-muted/20 px-3 py-2">
-                        <div className="text-[11.5px] text-muted-foreground">源表 → 目标表</div>
-                        <div className="mt-0.5 truncate font-mono text-[12px]">
-                          {selected.sourceSchema}.{selected.sourceTable}
-                        </div>
-                        <div className="truncate font-mono text-[11px] text-muted-foreground">
-                          → main.{selected.targetTable}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border bg-muted/20 px-3 py-2">
-                        <div className="text-[11.5px] text-muted-foreground">同步模式</div>
-                        <div className="mt-0.5 font-medium">
-                          {selected.mode === "full" ? "全量覆盖（主键合并）" : "水位增量（主键合并）"}
-                        </div>
-                        <div className="truncate font-mono text-[11px] text-muted-foreground">
-                          PK {selected.primaryKey}
-                          {selected.mode === "incremental" && selected.cursorField
-                            ? ` · 水位 ${selected.cursorField}`
-                            : ""}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border bg-muted/20 px-3 py-2">
-                        <div className="text-[11.5px] text-muted-foreground">存储方式</div>
-                        <div className="mt-0.5 flex items-center gap-1.5 font-medium">
-                          {selected.storageMode === "s3" ? (
-                            <>
-                              <Cloud className="h-3.5 w-3.5" /> S3 兼容对象存储
-                            </>
-                          ) : (
-                            <>
-                              <HardDrive className="h-3.5 w-3.5" /> 本地 Parquet 目录
-                            </>
-                          )}
-                        </div>
-                        <div className="truncate font-mono text-[11px] text-muted-foreground">
-                          {selected.storageMode === "s3"
-                            ? selected.s3Bucket || "未配置桶"
-                            : "本地工作空间目录"}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="grid gap-3 border-t pt-3 text-[12.5px] sm:grid-cols-2 xl:grid-cols-4">
-                      <div>
-                        <div className="text-[11.5px] text-muted-foreground">最近运行</div>
-                        <div className="mt-0.5 font-medium">{selected.lastRunAt || "尚未运行"}</div>
-                      </div>
-                      <div>
-                        <div className="text-[11.5px] text-muted-foreground">状态</div>
-                        <Badge
-                          className="mt-0.5"
-                          variant={
-                            selected.status === "success"
-                              ? "secondary"
-                              : selected.status === "failed"
-                                ? "destructive"
-                                : "outline"
-                          }
-                        >
-                          {selected.status}
-                        </Badge>
-                      </div>
-                      {selected.mode === "incremental" ? (
-                        <div>
-                          <div className="text-[11.5px] text-muted-foreground">已确认水位</div>
-                          <div className="mt-0.5 font-mono text-[12px]">{selected.confirmedWatermark || "—"}</div>
-                        </div>
-                      ) : (
-                        <div>
-                          <div className="text-[11.5px] text-muted-foreground">当前可用原始版本</div>
-                          <div className="mt-0.5">
-                            {currentAsset
-                              ? `${currentAsset.name} · v${currentAsset.currentVersion ?? 1} · ${currentAsset.rowCount} 行`
-                              : "尚无已发布版本"}
-                          </div>
-                        </div>
-                      )}
-                      {selected.mode === "incremental" && (
-                        <div>
-                          <div className="text-[11.5px] text-muted-foreground">当前可用原始版本</div>
-                          <div className="mt-0.5">
-                            {currentAsset
-                              ? `${currentAsset.name} · v${currentAsset.currentVersion ?? 1} · ${currentAsset.rowCount} 行`
-                              : "尚无已发布版本"}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {selected.lastError && (
-                      <p
-                        role="alert"
-                        className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[12px] text-destructive"
+            <div className="w-full overflow-x-auto">
+              <Table>
+                <TableHeader className="bg-muted/30">
+                  <TableRow className="hover:bg-muted/30">
+                    <TableHead>任务名称</TableHead>
+                    <TableHead>同步链路</TableHead>
+                    <TableHead>模式</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead className="text-right">已同步行数</TableHead>
+                    <TableHead className="text-right">最近耗时</TableHead>
+                    <TableHead className="text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {visibleJobs.map((j) => {
+                    const src = connById(j.connectionId);
+                    const prog = progressByJob[j.id];
+                    const isRun = Boolean(runningJobs[j.id] || j.status === "running");
+                    const mapCount = (j.columnMappings || []).filter((m) => m.enabled && m.transform !== "drop").length;
+                    return (
+                      <TableRow
+                        key={j.id}
+                        className="cursor-pointer"
+                        onClick={() => {
+                          setActiveJobId(j.id);
+                          setDetailTab("overview");
+                        }}
                       >
-                        {selected.lastError}
-                      </p>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-2 border-t pt-3">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={running || !selected.id}
-                        onClick={() => void runJob(selected.id)}
-                      >
-                        <Play /> {running ? "运行中…" : "运行同步"}
-                      </Button>
-                      <details className="w-full rounded-lg border bg-muted/20 px-3 py-2 text-[12px]">
-                        <summary className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
-                          <Settings2 className="h-3.5 w-3.5" /> 高级 · 指定 runKey / 重放批次
-                        </summary>
-                        <div className="mt-2 flex flex-wrap items-center gap-2">
-                          <Input
-                            className="w-64 font-mono text-[12px]"
-                            value={runKey}
-                            onChange={(e) => setRunKey(e.target.value)}
-                            placeholder="runKey（选填，同键复用已暂存批次）"
-                          />
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={running || !runKey.trim()}
-                            onClick={() => void runJob(selected.id, runKey.trim(), "按 runKey 重放")}
-                          >
-                            <RotateCcw /> 按 runKey 重放
-                          </Button>
-                          <span className="text-[11.5px] text-muted-foreground">
-                            仅支持字母、数字、下划线、短横线，最长 96 个字符。
-                          </span>
-                        </div>
-                      </details>
-                    </div>
-                  </CardContent>
-                </Card>
-
-                <Card>
-                  <CardContent className="space-y-3 pt-4 text-[12.5px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="font-medium">批次与暂存清单</div>
-                        <div className="text-[11.5px] text-muted-foreground">
-                          批次先暂存并校验，原始层资产发布成功后才确认水位。
-                        </div>
-                      </div>
-                      <Button size="xs" variant="outline" disabled={batchesLoading} onClick={() => void refreshBatches()}>
-                        <RefreshCw className={batchesLoading ? "animate-spin" : ""} /> 刷新批次
-                      </Button>
-                    </div>
-                    {batchesError && (
-                      <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[12px] text-destructive">
-                        {batchesError}
-                      </p>
-                    )}
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>runKey</TableHead>
-                          <TableHead>状态</TableHead>
-                          <TableHead>行数</TableHead>
-                          {selected.mode === "incremental" && <TableHead>水位</TableHead>}
-                          <TableHead>文件数</TableHead>
-                          <TableHead>错误</TableHead>
-                          <TableHead className="text-right">操作</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {batches.map((b) => (
-                          <TableRow key={b.id}>
-                            <TableCell className="font-mono text-[11.5px]">{b.runKey}</TableCell>
-                            <TableCell>
-                              <Badge
-                                variant={
-                                  b.status === "confirmed"
-                                    ? "secondary"
-                                    : b.status === "failed" || b.status === "publish_blocked"
-                                      ? "destructive"
-                                      : "outline"
-                                }
-                              >
-                                {b.status}
-                              </Badge>
-                            </TableCell>
-                            <TableCell className="tabular-nums">{b.rowCount}</TableCell>
-                            {selected.mode === "incremental" && (
-                              <TableCell className="font-mono text-[11.5px]">{b.watermarkEnd || "—"}</TableCell>
+                        <TableCell>
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-foreground">{j.name}</span>
+                              {j.failedBatchCount ? (
+                                <Badge
+                                  variant="outline"
+                                  className="gap-1 border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                >
+                                  <AlertTriangle className="h-3 w-3" /> 异常 {j.failedBatchCount}
+                                </Badge>
+                              ) : null}
+                            </div>
+                            <div className="font-mono text-[11.5px] text-muted-foreground">
+                              {j.sourceSchema}.{j.sourceTable} → main.{j.targetTable}
+                              {mapCount > 0 ? <span className="font-sans"> · 映射 {mapCount} 列</span> : ""}
+                            </div>
+                            {isRun && prog && (
+                              <StageProgressBar
+                                compact
+                                stage={prog.stage}
+                                status={prog.status}
+                                rows={prog.rows}
+                                durationMs={prog.durationMs}
+                              />
                             )}
-                            <TableCell className="tabular-nums">{b.files?.length ?? 0}</TableCell>
-                            <TableCell className="max-w-56 truncate text-destructive" title={b.error}>
-                              {b.error || "—"}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                disabled={running || busyBatchId === b.id}
-                                onClick={() => {
-                                  setBusyBatchId(b.id);
-                                  void runJob(selected.id, b.runKey, "重放批次 " + b.runKey);
-                                }}
-                              >
-                                <RotateCcw /> 重放
-                              </Button>
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                        {batches.length === 0 && (
-                          <TableRow>
-                            <TableCell
-                              colSpan={selected.mode === "incremental" ? 7 : 6}
-                              className="py-5 text-center text-muted-foreground"
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="inline-flex items-center gap-2 rounded-lg border bg-muted/25 px-2.5 py-1 text-[12px]">
+                            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                              {src && <DbIcon kind={src.kind} size="xs" />}
+                              {src?.name || "连接缺失"}
+                            </span>
+                            <ArrowRight className="h-3 w-3 text-muted-foreground" />
+                            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                              <DbIcon kind="duckdb" size="xs" />
+                              {workspace.ducklakeEnabled ? "DuckLake" : duckdbConn?.name || "DuckDB"}
+                            </span>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <SyncModeBadge mode={j.mode === "full" ? "full_overwrite" : "incremental_upsert"} />
+                        </TableCell>
+                        <TableCell>
+                          <StatusDot
+                            status={
+                              isRun
+                                ? "running"
+                                : j.status === "success"
+                                  ? "published"
+                                  : j.status === "failed"
+                                    ? "error"
+                                    : "standby"
+                            }
+                            label={
+                              isRun
+                                ? "同步中"
+                                : j.status === "success"
+                                  ? "成功"
+                                  : j.status === "failed"
+                                    ? "失败"
+                                    : "待运行"
+                            }
+                          />
+                        </TableCell>
+                        <TableCell className="text-right text-[12px] font-medium tabular-nums">
+                          {(j.rowsSynced24h || 0).toLocaleString()}
+                        </TableCell>
+                        <TableCell className="text-right text-[12px] text-muted-foreground tabular-nums">
+                          {formatDuration(j.lastDurationMs)}
+                        </TableCell>
+                        <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center justify-end gap-1">
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() => {
+                                setActiveJobId(j.id);
+                                setDetailTab("runs");
+                              }}
                             >
-                              {batchesLoading ? "正在加载批次…" : "暂无同步批次"}
-                            </TableCell>
-                          </TableRow>
-                        )}
-                      </TableBody>
-                    </Table>
-                  </CardContent>
-                </Card>
-              </>
-            ) : (
-              <Card>
-                <CardContent className="px-6 py-12 text-center text-[13px] text-muted-foreground">
-                  请选择左侧同步任务查看详情
-                </CardContent>
-              </Card>
+                              详情
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={isRun}
+                              onClick={() => void triggerSync(j.id)}
+                            >
+                              <RefreshCw className={isRun ? "animate-spin" : ""} />
+                              同步
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+
+            {!visibleJobs.length && (
+              <div className="p-10 text-center text-[13px] text-muted-foreground">暂无匹配的同步任务</div>
             )}
           </div>
         </div>
       )}
 
-      {connDialogOpen && (
-        <ConnectionDialog
-          usage="sync"
-          onClose={() => setConnDialogOpen(false)}
-          onSaved={(c: Connection) => {
-            if (!wizardOpen) {
-              setWizardMode("create");
-              setDraft({
-                ...emptyJob(c.id),
-                sourceSchema:
-                  defaultSchemaForConnection(c) ||
-                  c.tables?.[0]?.schema ||
-                  (c.dialect === "postgres" ? "public" : c.dialect === "sqlserver" ? "dbo" : ""),
-              });
-              setWizardStep(0);
-              setWizardOpen(true);
-            } else {
-              setDraft((d) => ({
-                ...d,
-                connectionId: c.id,
-                sourceSchema:
-                  defaultSchemaForConnection(c) ||
-                  c.tables?.[0]?.schema ||
-                  d.sourceSchema ||
-                  (c.dialect === "postgres" ? "public" : c.dialect === "sqlserver" ? "dbo" : ""),
-              }));
-            }
-            toast.success(`已创建同步连接 ${c.name}，已自动选中`);
-          }}
-        />
-      )}
+      {/* Detail Sheet (5 tabs aligned with prototype PipelinesPage) */}
+      <Sheet open={Boolean(activeJob)} onOpenChange={(o) => !o && setActiveJobId("")}>
+        <SheetContent className="flex w-full flex-col p-0 sm:max-w-4xl">
+          {activeJob && editDraft && (
+            <>
+              <SheetHeader className="border-b px-6 py-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
+                  <SheetTitle className="flex flex-wrap items-center gap-2 font-mono text-[15px]">
+                    {activeConn && <DbIcon kind={activeConn.kind} size="sm" />}
+                    <span>{activeJob.name}</span>
+                    <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
+                    <DbIcon kind="duckdb" size="sm" />
+                    <StatusDot
+                      status={
+                        isActiveRunning
+                          ? "running"
+                          : activeJob.status === "success"
+                            ? "published"
+                            : activeJob.status === "failed"
+                              ? "error"
+                              : "standby"
+                      }
+                      label={
+                        isActiveRunning
+                          ? "运行中"
+                          : activeJob.status === "success"
+                            ? "成功"
+                            : activeJob.status === "failed"
+                              ? "失败"
+                              : "待运行"
+                      }
+                    />
+                    <Badge variant="outline" className="text-[11px]">
+                      rev {activeJob.revision}
+                    </Badge>
+                  </SheetTitle>
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" disabled={isActiveRunning} onClick={() => void triggerSync(activeJob.id)}>
+                      <Play /> {isActiveRunning ? "运行中…" : "立即同步"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-muted-foreground"
+                      onClick={() => void removeJob(activeJob)}
+                    >
+                      <Trash2 /> 删除
+                    </Button>
+                  </div>
+                </div>
+                <SheetDescription className="text-[12px]">
+                  <span className="font-mono">
+                    {activeJob.sourceSchema}.{activeJob.sourceTable} → main.{activeJob.targetTable}
+                  </span>
+                  {activeJob.description ? ` · ${activeJob.description}` : ""}
+                </SheetDescription>
+              </SheetHeader>
 
-      <Dialog
-        open={wizardOpen}
-        onOpenChange={(open) => {
-          if (!open && saving) return;
-          setWizardOpen(open);
-        }}
-      >
-        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
+              <div className="flex-1 overflow-y-auto px-6 py-4">
+                <Tabs value={detailTab} onValueChange={setDetailTab}>
+                  <TabsList>
+                    <TabsTrigger value="overview">运行监控</TabsTrigger>
+                    <TabsTrigger value="runs">运行实例 ({batches.length})</TabsTrigger>
+                    <TabsTrigger value="config">配置与映射</TabsTrigger>
+                    <TabsTrigger value="state">表与位点 State</TabsTrigger>
+                    <TabsTrigger value="dlq">异常与死信 ({failedBatches.length})</TabsTrigger>
+                  </TabsList>
+
+                  {/* 1. Overview */}
+                  <TabsContent value="overview" className="mt-4 space-y-4">
+                    {(activeProgress || activeLatestBatch) && (
+                      <StageProgressBar
+                        stage={activeProgress?.stage || activeLatestBatch?.stage || activeLatestBatch?.status}
+                        status={activeProgress?.status || activeLatestBatch?.status}
+                        rows={
+                          isActiveRunning
+                            ? activeProgress?.rows ?? activeLatestBatch?.progressRows ?? 0
+                            : activeLatestBatch?.rowCount ?? activeProgress?.rows ?? 0
+                        }
+                        durationMs={activeProgress?.durationMs || activeLatestBatch?.durationMs}
+                        message={activeProgress?.message || activeLatestBatch?.error}
+                      />
+                    )}
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <div className="rounded-lg border p-3">
+                        <div className="text-[11.5px] text-muted-foreground">同步模式</div>
+                        <div className="mt-0.5 text-[13px] font-medium">
+                          {activeJob.mode === "full" ? "全量覆盖（主键合并）" : "水位增量（主键合并）"}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                          PK {activeJob.primaryKey}
+                          {activeJob.cursorField ? ` · ${activeJob.cursorField}` : ""}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border p-3">
+                        <div className="text-[11.5px] text-muted-foreground">存储目标</div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[13px] font-medium">
+                          {activeJob.storageMode === "s3" ? (
+                            <>
+                              <Cloud className="h-3.5 w-3.5" /> S3 对象存储
+                            </>
+                          ) : (
+                            <>
+                              <HardDrive className="h-3.5 w-3.5" />{" "}
+                              {workspace.ducklakeEnabled ? "DuckLake（本地 Parquet）" : "本地 Parquet"}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border p-3">
+                        <div className="text-[11.5px] text-muted-foreground">最近完成</div>
+                        <div className="mt-0.5 text-[13px] font-medium tabular-nums">
+                          {formatShortTime(activeJob.lastRunAt)}
+                        </div>
+                      </div>
+                    </div>
+                    {activeJob.lastError && (
+                      <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-[12px] text-destructive">
+                        {activeJob.lastError}
+                      </div>
+                    )}
+                    <div className="h-[240px] rounded-lg border p-4">
+                      <div className="mb-2 text-[12px] font-medium text-muted-foreground">批次同步行数</div>
+                      {chartData.length > 0 ? (
+                        <ResponsiveContainer width="100%" height="88%" minWidth={0}>
+                          <AreaChart data={chartData} margin={{ top: 8, right: 16, left: -12, bottom: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+                            <XAxis
+                              dataKey="label"
+                              tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                              axisLine={false}
+                              tickLine={false}
+                            />
+                            <YAxis
+                              tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                              axisLine={false}
+                              tickLine={false}
+                            />
+                            <Tooltip
+                              contentStyle={{
+                                backgroundColor: "var(--popover)",
+                                borderColor: "var(--border)",
+                                borderRadius: 8,
+                                fontSize: 12,
+                              }}
+                            />
+                            <Area
+                              type="monotone"
+                              dataKey="rows"
+                              name="行数"
+                              stroke="var(--chart-1)"
+                              fill="var(--chart-1)"
+                              fillOpacity={0.14}
+                              strokeWidth={2}
+                              isAnimationActive={false}
+                            />
+                          </AreaChart>
+                        </ResponsiveContainer>
+                      ) : (
+                        <div className="flex h-[85%] items-center justify-center text-[12px] text-muted-foreground">
+                          运行同步后将在此展示真实批次趋势
+                        </div>
+                      )}
+                    </div>
+                  </TabsContent>
+
+                  {/* 2. Run Instances */}
+                  <TabsContent value="runs" className="mt-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Select value={batchStatusFilter} onValueChange={setBatchStatusFilter}>
+                          <SelectTrigger className="h-8 w-28 text-[12px]">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="all">全部状态</SelectItem>
+                            <SelectItem value="confirmed">已确认</SelectItem>
+                            <SelectItem value="running">运行中</SelectItem>
+                            <SelectItem value="failed">失败</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-8 text-[12px]"
+                          disabled={batchesLoading}
+                          onClick={() => void loadBatches(activeJob.id)}
+                        >
+                          <RefreshCw className={batchesLoading ? "animate-spin" : ""} /> 刷新
+                        </Button>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          className="h-8 w-44 font-mono text-[11.5px]"
+                          value={replayKey}
+                          onChange={(e) => setReplayKey(e.target.value)}
+                          placeholder="指定 runKey 重放"
+                        />
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-8 text-[12px]"
+                          disabled={!replayKey.trim() || isActiveRunning}
+                          onClick={() => void triggerSync(activeJob.id, replayKey.trim())}
+                        >
+                          <RotateCcw /> 重放
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto rounded-lg border">
+                      <table className="w-full text-left text-[12px]">
+                        <thead className="border-b bg-muted/40 text-[11.5px] text-muted-foreground">
+                          <tr>
+                            <th className="p-2.5">runKey</th>
+                            <th className="p-2.5">状态 / 阶段</th>
+                            <th className="p-2.5 text-right">行数</th>
+                            <th className="p-2.5 text-right">耗时</th>
+                            <th className="p-2.5">水位 / 快照</th>
+                            <th className="p-2.5 text-right">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y">
+                          {visibleBatches.map((b) => (
+                            <Fragment key={b.id}>
+                              <tr className="hover:bg-muted/20">
+                                <td className="p-2.5 font-mono text-[11.5px] whitespace-nowrap">{b.runKey}</td>
+                                <td className="p-2.5 whitespace-nowrap">
+                                  <Badge
+                                    variant={
+                                      b.status === "confirmed"
+                                        ? "secondary"
+                                        : b.status === "failed" || b.status === "publish_blocked"
+                                          ? "destructive"
+                                          : "outline"
+                                    }
+                                  >
+                                    {b.status === "confirmed"
+                                      ? "已确认"
+                                      : b.status === "failed"
+                                        ? "失败"
+                                        : b.stage
+                                          ? STAGES.find((s) => s.id === b.stage)?.label || b.stage
+                                          : b.status}
+                                  </Badge>
+                                </td>
+                                <td className="p-2.5 text-right font-mono tabular-nums">
+                                  {(b.rowCount || b.progressRows || 0).toLocaleString()}
+                                </td>
+                                <td className="p-2.5 text-right font-mono text-muted-foreground tabular-nums">
+                                  {formatDuration(b.durationMs)}
+                                </td>
+                                <td className="p-2.5 font-mono text-[11px] text-muted-foreground">
+                                  {b.watermarkEnd ? <div>{b.watermarkEnd}</div> : null}
+                                  {b.ducklakeSnapshotId ? <div>snap #{b.ducklakeSnapshotId}</div> : null}
+                                  {!b.watermarkEnd && !b.ducklakeSnapshotId ? "—" : null}
+                                </td>
+                                <td className="p-2.5 text-right whitespace-nowrap">
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-6 gap-1 px-2 text-[11.5px]"
+                                    onClick={() => void toggleLog(b)}
+                                  >
+                                    <Terminal className="h-3 w-3" /> 日志
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-6 gap-1 px-2 text-[11.5px]"
+                                    disabled={isActiveRunning}
+                                    onClick={() => void triggerSync(activeJob.id, b.runKey)}
+                                  >
+                                    <RotateCcw className="h-3 w-3" /> 重放
+                                  </Button>
+                                </td>
+                              </tr>
+                              {expandedLogId === b.id && (
+                                <tr>
+                                  <td colSpan={6} className="bg-muted/25 p-3">
+                                    <div className="mb-1.5 flex items-center justify-between">
+                                      <span className="font-mono text-[11px] text-muted-foreground">
+                                        批次日志 · {formatShortTime(b.startedAt || b.createdAt)}
+                                      </span>
+                                      <CopyButton text={logCache[b.id] || ""} label="复制日志" size="xs" />
+                                    </div>
+                                    <pre className="max-h-72 overflow-auto rounded border bg-background p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap">
+                                      {logLoadingId === b.id
+                                        ? "加载日志中…"
+                                        : logCache[b.id] || b.error || "暂无日志"}
+                                    </pre>
+                                  </td>
+                                </tr>
+                              )}
+                            </Fragment>
+                          ))}
+                          {visibleBatches.length === 0 && (
+                            <tr>
+                              <td colSpan={6} className="p-8 text-center text-muted-foreground">
+                                暂无批次记录
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </TabsContent>
+
+                  {/* 3. Dual-mode Config & Column Mapping Editor */}
+                  <TabsContent value="config" className="mt-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
+                        <button
+                          onClick={() => setEditMode("wizard")}
+                          className={`rounded px-3 py-1 text-[12px] font-medium transition-colors ${
+                            editMode === "wizard" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground"
+                          }`}
+                        >
+                          可视化配置
+                        </button>
+                        <button
+                          onClick={() => setEditMode("yaml")}
+                          className={`rounded px-3 py-1 text-[12px] font-medium transition-colors ${
+                            editMode === "yaml" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground"
+                          }`}
+                        >
+                          YAML 视图
+                        </button>
+                      </div>
+                      {editMode === "wizard" ? (
+                        <Button size="sm" disabled={savingEdit} onClick={() => void saveEditConfig()}>
+                          <Save className="h-3.5 w-3.5" /> {savingEdit ? "保存中…" : "保存配置"}
+                        </Button>
+                      ) : (
+                        <CopyButton
+                          text={toSyncJobYaml(editDraft, activeConn?.name || "")}
+                          label="复制 YAML"
+                          size="sm"
+                        />
+                      )}
+                    </div>
+
+                    {editMode === "wizard" ? (
+                      <div className="space-y-4">
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <Label className="text-[12px]">任务名称</Label>
+                            <Input
+                              value={editDraft.name}
+                              onChange={(e) => setEditDraft({ ...editDraft, name: e.target.value })}
+                              className="h-8 text-[12.5px]"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[12px]">同步模式</Label>
+                            <Select
+                              value={editDraft.mode}
+                              onValueChange={(v) =>
+                                setEditDraft({ ...editDraft, mode: v as "full" | "incremental" })
+                              }
+                            >
+                              <SelectTrigger className="h-8 text-[12.5px]">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="incremental">水位增量（主键合并）</SelectItem>
+                                <SelectItem value="full">全量覆盖（主键合并）</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[12px]">主键字段</Label>
+                            <Input
+                              value={editDraft.primaryKey}
+                              onChange={(e) => setEditDraft({ ...editDraft, primaryKey: e.target.value })}
+                              className="h-8 font-mono text-[12px]"
+                            />
+                          </div>
+                          {editDraft.mode === "incremental" && (
+                            <div className="space-y-1">
+                              <Label className="text-[12px]">水位游标字段</Label>
+                              <Input
+                                value={editDraft.cursorField}
+                                onChange={(e) => setEditDraft({ ...editDraft, cursorField: e.target.value })}
+                                className="h-8 font-mono text-[12px]"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="rounded-lg border p-3.5">
+                          <ColumnMappingEditor
+                            streamLabel={`${editDraft.sourceSchema}.${editDraft.sourceTable} → main.${editDraft.targetTable}`}
+                            mappings={editDraft.columnMappings || []}
+                            onChange={(next) => setEditDraft({ ...editDraft, columnMappings: next })}
+                          />
+                          {(editDraft.columnMappings || []).length === 0 && (
+                            <div className="mt-2 flex items-center justify-between text-[12px] text-muted-foreground">
+                              <span>当前任务未固定字段映射（默认全列透传）。</span>
+                              {activeConnTable && (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() =>
+                                    setEditDraft({
+                                      ...editDraft,
+                                      columnMappings: defaultMappingsForTable(activeConnTable),
+                                    })
+                                  }
+                                >
+                                  载入源表字段
+                                </Button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <CodeEditor
+                        value={toSyncJobYaml(editDraft, activeConn?.name || "")}
+                        onChange={() => undefined}
+                        language="yaml"
+                        height={420}
+                        readOnly
+                      />
+                    )}
+                  </TabsContent>
+
+                  {/* 4. State */}
+                  <TabsContent value="state" className="mt-4 space-y-3">
+                    <div className="rounded-lg border p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-mono text-[12.5px] font-medium">
+                          {activeJob.sourceSchema}.{activeJob.sourceTable} → main.{activeJob.targetTable}
+                          <SyncModeBadge mode={activeJob.mode === "full" ? "full_overwrite" : "incremental_upsert"} />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {activeAsset && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 gap-1 text-[12px]"
+                              onClick={() => {
+                                setActiveJobId("");
+                                dispatch({ type: "SET_PAGE", page: "sql", focus: activeAsset.id });
+                              }}
+                            >
+                              <Layers className="h-3 w-3" /> 查看资产表
+                            </Button>
+                          )}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 text-[12px]"
+                            onClick={() => void resetJobState(activeJob)}
+                          >
+                            <RotateCcw className="h-3 w-3" /> 重置位点重刷
+                          </Button>
+                        </div>
+                      </div>
+                      <div className="grid gap-2 sm:grid-cols-3 text-[12px]">
+                        <div className="rounded border bg-muted/35 p-2.5">
+                          <div className="text-[11px] text-muted-foreground">已确认水位 Checkpoint</div>
+                          <div className="mt-0.5 font-mono text-[11.5px] break-all">
+                            {activeJob.confirmedWatermark || "—（首次运行将全量初始化）"}
+                          </div>
+                        </div>
+                        <div className="rounded border bg-muted/35 p-2.5 tabular-nums">
+                          <div className="text-[11px] text-muted-foreground">当前已发布资产</div>
+                          <div className="mt-0.5 font-mono text-[11.5px]">
+                            {activeAsset
+                              ? `v${activeAsset.currentVersion ?? 1} · ${activeAsset.rowCount.toLocaleString()} 行`
+                              : "尚未发布"}
+                          </div>
+                        </div>
+                        <div className="rounded border bg-muted/35 p-2.5">
+                          <div className="text-[11px] text-muted-foreground">最新 DuckLake 快照</div>
+                          <div className="mt-0.5 font-mono text-[11.5px]">
+                            {activeLatestBatch?.ducklakeSnapshotId
+                              ? `snapshot #${activeLatestBatch.ducklakeSnapshotId}`
+                              : "—"}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </TabsContent>
+
+                  {/* 5. Failed / Blocked */}
+                  <TabsContent value="dlq" className="mt-4 space-y-3">
+                    {failedBatches.length === 0 ? (
+                      <div className="rounded-lg border border-dashed p-8 text-center text-[12.5px] text-muted-foreground">
+                        当前无异常或阻塞批次。
+                      </div>
+                    ) : (
+                      failedBatches.map((b) => (
+                        <div
+                          key={b.id}
+                          className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <div className="font-mono text-[12px] font-medium">
+                                {b.runKey} · {formatShortTime(b.updatedAt || b.createdAt)}
+                              </div>
+                              <div className="text-[12.5px] text-foreground">{b.error || b.status}</div>
+                            </div>
+                            <div className="flex gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 gap-1 text-[12px]"
+                                disabled={isActiveRunning}
+                                onClick={() => void triggerSync(activeJob.id, b.runKey)}
+                              >
+                                <RefreshCw className="h-3 w-3" /> 重放
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 gap-1 text-[12px]"
+                                onClick={() => {
+                                  setDetailTab("runs");
+                                  void toggleLog(b);
+                                }}
+                              >
+                                <Terminal className="h-3 w-3" /> 日志
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </TabsContent>
+                </Tabs>
+              </div>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      {/* 4-step Create Wizard (aligned with prototype PipelineWizard) */}
+      <Dialog open={wizardOpen} onOpenChange={setWizardOpen}>
+        <DialogContent className="flex max-h-[88vh] flex-col sm:max-w-4xl">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-[16px]">
-              <Database className="h-4 w-4 text-teal-600" />
-              {wizardMode === "edit" ? "编辑同步任务" : "新建同步任务"}
-            </DialogTitle>
+            <DialogTitle>新建同步任务</DialogTitle>
             <DialogDescription>
-              选择已有同步连接或当场新建连接，再选择元数据表与字段；全量模式不维护水位，仅 S3 存储显示对象存储配置。
+              支持多表批量配置、字段映射与脱敏规则，写入 DuckLake 事务表并实时推送阶段进度。
             </DialogDescription>
           </DialogHeader>
 
-          <div className="flex items-center gap-1.5 text-[12px]">
-            {STEP_LABELS.map((label, index) => (
-              <div key={label} className="flex flex-1 items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={wizardMode === "edit" && index === 0}
-                  onClick={() => {
-                    if (index === wizardStep) return;
-                    if (index < wizardStep) setWizardStep(index);
-                  }}
-                  className={`flex h-7 items-center gap-1.5 rounded-lg px-2 transition-colors ${
-                    index === wizardStep
-                      ? "bg-teal-600/12 font-medium text-teal-800 dark:text-teal-300"
-                      : index < wizardStep
-                        ? "text-foreground hover:bg-muted"
-                        : "text-muted-foreground"
-                  }`}
-                >
-                  <span
-                    className={`inline-flex h-4 w-4 items-center justify-center rounded-full text-[10px] tabular-nums ${
-                      index <= wizardStep ? "bg-teal-600 text-white" : "bg-muted text-muted-foreground"
-                    }`}
-                  >
-                    {index < wizardStep ? <CheckCircle2 className="h-3 w-3" /> : index + 1}
-                  </span>
-                  {label}
-                </button>
-                {index < STEP_LABELS.length - 1 && <div className="h-px flex-1 bg-border" />}
-              </div>
+          <div className="flex flex-wrap gap-1.5 border-b pb-3">
+            {WIZARD_STEPS.map((label, i) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => i <= wizardStep && setWizardStep(i)}
+                className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                  i === wizardStep
+                    ? "bg-teal-600/12 text-teal-800 dark:text-teal-300"
+                    : i < wizardStep
+                      ? "text-foreground hover:bg-muted"
+                      : "text-muted-foreground"
+                }`}
+              >
+                {i < wizardStep ? <Check className="mr-1 inline h-3 w-3" /> : null}
+                {label}
+              </button>
             ))}
           </div>
 
-          <div className="space-y-4 border-t pt-4">
+          <div className="flex-1 overflow-y-auto py-2">
+            {/* Step 0: Scenario & Source */}
             {wizardStep === 0 && (
-              <div className="space-y-3">
-                <div className="rounded-lg border bg-muted/20 p-3">
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-[12px] font-medium text-muted-foreground">同步连接（仅同步入仓用途）</div>
-                    <div className="flex items-center gap-1.5">
-                      <Button size="xs" variant="outline" disabled={testingConn} onClick={() => void testConnection()}>
-                        <RefreshCw className={testingConn ? "animate-spin" : ""} />
-                        {testingConn ? "测试中…" : "测试连接并刷新元数据"}
-                      </Button>
-                      <Button size="xs" variant="outline" onClick={() => setConnDialogOpen(true)}>
-                        <Plus /> 新建连接
-                      </Button>
+              <div className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="rounded-xl border border-teal-600/60 bg-teal-600/5 p-3.5">
+                    <div className="flex items-center gap-2 text-[13px] font-semibold">
+                      <TableProperties className="h-4 w-4 text-teal-600" />
+                      单表 / 多表离线增量
+                      <Badge variant="secondary" className="text-[10.5px]">当前可用</Badge>
                     </div>
+                    <p className="mt-1 text-[12px] text-muted-foreground">
+                      基于 dlt 全量或水位增量抽取，支持字段映射/脱敏与 DuckLake 原子发布。
+                    </p>
                   </div>
-                  {syncConns.length > 0 ? (
-                    <Select
-                      value={draft.connectionId || ""}
-                      onValueChange={(value) => {
-                        const conn = syncConns.find((c) => c.id === value);
-                        setDraft((d) => ({
-                          ...d,
-                          connectionId: value,
-                          sourceSchema: defaultSchemaForConnection(conn) || conn?.tables?.[0]?.schema || "",
-                        }));
-                      }}
-                    >
-                      <SelectTrigger className="w-full text-[13px]" aria-label="同步连接">
-                        <SelectValue placeholder="请选择同步数据源" />
+                  <div className="rounded-xl border border-dashed bg-muted/20 p-3.5 opacity-70">
+                    <div className="flex items-center gap-2 text-[13px] font-semibold">
+                      <GitBranch className="h-4 w-4 text-muted-foreground" />
+                      整库实时 CDC
+                      <Badge variant="outline" className="text-[10.5px]">后续接入</Badge>
+                    </div>
+                    <p className="mt-1 text-[12px] text-muted-foreground">
+                      原生 Binlog / WAL 逻辑复制采集器接入后开放。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-[12.5px]">选择同步入仓数据源</Label>
+                    <Button size="xs" variant="outline" onClick={() => setWizardConnDialogOpen(true)}>
+                      <Plus /> 当场新建连接
+                    </Button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Select value={wizardSourceId} onValueChange={setWizardSourceId}>
+                      <SelectTrigger className="w-80">
+                        <SelectValue placeholder="请选择同步连接" />
                       </SelectTrigger>
                       <SelectContent>
                         {syncConns.map((c) => (
-                          <SelectItem key={c.id} value={c.id} className="text-[13px]">
-                            {c.name} · {c.endpointLabel} · {c.tables?.length ?? 0} 张表
+                          <SelectItem key={c.id} value={c.id}>
+                            <span className="inline-flex items-center gap-2">
+                              <DbIcon kind={c.kind} size="xs" />
+                              {c.name}（{c.database || c.endpointLabel}）
+                            </span>
                           </SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
-                  ) : (
-                    <div className="rounded-md border border-dashed bg-background px-3 py-3 text-[12.5px] text-muted-foreground">
-                      尚无同步入仓数据库连接（PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server），请点击「新建连接」当场创建；保存后会自动选中。
-                    </div>
-                  )}
-                  {draftConn && (
-                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
-                      <Badge
-                        variant={draftConn.status === "connected" ? "secondary" : "outline"}
-                        className="text-[11px]"
+                    {wizardConn && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={wizardTestingConn}
+                        onClick={() => void refreshWizardMetadata(wizardConn.id)}
                       >
-                        {draftConn.status === "connected" ? "已连接" : draftConn.status}
-                      </Badge>
-                      <span className="font-mono">{draftConn.endpointLabel}</span>
-                      {draftConn.database ? <span>库 {draftConn.database}</span> : null}
-                      <span>{metadataTables.length} 张元数据表</span>
-                      {draftConn.lastCheckedAt ? <span>最近测试 {draftConn.lastCheckedAt}</span> : null}
-                    </div>
-                  )}
-                  {otherSyncConns.length > 0 && (
-                    <p className="mt-2 text-[11.5px] text-amber-700 dark:text-amber-300">
-                      当前同步仅支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server，已隐藏 {otherSyncConns.length} 个其他类型连接。
+                        <RefreshCw className={wizardTestingConn ? "animate-spin" : ""} /> 刷新表元数据
+                      </Button>
+                    )}
+                  </div>
+                  {syncConns.length === 0 && (
+                    <p className="text-[12px] text-amber-700 dark:text-amber-300">
+                      当前还没有同步入仓连接，请点击右上角「当场新建连接」。
                     </p>
                   )}
                 </div>
-                <Field label="任务名称" required>
-                  <Input
-                    value={draft.name}
-                    onChange={(e) => setField("name", e.target.value)}
-                    placeholder="orders_sync"
-                  />
-                </Field>
-                <Field label="任务说明">
-                  <Input
-                    value={draft.description}
-                    onChange={(e) => setField("description", e.target.value)}
-                    placeholder="例如：每日同步订单增量到原始层"
-                  />
-                </Field>
               </div>
             )}
 
+            {/* Step 1: Table selection & policy */}
             {wizardStep === 1 && (
               <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-[12px]">
-                  <span className="text-muted-foreground">
-                    {metadataTables.length > 0
-                      ? `已读取 ${metadataTables.length} 张元数据表，可直接选择，也可手动填写。`
-                      : "当前连接暂无元数据表；请先测试连接刷新元数据，或直接手动填写表和字段。"}
-                  </span>
-                  {metadataTables.length === 0 && (
-                    <Button size="xs" variant="outline" disabled={testingConn} onClick={() => void testConnection()}>
-                      <RefreshCw className={testingConn ? "animate-spin" : ""} /> 测试连接
-                    </Button>
-                  )}
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <MetaField
-                    label="源 Schema"
-                    required
-                    value={draft.sourceSchema}
-                    options={schemaOptions}
-                    placeholder={draftConn?.dialect === "sqlserver" ? "dbo" : draftConn?.dialect === "postgres" ? "public" : "数据库名"}
-                    onChange={chooseSchema}
-                  />
-                  <MetaField
-                    label="源表"
-                    required
-                    value={draft.sourceTable}
-                    options={tableOptions}
-                    placeholder="orders"
-                    onChange={(value) => {
-                      const meta = metadataTables.find(
-                        (t) =>
-                          t.name === value &&
-                          (t.schema || draftConnSchema || "public") ===
-                            (draft.sourceSchema || draftConnSchema || "public"),
-                      );
-                      if (meta) setDraft(applyTable(value));
-                      else setDraft((d) => ({ ...d, sourceTable: value }));
-                    }}
-                  />
-                  <Field label="目标表（平台原始资产名）" required>
-                    <Input
-                      className="font-mono text-[12px]"
-                      value={draft.targetTable}
-                      onChange={(e) => setField("targetTable", e.target.value)}
-                      placeholder="raw_orders"
-                    />
-                  </Field>
-                  <Field label="同步模式" required>
-                    <Select
-                      value={draft.mode}
-                      onValueChange={(value) => setField("mode", value as SyncJobDef["mode"])}
-                    >
-                      <SelectTrigger className="w-full text-[13px]" aria-label="同步模式">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="incremental" className="text-[13px]">
-                          水位增量（游标 &gt;= 已确认水位，主键合并）
-                        </SelectItem>
-                        <SelectItem value="full" className="text-[13px]">
-                          全量（主键合并，不维护水位）
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </Field>
-                  <MetaField
-                    label="主键字段"
-                    required
-                    value={draft.primaryKey}
-                    options={columnNames}
-                    placeholder="order_id"
-                    onChange={(value) => setField("primaryKey", value)}
-                  />
-                  {draft.mode === "incremental" && (
-                    <MetaField
-                      label="水位游标字段"
-                      required
-                      value={draft.cursorField}
-                      options={columnNames}
-                      placeholder="updated_at"
-                      hint="增量模式按游标 >= 已确认水位抽取，并按主键合并快照。"
-                      onChange={(value) => setField("cursorField", value)}
-                    />
-                  )}
-                </div>
-                {currentTableMeta && (
-                  <div className="rounded-lg border bg-muted/20 px-3 py-2 text-[11.5px] text-muted-foreground">
-                    元数据字段：{currentTableMeta.columns.map((c) => `${c.name} (${c.type})`).join("、") || "无字段信息"}
+                {wizardTables.length > 0 ? (
+                  <>
+                    <div className="flex items-center justify-between text-[12px] text-muted-foreground">
+                      <span>已勾选 {selectedWizardStreams.length} / {wizardTables.length} 张源表</span>
+                      <div className="flex gap-2">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            setWizardStreams((prev) =>
+                              Object.fromEntries(Object.entries(prev).map(([k, v]) => [k, { ...v, enabled: true }])),
+                            )
+                          }
+                        >
+                          全选
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() =>
+                            setWizardStreams((prev) =>
+                              Object.fromEntries(Object.entries(prev).map(([k, v]) => [k, { ...v, enabled: false }])),
+                            )
+                          }
+                        >
+                          清空
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="overflow-x-auto rounded-lg border">
+                      <table className="w-full text-left text-[12px]">
+                        <thead className="border-b bg-muted/40 text-[11.5px] text-muted-foreground">
+                          <tr>
+                            <th className="w-9 p-2.5">选</th>
+                            <th className="p-2.5">源表</th>
+                            <th className="p-2.5">目标表（main.）</th>
+                            <th className="p-2.5">模式</th>
+                            <th className="p-2.5">主键</th>
+                            <th className="p-2.5">水位字段</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y">
+                          {Object.entries(wizardStreams).map(([k, s]) => (
+                            <tr key={k} className={s.enabled ? "bg-teal-600/[0.03]" : ""}>
+                              <td className="p-2.5">
+                                <Checkbox
+                                  checked={s.enabled}
+                                  onCheckedChange={(v) =>
+                                    setWizardStreams((prev) => ({
+                                      ...prev,
+                                      [k]: { ...prev[k], enabled: Boolean(v) },
+                                    }))
+                                  }
+                                />
+                              </td>
+                              <td className="p-2.5 font-mono text-[11.5px]">
+                                <div>{s.table.schema}.{s.table.name}</div>
+                                <div className="font-sans text-[11px] text-muted-foreground">
+                                  {s.table.columns.length} 列
+                                </div>
+                              </td>
+                              <td className="p-2.5">
+                                <Input
+                                  className="h-7 w-40 font-mono text-[11.5px]"
+                                  value={s.targetTable}
+                                  onChange={(e) =>
+                                    setWizardStreams((prev) => ({
+                                      ...prev,
+                                      [k]: { ...prev[k], targetTable: e.target.value },
+                                    }))
+                                  }
+                                />
+                              </td>
+                              <td className="p-2.5">
+                                <Select
+                                  value={s.mode}
+                                  onValueChange={(v) =>
+                                    setWizardStreams((prev) => ({
+                                      ...prev,
+                                      [k]: { ...prev[k], mode: v as "incremental" | "full" },
+                                    }))
+                                  }
+                                >
+                                  <SelectTrigger className="h-7 w-24 text-[11.5px]">
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="incremental">增量</SelectItem>
+                                    <SelectItem value="full">全量</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </td>
+                              <td className="p-2.5">
+                                <Input
+                                  className="h-7 w-24 font-mono text-[11.5px]"
+                                  value={s.primaryKey}
+                                  onChange={(e) =>
+                                    setWizardStreams((prev) => ({
+                                      ...prev,
+                                      [k]: { ...prev[k], primaryKey: e.target.value },
+                                    }))
+                                  }
+                                />
+                              </td>
+                              <td className="p-2.5">
+                                {s.mode === "incremental" ? (
+                                  <Input
+                                    className="h-7 w-28 font-mono text-[11.5px]"
+                                    value={s.cursorField}
+                                    onChange={(e) =>
+                                      setWizardStreams((prev) => ({
+                                        ...prev,
+                                        [k]: { ...prev[k], cursorField: e.target.value },
+                                      }))
+                                    }
+                                  />
+                                ) : (
+                                  <span className="text-muted-foreground">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                ) : (
+                  <div className="space-y-3 rounded-lg border p-4">
+                    <div className="text-[12.5px] font-medium">手动填写源表（未拉取到元数据时使用）</div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="space-y-1 text-[12px]">
+                        源 Schema / 数据库名
+                        <Input
+                          className="font-mono text-[12px]"
+                          value={manualTable.schema}
+                          onChange={(e) => setManualTable({ ...manualTable, schema: e.target.value })}
+                        />
+                      </label>
+                      <label className="space-y-1 text-[12px]">
+                        源表名
+                        <Input
+                          className="font-mono text-[12px]"
+                          value={manualTable.table}
+                          onChange={(e) => setManualTable({ ...manualTable, table: e.target.value })}
+                        />
+                      </label>
+                      <label className="space-y-1 text-[12px]">
+                        目标表名（留空默认 raw_源表）
+                        <Input
+                          className="font-mono text-[12px]"
+                          value={manualTable.targetTable}
+                          onChange={(e) => setManualTable({ ...manualTable, targetTable: e.target.value })}
+                        />
+                      </label>
+                      <label className="space-y-1 text-[12px]">
+                        主键字段
+                        <Input
+                          className="font-mono text-[12px]"
+                          value={manualTable.primaryKey}
+                          onChange={(e) => setManualTable({ ...manualTable, primaryKey: e.target.value })}
+                        />
+                      </label>
+                      <label className="space-y-1 text-[12px]">
+                        水位字段（增量模式）
+                        <Input
+                          className="font-mono text-[12px]"
+                          value={manualTable.cursorField}
+                          onChange={(e) => setManualTable({ ...manualTable, cursorField: e.target.value })}
+                        />
+                      </label>
+                    </div>
                   </div>
-                )}
-                {draft.mode === "full" && (
-                  <p className="rounded-lg border bg-muted/20 px-3 py-2 text-[12px] text-muted-foreground">
-                    全量模式不维护水位游标与已确认水位，界面已隐藏相关配置。
-                  </p>
                 )}
               </div>
             )}
 
+            {/* Step 2: Column Mapping */}
             {wizardStep === 2 && (
               <div className="space-y-3">
-                <Field label="暂存 / 发布存储" required>
-                  <Select
-                    value={draft.storageMode}
-                    onValueChange={(value) => setField("storageMode", value as SyncJobDef["storageMode"])}
-                  >
-                    <SelectTrigger className="w-full text-[13px]" aria-label="暂存 / 发布存储">
+                {currentWizardMapStream ? (
+                  <ColumnMappingEditor
+                    streamLabel={`${currentWizardMapStream.table.schema}.${currentWizardMapStream.table.name} → main.${currentWizardMapStream.targetTable}`}
+                    streams={selectedWizardStreams.map((s) => ({
+                      id: tableKey(s.table),
+                      label: `${s.table.schema}.${s.table.name}`,
+                    }))}
+                    activeStreamId={tableKey(currentWizardMapStream.table)}
+                    onSelectStream={setWizardActiveMapKey}
+                    mappings={currentWizardMapStream.mappings}
+                    onChange={(next) => {
+                      const k = tableKey(currentWizardMapStream.table);
+                      setWizardStreams((prev) => ({
+                        ...prev,
+                        [k]: { ...prev[k], mappings: next },
+                      }));
+                    }}
+                  />
+                ) : (
+                  <div className="rounded-lg border border-dashed p-8 text-center text-[12.5px] text-muted-foreground">
+                    手动填表模式默认全列透传；创建后可在元数据刷新完到「配置与映射」里编辑。
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Step 3: Storage & Confirm */}
+            {wizardStep === 3 && (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label className="text-[12.5px]">存储方式</Label>
+                  <Select value={wizardStorage} onValueChange={(v) => setWizardStorage(v as "local" | "s3")}>
+                    <SelectTrigger className="w-72">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="local" className="text-[13px]">
-                        本地 Parquet 目录
+                      <SelectItem value="local">
+                        {workspace.ducklakeEnabled ? "本地 Parquet（DuckLake 事务表）" : "本地 Parquet 目录"}
                       </SelectItem>
-                      <SelectItem value="s3" className="text-[13px]">
-                        S3 兼容对象存储
-                      </SelectItem>
+                      <SelectItem value="s3">S3 兼容对象存储</SelectItem>
                     </SelectContent>
                   </Select>
-                </Field>
-                {draft.storageMode === "s3" ? (
-                  <div className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
-                    <Field label="S3 Endpoint">
+                  {wizardStorage === "s3" && workspace.ducklakeEnabled && (
+                    <p className="text-[12px] text-amber-700 dark:text-amber-300">
+                      当前工作空间已启用 DuckLake，目前仅支持本地 Parquet 存储；如需 S3 请先在工作空间设置关闭 DuckLake。
+                    </p>
+                  )}
+                  {wizardStorage === "s3" && (
+                    <div className="grid gap-3 rounded-lg border p-3.5 sm:grid-cols-2">
                       <Input
-                        className="font-mono text-[12px]"
-                        value={draft.s3Endpoint || ""}
-                        onChange={(e) => setField("s3Endpoint", e.target.value)}
-                        placeholder="http://minio:9000"
+                        placeholder="Endpoint（可选，如 http://rustfs:9000）"
+                        value={wizardS3.endpoint}
+                        onChange={(e) => setWizardS3({ ...wizardS3, endpoint: e.target.value })}
                       />
-                    </Field>
-                    <Field label="Bucket" required>
                       <Input
-                        className="font-mono text-[12px]"
-                        value={draft.s3Bucket || ""}
-                        onChange={(e) => setField("s3Bucket", e.target.value)}
-                        placeholder="ads-lake"
+                        placeholder="Bucket 桶名 *"
+                        value={wizardS3.bucket}
+                        onChange={(e) => setWizardS3({ ...wizardS3, bucket: e.target.value })}
                       />
-                    </Field>
-                    <Field label="Prefix">
                       <Input
-                        className="font-mono text-[12px]"
-                        value={draft.s3Prefix || ""}
-                        onChange={(e) => setField("s3Prefix", e.target.value)}
-                        placeholder="ads"
+                        placeholder="前缀 Prefix（可选）"
+                        value={wizardS3.prefix}
+                        onChange={(e) => setWizardS3({ ...wizardS3, prefix: e.target.value })}
                       />
-                    </Field>
-                    <Field label="Region">
                       <Input
-                        className="font-mono text-[12px]"
-                        value={draft.s3Region || ""}
-                        onChange={(e) => setField("s3Region", e.target.value)}
-                        placeholder="us-east-1"
+                        placeholder="Region（可选）"
+                        value={wizardS3.region}
+                        onChange={(e) => setWizardS3({ ...wizardS3, region: e.target.value })}
                       />
-                    </Field>
-                    <Field label="AccessKey 引用（env:/secret://）" required>
                       <Input
-                        className="font-mono text-[12px]"
-                        value={draft.s3AccessRef || ""}
-                        onChange={(e) => setField("s3AccessRef", e.target.value)}
-                        placeholder="env:ADS_S3_ACCESS_KEY"
+                        placeholder="AccessKey 引用（env: / secret://）"
+                        value={wizardS3.accessRef}
+                        onChange={(e) => setWizardS3({ ...wizardS3, accessRef: e.target.value })}
                       />
-                    </Field>
-                    <Field label="SecretKey 引用（env:/secret://）" required>
                       <Input
-                        className="font-mono text-[12px]"
-                        value={draft.s3SecretRef || ""}
-                        onChange={(e) => setField("s3SecretRef", e.target.value)}
-                        placeholder="env:ADS_S3_SECRET_KEY"
+                        placeholder="SecretKey 引用（env: / secret://）"
+                        value={wizardS3.secretRef}
+                        onChange={(e) => setWizardS3({ ...wizardS3, secretRef: e.target.value })}
                       />
-                    </Field>
-                    <label className="flex items-center gap-2 text-[12px] text-muted-foreground sm:col-span-2">
-                      <Switch
-                        checked={draft.s3PathStyle !== false}
-                        onCheckedChange={(value) => setField("s3PathStyle", value)}
-                      />
-                      Path-style 访问（MinIO 等自建对象存储通常开启）
-                    </label>
-                  </div>
-                ) : (
-                  <p className="rounded-lg border bg-muted/20 px-3 py-2 text-[12px] text-muted-foreground">
-                    本地存储将暂存与发布到工作空间本地 Parquet 目录，不显示 S3 配置。
-                  </p>
-                )}
-
-                <div className="rounded-lg border bg-muted/20 px-3 py-3 text-[12px]">
-                  <div className="mb-2 font-medium">任务摘要</div>
-                  <dl className="grid gap-x-4 gap-y-1.5 sm:grid-cols-2">
-                    <div className="flex justify-between gap-3">
-                      <dt className="text-muted-foreground">连接</dt>
-                      <dd className="truncate text-right font-medium">{draftConn?.name || "未选择"}</dd>
                     </div>
-                    <div className="flex justify-between gap-3">
-                      <dt className="text-muted-foreground">源表</dt>
-                      <dd className="truncate text-right font-mono">
-                        {draft.sourceSchema}.{draft.sourceTable || "—"}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-3">
-                      <dt className="text-muted-foreground">目标表</dt>
-                      <dd className="truncate text-right font-mono">main.{draft.targetTable || "—"}</dd>
-                    </div>
-                    <div className="flex justify-between gap-3">
-                      <dt className="text-muted-foreground">模式</dt>
-                      <dd className="text-right">
-                        {draft.mode === "full" ? "全量" : `增量 · ${draft.cursorField || "—"}`}
-                      </dd>
-                    </div>
-                    <div className="flex justify-between gap-3">
-                      <dt className="text-muted-foreground">主键</dt>
-                      <dd className="truncate text-right font-mono">{draft.primaryKey || "—"}</dd>
-                    </div>
-                    <div className="flex justify-between gap-3">
-                      <dt className="text-muted-foreground">存储</dt>
-                      <dd className="text-right">
-                        {draft.storageMode === "s3" ? `S3 · ${draft.s3Bucket || "—"}` : "本地 Parquet"}
-                      </dd>
-                    </div>
-                  </dl>
+                  )}
                 </div>
 
-                {draft.mode === "full" && (
-                  <div className="flex items-start gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-[12px] text-muted-foreground">
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    全量模式会按主键合并替换原始层快照，不维护水位游标。
+                <div className="rounded-lg border bg-muted/20 p-3.5 space-y-2 text-[12.5px]">
+                  <div className="flex items-center gap-2 font-medium">
+                    <Settings2 className="h-3.5 w-3.5 text-teal-600" />
+                    任务摘要（将创建 {selectedWizardStreams.length || (manualTable.table ? 1 : 0)} 个同步任务）
                   </div>
-                )}
+                  <div className="space-y-1 font-mono text-[11.5px] text-muted-foreground">
+                    {selectedWizardStreams.length > 0 ? (
+                      selectedWizardStreams.map((s) => {
+                        const kept = s.mappings.filter((m) => m.enabled && m.transform !== "drop").length;
+                        return (
+                          <div key={tableKey(s.table)}>
+                            {s.table.schema}.{s.table.name} → main.{s.targetTable} · {s.mode} · PK {s.primaryKey} · 保留{" "}
+                            {kept} 列
+                          </div>
+                        );
+                      })
+                    ) : manualTable.table ? (
+                      <div>
+                        {manualTable.schema}.{manualTable.table} → main.
+                        {manualTable.targetTable || "raw_" + manualTable.table}
+                      </div>
+                    ) : (
+                      <div>尚未选择表</div>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
           </div>
 
-          <DialogFooter className="flex-wrap gap-2 sm:justify-between">
-            <div className="flex items-center gap-2">
-              {wizardStep > (wizardMode === "edit" ? 1 : 0) && (
-                <Button variant="outline" disabled={saving} onClick={() => setWizardStep((s) => Math.max(0, s - 1))}>
-                  <ChevronLeft /> 上一步
-                </Button>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <Button variant="outline" disabled={saving} onClick={() => setWizardOpen(false)}>
-                取消
+          <DialogFooter className="border-t pt-3">
+            {wizardStep > 0 && (
+              <Button variant="outline" onClick={() => setWizardStep((s) => s - 1)}>
+                上一步
               </Button>
-              {wizardStep < 2 ? (
-                <Button disabled={saving || (wizardStep === 0 && !draft.connectionId)} onClick={nextStep}>
-                  下一步 <ChevronRight />
+            )}
+            <Button variant="ghost" onClick={() => setWizardOpen(false)}>
+              取消
+            </Button>
+            {wizardStep < WIZARD_STEPS.length - 1 ? (
+              <Button
+                onClick={() => {
+                  if (wizardStep === 0 && !wizardConn) {
+                    return toast.error("请先选择或新建同步连接");
+                  }
+                  if (wizardStep === 1 && !selectedWizardStreams.length && !manualTable.table.trim()) {
+                    return toast.error("请至少选择一张源表或手动填写表名");
+                  }
+                  setWizardStep((s) => s + 1);
+                }}
+              >
+                下一步
+              </Button>
+            ) : (
+              <>
+                <Button variant="outline" disabled={creating} onClick={() => void submitWizard(false)}>
+                  {creating ? "创建中…" : "仅保存"}
                 </Button>
-              ) : (
-                <Button disabled={saving} onClick={() => void saveWizard()}>
-                  <Save /> {saving ? "保存中…" : wizardMode === "edit" ? "保存修改" : "保存任务"}
+                <Button disabled={creating} onClick={() => void submitWizard(true)}>
+                  <Play /> {creating ? "创建中…" : "保存并立即同步"}
                 </Button>
-              )}
-            </div>
+              </>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </>
+
+      {wizardConnDialogOpen && (
+        <ConnectionDialog
+          usage="sync"
+          onClose={() => setWizardConnDialogOpen(false)}
+          onSaved={(conn: Connection) => {
+            setWizardConnDialogOpen(false);
+            setWizardSourceId(conn.id);
+            void refreshWorkspace(workspace.id);
+          }}
+        />
+      )}
+    </div>
   );
 }

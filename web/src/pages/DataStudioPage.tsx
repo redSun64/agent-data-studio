@@ -1192,10 +1192,20 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
               <Button
                 size="sm"
                 variant="outline"
-                disabled={production || !name || !sql}
-                title={production ? "当前版本暂不支持保存查询，请保存为 SQL 模型" : undefined}
+                disabled={!name.trim() || !sql.trim()}
                 onClick={() => {
-                  if (production) return;
+                  if (production) {
+                    void (async () => {
+                      try {
+                        await api.saveQuery(w.id, { name: name.trim(), sql, connectionId: conn });
+                        await refreshWorkspace?.(w.id);
+                        toast.success("已保存到「已存查询」");
+                      } catch (e) {
+                        toast.error(e instanceof Error ? e.message : "保存查询失败");
+                      }
+                    })();
+                    return;
+                  }
                   patch({
                     queries: [{ name, sql, connectionId: conn }, ...queries.filter((x) => x.name !== name)],
                   });
@@ -1203,7 +1213,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                 }}
               >
                 <Save />
-                {production ? "保存查询（暂不可用）" : "保存查询"}
+                保存查询
               </Button>
               {!model && !isSource && (
                 <Button size="sm" variant="outline" onClick={() => openSaveModelDialog(true)}>
