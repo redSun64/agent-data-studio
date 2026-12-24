@@ -119,7 +119,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     "erp_core",
     "MDM",
   ]);
-  const [openTables, setOpenTables] = useState<string[]>(() => (initialBase ? [initialBase.id] : []));
+  const [openTables, setOpenTables] = useState<string[]>([]);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
 
@@ -1055,11 +1055,19 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                                           ) : (
                                             <span className="mr-1 ml-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/35" />
                                           )}
-                                          <span className="min-w-0 flex-1 truncate text-[12px] text-foreground/85 group-hover:text-foreground">
+                                          <span className="min-w-0 flex-1 truncate text-[12px] text-foreground/85 group-hover:text-foreground" title={f.name}>
                                             {f.name}
                                           </span>
-                                          <span className="shrink-0 font-mono text-[11px] uppercase tracking-tight text-muted-foreground/85">
-                                            {f.type.replace(/\(.*\)/, "")}
+                                          <span
+                                            className="max-w-[92px] shrink-0 truncate font-mono text-[11px] uppercase tracking-tight text-muted-foreground/85"
+                                            title={f.type}
+                                          >
+                                            {f.type
+                                              .replace(/\(.*\)/, "")
+                                              .replace(/timestamp with time zone/i, "TIMESTAMPTZ")
+                                              .replace(/timestamp without time zone/i, "TIMESTAMP")
+                                              .replace(/character varying/i, "VARCHAR")
+                                              .replace(/double precision/i, "DOUBLE")}
                                           </span>
                                         </button>
                                       ))}

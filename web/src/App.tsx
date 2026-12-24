@@ -112,8 +112,7 @@ function ProductionPlaceholder({ title }: { title: string }) {
     <div className="mx-auto max-w-2xl rounded-xl border bg-card p-8 text-center">
       <div className="text-[15px] font-semibold">{title} · 尚未接通</div>
       <p className="mt-2 text-[13px] leading-[20px] text-muted-foreground">
-        当前为第一期生产模式，仅开放文件导入、资产与 SQL 查询、工具开发、端点发布与真实 MCP 服务。
-        该模块的模拟入口已禁用，将在后续阶段接入真实后端。
+        该模块尚未接入生产后端，模拟入口已禁用。
       </p>
     </div>
   );
@@ -372,9 +371,7 @@ function StudioShell() {
             <SidebarMenuItem>
               <SidebarMenuButton
                 isActive={state.activePage === "settings"}
-                disabled={production}
-                tooltip={production ? "工作空间设置 · 后续开放（当前已禁用）" : undefined}
-                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium disabled:opacity-45"
+                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
                 onClick={() => dispatch({ type: "SET_PAGE", page: "settings" })}
               >
                 <Settings />
