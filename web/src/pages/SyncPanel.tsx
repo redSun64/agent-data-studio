@@ -1718,16 +1718,23 @@ export function SyncPanel() {
                       基于 dlt 全量或水位增量抽取，支持字段映射/脱敏与 DuckLake 原子发布。
                     </p>
                   </div>
-                  <div className="rounded-xl border border-dashed bg-muted/20 p-3.5 opacity-70">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWizardOpen(false);
+                      setCdcOpen(true);
+                    }}
+                    className="rounded-xl border border-dashed p-3.5 text-left transition-colors hover:border-teal-600/60 hover:bg-teal-600/5"
+                  >
                     <div className="flex items-center gap-2 text-[13px] font-semibold">
-                      <GitBranch className="h-4 w-4 text-muted-foreground" />
+                      <GitBranch className="h-4 w-4 text-teal-600" />
                       整库实时 CDC
-                      <Badge variant="outline" className="text-[10.5px]">后续接入</Badge>
+                      <Badge variant="secondary" className="text-[10.5px]">已开放</Badge>
                     </div>
                     <p className="mt-1 text-[12px] text-muted-foreground">
-                      原生 Binlog / WAL 逻辑复制采集器接入后开放。
+                      MySQL Binlog / PostgreSQL 逻辑复制原生采集，实时写入 DuckLake；点击进入 CDC 实时同步。
                     </p>
-                  </div>
+                  </button>
                 </div>
 
                 <div className="space-y-2">
