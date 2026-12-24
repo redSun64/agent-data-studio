@@ -38,7 +38,7 @@ SQL / MCP / dbt 按 asset_versions.lake_ref_json 的快照引用读取
     - `POST /api/workspaces/{ws}/cdc-jobs/{jobId}/start|stop|reset`
     - `GET /api/workspaces/{ws}/cdc-jobs/{jobId}/batches`
   - 服务启动时自动恢复 `status=running` 的 CDC 任务。
-- 前端：数据集成页新增「CDC 实时同步」对话框（任务列表、创建并启动、启停、复位位点、批次与位点查看）。
+- 前端：数据集成页分为「离线同步」「实时同步」两类任务，实时同步标签页管理 CDC 任务（新建并启动、启停、复位位点、批次与位点查看）。
 
 ## 使用前提
 

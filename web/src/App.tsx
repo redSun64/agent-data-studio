@@ -86,7 +86,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     label: "数据接入",
     items: [
       { id: "connections", title: "数据源", icon: Database },
-      { id: "pipelines", title: "数据集成", hint: "批量同步与 CDC 实时同步", icon: GitBranch },
+      { id: "pipelines", title: "数据集成", hint: "离线同步与实时同步", icon: GitBranch },
       { id: "import", title: "文件导入", hint: "CSV / XLSX 导入", icon: FileUp },
     ],
   },

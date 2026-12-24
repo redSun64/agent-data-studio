@@ -8,7 +8,6 @@ import {
   Cloud,
   Database,
   FileCode2,
-  GitBranch,
   HardDrive,
   Layers,
   Play,
@@ -19,7 +18,6 @@ import {
   Search,
   Settings2,
   Square,
-  TableProperties,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -60,7 +58,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodeEditor } from "@/components/code-editor";
 import { ColumnMappingEditor } from "@/components/column-mapping-editor";
-import { CdcJobsDialog } from "@/components/cdc-dialog";
+import { CdcJobsPanel } from "@/components/cdc-panel";
 import { DbIcon } from "@/components/db-icon";
 import { CopyButton, PageHeader, StatusDot, SyncModeBadge } from "@/components/studio-bits";
 import { api } from "@/lib/api";
@@ -90,7 +88,7 @@ const STAGE_INDEX: Record<string, number> = {
   confirmed: 4,
 };
 
-const WIZARD_STEPS = ["1. 场景与源", "2. 选表与策略", "3. 字段映射", "4. 存储与确认"];
+const WIZARD_STEPS = ["1. 数据源", "2. 选表与策略", "3. 字段映射", "4. 存储与确认"];
 
 function mapTargetType(raw: string): string {
   const lower = (raw || "").toLowerCase();
@@ -422,7 +420,8 @@ export function SyncPanel() {
   // Create wizard state (aligned with prototype PipelineWizard)
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardScenario, setWizardScenario] = useState<"batch" | "cdc">("batch");
-  const [cdcOpen, setCdcOpen] = useState(false);
+  const [integrationTab, setIntegrationTab] = useState<"offline" | "realtime">("offline");
+  const [cdcReloadKey, setCdcReloadKey] = useState(0);
   const [cdcSourceKey, setCdcSourceKey] = useState("");
   const [cdcTargetTable, setCdcTargetTable] = useState("");
   const [cdcPrimaryKey, setCdcPrimaryKey] = useState("");
@@ -708,22 +707,13 @@ export function SyncPanel() {
     setWizardOpen(true);
   };
 
-  const selectScenario = (scenario: "batch" | "cdc") => {
-    setWizardScenario(scenario);
-    const list = scenario === "cdc" ? cdcConns : syncConns;
-    if (!list.some((c) => c.id === wizardSourceId)) {
-      setWizardSourceId(list[0]?.id || "");
-    }
-    setWizardStep(0);
-  };
-
   const wizardConn =
     (wizardScenario === "cdc" ? cdcConns : syncConns).find((c) => c.id === wizardSourceId) ||
     (wizardScenario === "cdc" ? cdcConns[0] : syncConns[0]);
   const wizardTables = wizardConn?.tables || [];
   const wizardSteps =
     wizardScenario === "cdc"
-      ? ["1. 场景与源", "2. 选表与主键", "3. 确认并启动"]
+      ? ["1. 数据源", "2. 选表与主键", "3. 确认并启动"]
       : WIZARD_STEPS;
 
   useEffect(() => {
@@ -947,9 +937,11 @@ export function SyncPanel() {
         primaryKeys: primaryKey ? [primaryKey] : undefined,
         start,
       });
-      toast.success(start ? "CDC 管道已创建并启动，正在建立一致快照" : "CDC 管道已保存");
+      toast.success(start ? "实时同步任务已创建并启动，正在建立一致快照" : "实时同步任务已保存");
       setWizardOpen(false);
-      setCdcOpen(true);
+      setIntegrationTab("realtime");
+      setCdcReloadKey((k) => k + 1);
+      void refreshWorkspace(workspace.id);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -965,36 +957,45 @@ export function SyncPanel() {
     <div className="space-y-4">
       <PageHeader
         title="数据集成"
-        description="批量同步基于 dlt 入仓 DuckLake；CDC 实时同步基于 MySQL Binlog / PostgreSQL 逻辑复制持续写入 DuckLake 并保留历史快照。"
+        description="离线同步基于 dlt 批量抽取入仓 DuckLake；实时同步基于 MySQL Binlog / PostgreSQL 逻辑复制持续写入 DuckLake 并保留历史快照。"
         actions={
-          <div className="flex gap-2">
-            <Button size="sm" variant="outline" onClick={() => setCdcOpen(true)}>
-              <Activity /> CDC 实时同步
+          integrationTab === "realtime" ? (
+            <Button size="sm" onClick={() => openWizard(undefined, "cdc")}>
+              <Activity /> 新建实时同步
             </Button>
-            <Button size="sm" onClick={() => openWizard()}>
-              <Plus />
-              新建同步任务
+          ) : (
+            <Button size="sm" onClick={() => openWizard(undefined, "batch")}>
+              <Plus /> 新建离线同步
             </Button>
-          </div>
+          )
         }
       />
 
-      {jobs.length === 0 ? (
+      <Tabs value={integrationTab} onValueChange={(v) => setIntegrationTab(v as "offline" | "realtime")}>
+        <TabsList>
+          <TabsTrigger value="offline">离线同步</TabsTrigger>
+          <TabsTrigger value="realtime">实时同步</TabsTrigger>
+        </TabsList>
+      </Tabs>
+
+      {integrationTab === "realtime" ? (
+        <CdcJobsPanel workspaceId={workspace.id} reloadKey={cdcReloadKey} />
+      ) : jobs.length === 0 ? (
         <Card className="border-dashed">
           <CardContent className="space-y-3 py-12 text-center">
             <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-teal-600/10 text-teal-700 dark:text-teal-300">
               <Database className="h-5 w-5" />
             </div>
-            <div className="text-[14px] font-medium">当前空间无同步任务（零 ETL 直连模式）</div>
+            <div className="text-[14px] font-medium">当前空间无离线同步任务（零 ETL 直连模式）</div>
             <p className="mx-auto max-w-md text-[12.5px] text-muted-foreground">
-              可直接基于只读数据源创建 MCP 工具，或通过向导勾选源表、配置字段映射并同步入仓 DuckLake。
+              可直接基于只读数据源创建 MCP 工具，或通过离线同步向导勾选源表、配置字段映射并同步入仓 DuckLake；需要持续捕获源端变更可切换到「实时同步」。
             </p>
             <div className="flex justify-center gap-2 pt-1">
               <Button variant="outline" size="sm" onClick={() => dispatch({ type: "SET_PAGE", page: "tools" })}>
                 创建直连工具
               </Button>
-              <Button size="sm" onClick={() => openWizard()}>
-                <Plus /> 新建同步任务
+              <Button size="sm" onClick={() => openWizard(undefined, "batch")}>
+                <Plus /> 新建离线同步
               </Button>
             </div>
           </CardContent>
@@ -1781,15 +1782,15 @@ export function SyncPanel() {
         </SheetContent>
       </Sheet>
 
-      {/* 4-step Create Wizard (aligned with prototype PipelineWizard) */}
+      {/* Create Wizard: 离线同步 4 步 / 实时同步 3 步 */}
       <Dialog open={wizardOpen} onOpenChange={setWizardOpen}>
         <DialogContent className="flex max-h-[88vh] w-[95vw] flex-col sm:max-w-5xl">
           <DialogHeader>
-            <DialogTitle>{wizardScenario === "cdc" ? "新建 CDC 实时同步" : "新建同步任务"}</DialogTitle>
+            <DialogTitle>{wizardScenario === "cdc" ? "新建实时同步" : "新建离线同步"}</DialogTitle>
             <DialogDescription>
               {wizardScenario === "cdc"
-                ? "通过 MySQL Binlog / PostgreSQL 逻辑复制持续采集，微批写入 DuckLake 并保留历史快照；流程与批量同步任务一致。"
-                : "支持多表批量配置、字段映射与脱敏规则，写入 DuckLake 事务表并实时推送阶段进度。"}
+                ? "通过 MySQL Binlog / PostgreSQL 逻辑复制持续采集，微批写入 DuckLake 并保留历史快照。"
+                : "基于 dlt 批量抽取入仓 DuckLake，支持多表配置、字段映射与脱敏规则。"}
             </DialogDescription>
           </DialogHeader>
 
@@ -1814,55 +1815,12 @@ export function SyncPanel() {
           </div>
 
           <div className="flex-1 overflow-y-auto py-2">
-            {/* Step 0: Scenario & Source */}
+            {/* Step 0: Source */}
             {wizardStep === 0 && (
               <div className="space-y-4">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={() => selectScenario("batch")}
-                    className={`rounded-xl border p-3.5 text-left transition-colors ${
-                      wizardScenario === "batch"
-                        ? "border-teal-600/60 bg-teal-600/5"
-                        : "border-dashed hover:border-teal-600/60 hover:bg-teal-600/5"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 text-[13px] font-semibold">
-                      <TableProperties className="h-4 w-4 text-teal-600" />
-                      单表 / 多表离线增量
-                      <Badge variant={wizardScenario === "batch" ? "secondary" : "outline"} className="text-[10.5px]">
-                        当前可用
-                      </Badge>
-                    </div>
-                    <p className="mt-1 text-[12px] text-muted-foreground">
-                      基于 dlt 全量或水位增量抽取，支持字段映射/脱敏与 DuckLake 原子发布。
-                    </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => selectScenario("cdc")}
-                    className={`rounded-xl border p-3.5 text-left transition-colors ${
-                      wizardScenario === "cdc"
-                        ? "border-teal-600/60 bg-teal-600/5"
-                        : "border-dashed hover:border-teal-600/60 hover:bg-teal-600/5"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 text-[13px] font-semibold">
-                      <GitBranch className="h-4 w-4 text-teal-600" />
-                      整库实时 CDC
-                      <Badge variant={wizardScenario === "cdc" ? "secondary" : "outline"} className="text-[10.5px]">
-                        已开放
-                      </Badge>
-                    </div>
-                    <p className="mt-1 text-[12px] text-muted-foreground">
-                      MySQL Binlog / PostgreSQL 逻辑复制原生采集，单表持续写入 DuckLake 并保留历史快照。
-                    </p>
-                  </button>
-                </div>
-
                 <div className="space-y-2">
                   <Label className="text-[12.5px]">
-                    {wizardScenario === "cdc" ? "选择 CDC 源数据源" : "选择同步入仓数据源"}
+                    {wizardScenario === "cdc" ? "选择实时同步源数据源" : "选择离线同步源数据源"}
                   </Label>
                   <div className="flex flex-wrap items-center gap-2">
                     <Select value={wizardSourceId} onValueChange={setWizardSourceId}>
@@ -2533,15 +2491,6 @@ export function SyncPanel() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <CdcJobsDialog
-        open={cdcOpen}
-        onOpenChange={setCdcOpen}
-        workspaceId={workspace.id}
-        onCreate={() => {
-          setCdcOpen(false);
-          openWizard(undefined, "cdc");
-        }}
-      />
     </div>
   );
 }

@@ -8,7 +8,7 @@
 - DuckLake 已默认对默认与新建工作空间启用，可在「工作空间设置」页面直接查看 Catalog 状态、切换开关或执行恢复。试点用独立 SQLite catalog 和本地 Parquet，验证了原始表和模型分别发布、历史快照、发布中断恢复、位点对账、MCP 发布与回滚。现有 Parquet 资产继续按既有引用读取。详见[接入与试点记录](DUCKLAKE_INTEGRATION.md)。
 - 镜像已移除历史未使用的 MCP Toolbox 二进制及 `ADS_TOOLBOX_BIN`，直连查询/直连工具统一由 Go 原生驱动执行；`internal/api/sync.go` 与 `dlt_runner.py` 已放宽外部源 Schema/表名允许连字符 `-` 与 `$`（如 MySQL 数据库 `app-orders-db`），仍通过方言引用符安全转义。
 - 数据源支持 PostgreSQL、MySQL/MariaDB、SQL Server，另提供 OceanBase 的 MySQL 模式及 Kingbase 的 PostgreSQL 兼容路径。VM 实测 PostgreSQL、MariaDB、SQL Server，含绑定查询、工具、DuckLake 入仓及同水位重放。OceanBase、Kingbase 仅通过协议夹具验证。详见[数据源能力和验收边界](MULTIDATASOURCE.md)。
-- CDC 生产管道已接通：MySQL/MariaDB Binlog 与 PostgreSQL 逻辑复制采集 → 通用变更事件 → 每流持久化 WAL → 折叠发布 DuckLake（upsert/delete 墓碑、原子发布账本、资产版本与位点确认）→ SQL/MCP/dbt 按快照读取。控制面提供 `cdc-jobs` API，数据集成页提供 CDC 实时同步对话框。详见[CDC 生产接入](CDC_PRODUCTION.md)。
+- CDC 生产管道已接通：MySQL/MariaDB Binlog 与 PostgreSQL 逻辑复制采集 → 通用变更事件 → 每流持久化 WAL → 折叠发布 DuckLake（upsert/delete 墓碑、原子发布账本、资产版本与位点确认）→ SQL/MCP/dbt 按快照读取。控制面提供 `cdc-jobs` API，数据集成页提供离线同步（dlt 批量）与实时同步（CDC）两类任务。详见[CDC 生产接入](CDC_PRODUCTION.md)。
 - Oracle、达梦、Redis、HTTP 仍是待接入项。DuckLake 与 S3 的发布验证、长时间稳定性和容量数据仍待完善。CDC 生产管道首批已接通 MySQL/MariaDB 与 PostgreSQL，但跨事务微批、在线 DDL 演化、死信与多实例 leader 仍待补齐。
 
 ## 本地体验环境
