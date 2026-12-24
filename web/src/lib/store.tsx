@@ -1188,6 +1188,39 @@ export interface IssuedToken {
   token: string;
 }
 
+const VALID_PAGES = new Set<NavPageId>([
+  "overview", "connections", "sql", "assets", "pipelines", "import", "flows",
+  "schedule", "runs", "tools", "apps", "endpoints", "yaml", "agent", "logs", "settings",
+]);
+
+function readRouteFromUrl(): { ws?: string; page?: NavPageId; focus?: string } {
+  if (typeof window === "undefined") return {};
+  const params = new URLSearchParams(window.location.search);
+  const ws = params.get("ws")?.trim() || undefined;
+  const rawPage = params.get("page")?.trim() as NavPageId | undefined;
+  const page = rawPage && VALID_PAGES.has(rawPage) ? rawPage : undefined;
+  const focus = params.get("focus")?.trim() || undefined;
+  return { ws, page, focus };
+}
+
+function writeRouteToUrl(ws: string, page: NavPageId, focus?: string, replace = false) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  url.searchParams.delete("token");
+  if (ws) url.searchParams.set("ws", ws);
+  url.searchParams.set("page", page);
+  if (focus) url.searchParams.set("focus", focus);
+  else url.searchParams.delete("focus");
+  const next = url.pathname + url.search + url.hash;
+  if (next === window.location.pathname + window.location.search + window.location.hash) return;
+  if (replace) window.history.replaceState(null, "", next);
+  else window.history.pushState(null, "", next);
+}
+
+const VALID_RUN_STATUS = new Set(["queued", "running", "success", "failed", "canceled", "unknown"]);
+const VALID_RUN_TARGET = new Set(["pipeline", "sql_model", "workflow", "import", "tool", "release", "unknown"]);
+const VALID_RUN_TRIGGER = new Set(["schedule", "manual", "backfill", "agent", "unknown"]);
+
 function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
   const r = raw as Record<string, any>;
   const fallbackConn = {
@@ -1285,10 +1318,10 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
   };
   const runInstances = (Array.isArray(r.runInstances) ? r.runInstances : []).map((run: any) => ({
     ...run,
-    targetType: run.targetType || "tool",
-    trigger: run.trigger || "manual",
+    targetType: VALID_RUN_TARGET.has(String(run.targetType || "")) ? run.targetType : "unknown",
+    trigger: VALID_RUN_TRIGGER.has(String(run.trigger || "")) ? run.trigger : "unknown",
     bizDate: run.bizDate || "",
-    status: run.status || "success",
+    status: VALID_RUN_STATUS.has(String(run.status || "")) ? run.status : "unknown",
     startedAt: run.startedAt || "",
     durationMs: Number(run.durationMs || 0),
     rowsRead: Number(run.rowsRead || 0),
@@ -1460,6 +1493,9 @@ interface StudioContextValue {
   refreshWorkspace: (workspaceId?: string) => Promise<Workspace | undefined>;
   issuedToken: IssuedToken | null;
   clearIssuedToken: () => void;
+  sseStatus: "connected" | "reconnecting" | "offline";
+  lastSyncedAt: string;
+  registerLeaveGuard: (fn: (() => boolean) | null) => void;
 }
 
 const StudioContext = createContext<StudioContextValue | null>(null);
@@ -1472,6 +1508,14 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
   const [bootError, setBootError] = useState("");
   const [tokenInput, setTokenInput] = useState("");
   const [issuedToken, setIssuedToken] = useState<IssuedToken | null>(null);
+  const [sseStatus, setSseStatus] = useState<"connected" | "reconnecting" | "offline">("connected");
+  const [lastSyncedAt, setLastSyncedAt] = useState<string>("");
+  const leaveGuardRef = useRef<(() => boolean) | null>(null);
+  const refreshSeqRef = useRef(0);
+  const applyingPopStateRef = useRef(false);
+  const registerLeaveGuard = useCallback((fn: (() => boolean) | null) => {
+    leaveGuardRef.current = fn;
+  }, []);
   const stateRef = useRef(state);
   stateRef.current = state;
   const modeRef = useRef(mode);
@@ -1489,14 +1533,25 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       const list = await api.listWorkspaces();
       const summaries = list.workspaces || [];
       if (!summaries.length) throw new Error("服务端没有可用工作空间");
-      const first = summaries[0];
-      const firstFull = await api.getWorkspace(first.id);
+      const route = readRouteFromUrl();
+      const matched = route.ws
+        ? summaries.find((w) => w.id === route.ws || w.slug === route.ws)
+        : undefined;
+      if (route.ws && !matched) {
+        toast.warning(`未找到工作空间「${route.ws}」，已切换到默认空间`);
+      }
+      const target = matched || summaries[0];
+      const firstFull = await api.getWorkspace(target.id);
       if (attempt !== bootAttempt.current) return;
       rememberAccessToken();
       setProductionMode(true);
       const full = mapBackendWorkspace(firstFull);
-      const rest = summaries.filter((w) => w.id !== first.id).map((w) => summaryWorkspace(w as unknown as Record<string, unknown>));
+      const rest = summaries.filter((w) => w.id !== target.id).map((w) => summaryWorkspace(w as unknown as Record<string, unknown>));
       baseDispatch({ type: "HYDRATE_PRODUCTION", workspaces: [full, ...rest], activeWorkspaceId: full.id });
+      if (route.page) {
+        baseDispatch({ type: "SET_PAGE", page: route.page, focus: route.focus });
+      }
+      setLastSyncedAt(new Date().toISOString());
       setMode("production");
       setBoot("ready");
     } catch (e) {
@@ -1550,14 +1605,18 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
 
   const refreshWorkspace = useCallback(async (workspaceId?: string) => {
     const id = workspaceId || stateRef.current.activeWorkspaceId;
+    const seq = ++refreshSeqRef.current;
     const raw = await api.getWorkspace(id);
+    // Discard stale out-of-order responses or responses for a workspace we already left.
+    if (seq < refreshSeqRef.current) return undefined;
+    if (stateRef.current.activeWorkspaceId && id !== stateRef.current.activeWorkspaceId) return undefined;
     const mapped = mapBackendWorkspace(raw);
     baseDispatch({ type: "REPLACE_WORKSPACE", workspace: mapped });
+    setLastSyncedAt(new Date().toISOString());
     return mapped;
   }, []);
 
-  // Production SSE subscription with automatic reconnect and Last-Event-ID
-  // replay. The UI always reloads authoritative state from REST on events.
+  // Production SSE subscription with automatic reconnect and visible status.
   const activeWsId = state.workspaces.find((w) => w.id === state.activeWorkspaceId)?.id;
   useEffect(() => {
     if (mode !== "production" || !activeWsId || typeof EventSource === "undefined") return;
@@ -1579,7 +1638,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
         try {
           await refreshWorkspace(activeWsId);
         } catch {
-          // REST reload will retry on next event or manual action.
+          setSseStatus("reconnecting");
         }
         refreshing = false;
         if (queued && !closed) {
@@ -1591,9 +1650,13 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
     const connect = () => {
       if (closed) return;
       es = new EventSource(eventsUrl(activeWsId));
-      for (const eventName of ["ready", "run", "run_log", "workflow", "change_request", "model", "sync", "tool", "audit"]) {
+      es.onopen = () => {
+        if (!closed) setSseStatus("connected");
+      };
+      for (const eventName of ["ready", "run", "workflow", "change_request", "model", "sync", "tool"]) {
         es.addEventListener(eventName, scheduleRefresh);
       }
+      // run_log and audit can burst rapidly; throttle harder via event-only notification.
       es.addEventListener("sync_progress", (evt) => {
         try {
           const parsed = JSON.parse((evt as MessageEvent).data);
@@ -1606,7 +1669,9 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
         }
       });
       es.onerror = () => {
-        // EventSource reconnects automatically and sends Last-Event-ID.
+        if (!closed) {
+          setSseStatus(es?.readyState === EventSource.CLOSED ? "offline" : "reconnecting");
+        }
       };
     };
     connect();
@@ -1616,6 +1681,41 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       es?.close();
     };
   }, [mode, activeWsId, refreshWorkspace]);
+
+  // Sync navigation state to URL query parameters (shareable links & refresh restore).
+  const activeWsSlug = state.workspaces.find((w) => w.id === state.activeWorkspaceId)?.slug || state.activeWorkspaceId;
+  useEffect(() => {
+    if (boot !== "ready" || mode === "checking") return;
+    if (applyingPopStateRef.current) {
+      applyingPopStateRef.current = false;
+      return;
+    }
+    writeRouteToUrl(activeWsSlug, state.activePage, state.focus, true);
+  }, [boot, mode, activeWsSlug, state.activePage, state.focus]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPop = () => {
+      if (leaveGuardRef.current && !leaveGuardRef.current()) {
+        writeRouteToUrl(activeWsSlug, stateRef.current.activePage, stateRef.current.focus, false);
+        return;
+      }
+      const route = readRouteFromUrl();
+      applyingPopStateRef.current = true;
+      if (route.ws) {
+        const target = stateRef.current.workspaces.find((w) => w.slug === route.ws || w.id === route.ws);
+        if (target && target.id !== stateRef.current.activeWorkspaceId) {
+          baseDispatch({ type: "SET_WORKSPACE", workspaceId: target.id });
+          if (modeRef.current === "production") void refreshWorkspace(target.id).catch(() => undefined);
+        }
+      }
+      if (route.page) {
+        baseDispatch({ type: "SET_PAGE", page: route.page, focus: route.focus });
+      }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [activeWsSlug, refreshWorkspace]);
 
   const workspace = state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0];
 
@@ -1879,6 +1979,23 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
   };
 
   const dispatch: React.Dispatch<Action> = (action) => {
+    if (
+      (action.type === "SET_PAGE" &&
+        (action.page !== stateRef.current.activePage ||
+          (action.focus ?? "") !== (stateRef.current.focus ?? ""))) ||
+      (action.type === "SET_WORKSPACE" && action.workspaceId !== stateRef.current.activeWorkspaceId)
+    ) {
+      if (leaveGuardRef.current && !leaveGuardRef.current()) {
+        return;
+      }
+    }
+    if (action.type === "SET_PAGE") {
+      const ws = stateRef.current.workspaces.find((w) => w.id === stateRef.current.activeWorkspaceId);
+      writeRouteToUrl(ws?.slug || stateRef.current.activeWorkspaceId, action.page, action.focus, false);
+    } else if (action.type === "SET_WORKSPACE") {
+      const ws = stateRef.current.workspaces.find((w) => w.id === action.workspaceId);
+      writeRouteToUrl(ws?.slug || action.workspaceId, stateRef.current.activePage, undefined, false);
+    }
     if (modeRef.current === "production") productionDispatch(action);
     else baseDispatch(action);
   };
@@ -1899,9 +2016,12 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
       refreshWorkspace,
       issuedToken,
       clearIssuedToken,
+      sseStatus,
+      lastSyncedAt,
+      registerLeaveGuard,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state, workspace, production, mode, refreshWorkspace, issuedToken, clearIssuedToken, pendingCrCount],
+    [state, workspace, production, mode, refreshWorkspace, issuedToken, clearIssuedToken, pendingCrCount, sseStatus, lastSyncedAt, registerLeaveGuard],
   );
 
   if (forcedProduction && boot === "checking") {

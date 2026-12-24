@@ -53,6 +53,7 @@ import {
 } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import { useStudio } from "@/lib/store";
+import { todayInTimezone } from "@/lib/schedule";
 import { api } from "@/lib/api";
 import type { DataAsset, ModelTest, SqlModel } from "@/types/studio";
 
@@ -183,7 +184,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   const isSource = c?.role === "source";
   const variables = [...new Set([...sql.matchAll(/\$\{(\w+)\}/g)].map((x) => x[1]))];
   const values = Object.fromEntries(
-    variables.map((k) => [k, params[k] ?? (k === "bizdate" ? "2026-12-21" : "")]),
+    variables.map((k) => [k, params[k] ?? (k === "bizdate" ? todayInTimezone() : "")]),
   );
   const queries = w.queries ?? [];
   const built = w.assets.find((a) => a.modelId && a.modelId === model?.id);

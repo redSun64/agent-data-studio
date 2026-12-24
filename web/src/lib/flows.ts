@@ -257,7 +257,7 @@ export async function execute(
   return { run, assets };
 }
 
-export const statuses = {
+export const statuses: Record<string, string> = {
   success: "成功",
   failed: "失败",
   waiting: "等待",
@@ -266,4 +266,5 @@ export const statuses = {
   canceled: "已取消",
   queued: "排队中",
   pending: "待执行",
+  unknown: "未知",
 };

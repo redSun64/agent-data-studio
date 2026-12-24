@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Calendar,
   ChevronDown,
@@ -39,12 +39,15 @@ import {
   validate,
 } from "@/lib/flows";
 import { id, today } from "@/lib/query";
+import { cronFromTime, dailyTimeFromCron, isDailyCron, todayInTimezone } from "@/lib/schedule";
 import { api } from "@/lib/api";
+import { useStudio } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import type { Flow, Step, StepKind } from "@/types/studio";
 
 export function FlowPage() {
   const { w, state, go, patch, production, refreshWorkspace } = useDesk();
+  const { registerLeaveGuard } = useStudio();
   const flows = w.flows ?? [];
   const [f, set] = useState<Flow>(
     () =>
@@ -59,8 +62,27 @@ export function FlowPage() {
   const [openKinds, setOpenKinds] = useState<StepKind[]>(["sync", "model"]);
   const [extDepQuery, setExtDepQuery] = useState("");
   const [busy, wait] = useState(false);
-  const [date, pick] = useState(f.steps.some((s) => s.ref.startsWith("mdl-")) ? "2026-12-21" : today());
+  const defaultBizDate = (flow: Flow) =>
+    production ? todayInTimezone(flow.timezone || "Asia/Shanghai") : flow.steps.some((s) => s.ref.startsWith("mdl-")) ? "2026-12-21" : today();
+  const [date, pick] = useState(() => defaultBizDate(f));
   const [dirty, mark] = useState(false);
+
+  useEffect(() => {
+    registerLeaveGuard(() => {
+      if (!dirty) return true;
+      return confirm("当前工作流有未保存修改，确定离开并放弃改动？");
+    });
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!dirty) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      registerLeaveGuard(null);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [dirty, registerLeaveGuard]);
 
   const node = f.steps.find((s) => s.id === active);
   const children = node ? f.steps.filter((s) => s.parents.includes(node.id)) : [];
@@ -110,7 +132,7 @@ export function FlowPage() {
   function switchFlow(next: Flow) {
     if (dirty && !confirm("放弃未保存的工作流修改？")) return;
     set(next);
-    pick(next.steps.some((s) => s.ref.startsWith("mdl-")) ? "2026-12-21" : today());
+    pick(defaultBizDate(next));
     select("");
     mark(false);
   }
@@ -118,15 +140,17 @@ export function FlowPage() {
     validate(w, f);
     if (flows.some((x) => x.id !== f.id && x.name === f.name))
       throw Error("已存在同名工作流，请更名或打开已有工作流");
-    if (!f.time) throw Error("请选择调度时间");
+    if (!f.time && !f.cron) throw Error("请选择调度时间");
     const exists = flows.some((x) => x.id === f.id);
+    const canonicalCron = (f.cron || "").trim() || cronFromTime(f.time || "03:00");
+    const canonicalTime = dailyTimeFromCron(canonicalCron) || f.time || "03:00";
     const payload = {
       id: exists ? f.id : undefined,
       name: f.name,
       description: f.description || "",
       steps: f.steps,
-      cron: f.cron || "",
-      time: f.time,
+      cron: canonicalCron,
+      time: canonicalTime,
       timezone: f.timezone || "Asia/Shanghai",
       enabled: publish,
       revision: exists ? f.revision : 0,
@@ -169,19 +193,48 @@ export function FlowPage() {
     }
   }
   async function test() {
-    wait(true);
-    try {
-      if (production) {
-        const persisted = flows.some((x) => x.id === f.id);
-        const current = dirty || !persisted ? await saveProduction(f.enabled) : f;
+    if (production) {
+      const persisted = flows.some((x) => x.id === f.id);
+      if (persisted && dirty && f.enabled) {
+        if (
+          !confirm(
+            `工作流「${f.name}」当前已启用调度。试运行需要先保存修改并更新在线版本（r${f.revision} → r${f.revision + 1}），且会真实执行节点任务。是否继续？\n\n如不想影响线上调度，请先点击「保存并停调」或新建副本。`,
+          )
+        ) {
+          return;
+        }
+      } else if (!persisted && f.enabled) {
+        if (
+          !confirm(
+            `新工作流尚未保存，试运行将先保存为「未启用调度」草稿并立即执行一次真实任务。确认继续？`,
+          )
+        ) {
+          return;
+        }
+      }
+      wait(true);
+      try {
+        // Brand-new flows are always saved as disabled draft before trial run.
+        const current = !persisted
+          ? await saveProduction(false)
+          : dirty
+            ? await saveProduction(f.enabled)
+            : f;
         const res = await api.runWorkflow(w.id, current.id, { bizDate: date, trigger: "manual" });
         await refreshWorkspace(w.id).catch(() => undefined);
         const runId = String((res.run as { id?: string })?.id || "");
         if (res.reused) toast.info("该业务日已有相同幂等键运行，已打开既有实例");
         else toast.success("已提交持久工作流运行");
         go("runs", runId);
-        return;
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      } finally {
+        wait(false);
       }
+      return;
+    }
+    wait(true);
+    try {
       const { run, assets } = await execute(w, f, date);
       patch({ assets, runInstances: [run, ...w.runInstances] });
       go("runs", run.id);
@@ -243,8 +296,8 @@ export function FlowPage() {
     );
   };
 
-  const [hh = "03", mm = "00"] = (f.time || "03:00").split(":");
-  const cronExpr = `${Number(mm)} ${Number(hh)} * * *`;
+  const cronExpr = (f.cron || "").trim() || cronFromTime(f.time || "03:00");
+  const isComplexCron = !isDailyCron(cronExpr);
   const rootCount = f.steps.filter((s) => s.parents.length === 0).length;
   const leafCount = f.steps.filter((s) => !f.steps.some((o) => o.parents.includes(s.id))).length;
 
@@ -665,12 +718,7 @@ export function FlowPage() {
                 </div>
 
                 {/* 3. Manual / Cross-Workflow Output Name Dependencies */}
-                {production ? (
-                  <div className="space-y-1 border-t pt-3.5 text-[12px] text-muted-foreground">
-                    <div className="font-medium text-foreground">跨工作流输出依赖（当前已禁用）</div>
-                    <div>当前真实执行器尚未实现跨工作流输出名校验与等待，生产模式已隐藏该入口，避免保存后不生效。</div>
-                  </div>
-                ) : (
+                {!production && (
                 <div className="space-y-2 border-t pt-3.5">
                   <div className="text-[12px] font-medium text-foreground">
                     手动添加上游输出名 ({node.externalDeps?.length ?? 0})
@@ -731,12 +779,7 @@ export function FlowPage() {
                 )}
 
                 {/* Cross-cycle self-dependency */}
-                {production ? (
-                  <div className="space-y-1 border-t pt-3.5 text-[12px] text-muted-foreground">
-                    <div className="font-medium text-foreground">跨周期自依赖（当前已禁用）</div>
-                    <div>当前调度器按业务日幂等执行，尚未实现上一周期成功门控，生产模式已禁用该开关。</div>
-                  </div>
-                ) : (
+                {!production && (
                 <div className="flex items-center justify-between border-t pt-3.5">
                   <div className="space-y-0.5">
                     <div className="text-[12px] font-medium text-foreground">跨周期自依赖</div>
@@ -807,15 +850,40 @@ export function FlowPage() {
                 <div className="space-y-1.5">
                   <Label className="inline-flex items-center gap-1.5 text-[12px]">
                     <Clock className="h-3.5 w-3.5 text-muted-foreground" />
-                    每日调度时间
+                    {isComplexCron ? "调度规则（自定义 Cron）" : "每日调度时间"}
                   </Label>
-                  <Input
-                    type="time"
-                    value={f.time}
-                    onChange={(e) => update({ time: e.target.value })}
-                  />
+                  {isComplexCron ? (
+                    <div className="space-y-1.5">
+                      <Input
+                        className="font-mono text-[12px]"
+                        value={f.cron || ""}
+                        onChange={(e) => update({ cron: e.target.value })}
+                        placeholder="0 9 * * 1-5"
+                      />
+                      <div className="flex items-center justify-between text-[11.5px] text-muted-foreground">
+                        <span>当前为非每日表达式，已锁定避免被时间选择器覆盖</span>
+                        <button
+                          type="button"
+                          className="shrink-0 text-teal-600 hover:underline"
+                          onClick={() => update({ time: "03:00", cron: cronFromTime("03:00") })}
+                        >
+                          改为每日
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <Input
+                      type="time"
+                      value={dailyTimeFromCron(cronExpr) || f.time || "03:00"}
+                      onChange={(e) => {
+                        const t = e.target.value;
+                        if (!t) return;
+                        update({ time: t, cron: cronFromTime(t) });
+                      }}
+                    />
+                  )}
                   <div className="rounded-md border bg-muted/30 px-2.5 py-1.5 font-mono text-[12px] text-muted-foreground">
-                    cron: {cronExpr}
+                    {cronExpr} · {f.timezone || "Asia/Shanghai"}
                   </div>
                 </div>
 

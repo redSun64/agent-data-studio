@@ -95,6 +95,7 @@ const TRIGGER_LABEL: Record<RunInstance["trigger"], string> = {
   manual: "手动",
   backfill: "补数据",
   agent: "Agent",
+  unknown: "未知",
 };
 
 export function PipelinesPage(props: { onOpenWizard: (scenario?: PipelineScenario) => void }) {

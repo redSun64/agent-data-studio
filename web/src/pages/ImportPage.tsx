@@ -212,12 +212,12 @@ export function ImportPage() {
         title="导入文件"
         description={
           production
-            ? "上传 CSV 或 Excel (.xlsx)，由后端校验类型并写入本地 Parquet（不可变版本），随后可在 DuckDB 中查询。"
+            ? "上传 CSV 或 Excel (.xlsx)，校验列类型后直接写入 DuckLake 事务表（自动生成不可变快照），随后可在 DuckDB 中查询。"
             : "上传 CSV 或 Excel (.xlsx) 直接写入内置 DuckDB 工作空间（仅在浏览器保存非敏感样本）。"
         }
       >
-        <Button size="sm" variant="outline" onClick={() => go("pipelines")}>
-          返回数据集成
+        <Button size="sm" variant="outline" onClick={() => go("assets")}>
+          查看数据资产
         </Button>
       </Head>
       <div className="mx-auto max-w-4xl space-y-5">
@@ -233,7 +233,7 @@ export function ImportPage() {
           {busy ? "正在读取…" : "选择或拖入 CSV、Excel (.xlsx)"}
           <span className="sub">
             {production
-              ? "由 Go 后端解析并落地 Parquet · 最多 20 MB · 请使用非敏感样本"
+              ? "服务端解析并发布至 DuckLake · 最多 20 MB · 请使用非敏感样本"
               : "仅在本浏览器保存 · 最多 2 MB / 1000 行 · 请使用非敏感样本"}
           </span>
           <input

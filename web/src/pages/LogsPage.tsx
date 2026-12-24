@@ -9,6 +9,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageHeader } from "@/components/studio-bits";
 import { api } from "@/lib/api";
 import { useStudio } from "@/lib/store";
+import { formatTimestamp } from "@/lib/schedule";
 
 interface RunLogRow {
   id: string;
@@ -20,7 +21,7 @@ interface RunLogRow {
 }
 
 export function LogsPage() {
-  const { workspace, production, refreshWorkspace } = useStudio();
+  const { workspace, production, refreshWorkspace, dispatch } = useStudio();
   const [cat, setCat] = useState("all");
   const [query, setQuery] = useState("");
   const [runId, setRunId] = useState("");
@@ -128,8 +129,22 @@ export function LogsPage() {
           </div>
           <div className="max-h-80 overflow-auto">
             {runLogs.length === 0 ? (
-              <div className="p-6 text-center text-xs text-muted-foreground">
-                {workflowRuns.length === 0 ? "暂无工作流运行；可在「工作流」页试运行或按日补数据。" : "当前运行尚无日志"}
+              <div className="flex flex-col items-center gap-2 p-6 text-center text-xs text-muted-foreground">
+                <span>
+                  {workflowRuns.length === 0
+                    ? "暂无工作流运行日志；独立同步批次日志请前往「数据集成」。"
+                    : "当前运行尚无日志"}
+                </span>
+                {workflowRuns.length === 0 && (
+                  <div className="flex items-center gap-2">
+                    <Button size="xs" variant="outline" onClick={() => dispatch({ type: "SET_PAGE", page: "pipelines" })}>
+                      查看同步批次
+                    </Button>
+                    <Button size="xs" variant="outline" onClick={() => dispatch({ type: "SET_PAGE", page: "flows" })}>
+                      去工作流
+                    </Button>
+                  </div>
+                )}
               </div>
             ) : (
               <pre className="whitespace-pre-wrap p-3 font-mono text-2xs leading-relaxed">
@@ -184,7 +199,9 @@ export function LogsPage() {
           <tbody className="divide-y">
             {filtered.map((ev) => (
               <tr key={ev.id} className="hover:bg-muted/20">
-                <td className="p-3 font-mono text-3xs text-muted-foreground tabular-nums whitespace-nowrap">{ev.timestamp}</td>
+                <td className="p-3 font-mono text-3xs text-muted-foreground tabular-nums whitespace-nowrap" title={ev.timestamp}>
+                  {formatTimestamp(ev.timestamp)}
+                </td>
                 <td className="p-3">
                   <Badge
                     variant="outline"

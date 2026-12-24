@@ -152,7 +152,7 @@ class PageErrorBoundary extends Component<
 }
 
 function StudioShell() {
-  const { state, workspace, dispatch, pendingCrCount, production } = useStudio();
+  const { state, workspace, dispatch, pendingCrCount, production, sseStatus, lastSyncedAt, refreshWorkspace } = useStudio();
   const { resolvedTheme, setTheme } = useTheme();
   const [hidden, hide] = useState<string[]>([]);
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -233,8 +233,8 @@ function StudioShell() {
             <Select
               value={workspace.id}
               onValueChange={(id) => {
+                if (id === workspace.id) return;
                 dispatch({ type: "SET_WORKSPACE", workspaceId: id });
-                toast.info("已切换工作空间");
               }}
             >
               <SelectTrigger className="h-8 w-full text-[12px]">
@@ -290,13 +290,15 @@ function StudioShell() {
               <SidebarGroupContent>
                 <SidebarMenu>
                   {!hidden.includes(group.label) &&
-                    group.items.map((item) => {
+                    group.items
+                      .filter((item) => !(production && Boolean(item.phase)))
+                      .map((item) => {
                       const Icon = item.icon;
                       const disabled = production && Boolean(item.phase);
                       const active =
                         !disabled &&
                         (state.activePage === item.id ||
-                          (state.activePage === "import" && item.id === "pipelines") ||
+                          (state.activePage === "import" && item.id === "sql") ||
                           (state.activePage === "assets" && item.id === "sql"));
                       const dlqTotal = production ? 0 : workspace.dlqRecords.length;
                       return (
@@ -390,13 +392,24 @@ function StudioShell() {
               <span className="font-mono text-foreground/85 tabular-nums">{workspace.slug}</span>
               <span>{production ? " · 生产模式" : " · 本地原型"}</span>
             </span>
-            <Badge variant="outline" className="hidden sm:inline-flex font-mono text-3xs">
+            <Badge variant="outline" className="hidden sm:inline-flex font-mono text-3xs" title="工作空间 Agent 自主权策略（非待审数量）">
               {workspace.autonomyPolicy === "review_required"
-                ? "草稿待审"
+                ? "策略：草稿待审"
                 : workspace.autonomyPolicy === "safe_auto_apply"
-                  ? "受控自动应用"
-                  : "沙箱全托管"}
+                  ? "策略：受控自动"
+                  : "策略：沙箱托管"}
             </Badge>
+            {production && sseStatus !== "connected" && (
+              <button
+                type="button"
+                onClick={() => void refreshWorkspace(workspace.id).catch((e) => toast.error(e instanceof Error ? e.message : String(e)))}
+                title={lastSyncedAt ? `实时连接中断，上次同步：${new Date(lastSyncedAt).toLocaleTimeString()}，点击手动刷新` : "实时连接重连中，点击手动刷新"}
+                className="hidden md:inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                {sseStatus === "offline" ? "已断开 · 刷新" : "重连中 · 刷新"}
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5">

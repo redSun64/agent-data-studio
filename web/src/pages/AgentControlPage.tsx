@@ -44,12 +44,19 @@ export function AgentControlPage() {
 
   const runSimulation = () => {
     if (simRunning) return;
-    setSimRunning(true);
-    setSimSteps([]);
     if (production) {
+      const name = `agent_demo_${Date.now().toString(36)}`;
+      if (
+        !confirm(
+          `将向工作空间「${workspace.slug}」的真实审核队列提交 1 条测试变更申请：\n\n• 目标类型：工作流（workflow）\n• 名称：${name}\n• 内容：只读查询节点 SELECT 1 AS ok（未启用调度）\n• 影响：不会自动创建或发布，需人工审核批准\n\n确定提交？`,
+        )
+      ) {
+        return;
+      }
+      setSimRunning(true);
+      setSimSteps([]);
       void (async () => {
         try {
-          const name = `agent_demo_${Date.now().toString(36)}`;
           const workflow = {
             name,
             description: "Agent 通过 Control MCP 提交的只读查询工作流草稿",
@@ -145,9 +152,15 @@ export function AgentControlPage() {
         title="AI 协同与 Control MCP"
         description="Agent-First 核心入口：UI 与 Agent 共享同一份 Spec 与校验引擎；通过自主权策略平衡全自动效率与安全门禁。"
         actions={
-          <Button size="sm" className="gap-1.5" onClick={runSimulation} disabled={simRunning}>
+          <Button
+            size="sm"
+            variant={production ? "outline" : "default"}
+            className="gap-1.5"
+            onClick={runSimulation}
+            disabled={simRunning}
+          >
             <Play className="h-3.5 w-3.5" />
-            {simRunning ? "演练中…" : production ? "提交 Agent 草稿（待审）" : "演练 Agent 自动建草稿"}
+            {simRunning ? "提交中…" : production ? "发送连通性测试申请" : "演练 Agent 自动建草稿"}
           </Button>
         }
       />

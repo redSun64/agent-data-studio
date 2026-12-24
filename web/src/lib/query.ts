@@ -3,7 +3,8 @@ import { api, isProduction } from "./api";
 export type Result = { columns: DataAsset["columns"]; rows: DataAsset["sampleRows"]; inputs: string[] };
 export const id = () =>
   crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
-export const demoDate = (ref: string) => (ref.startsWith("mdl-") ? "2026-12-21" : today());
+export const demoDate = (ref: string) =>
+  !isProduction() && ref.startsWith("mdl-") ? "2026-12-21" : today();
 export const today = () => new Date().toLocaleDateString("sv-SE");
 export const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 export const table = (a: DataAsset) => quote(a.schema) + "." + quote(a.name);

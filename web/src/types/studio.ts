@@ -183,12 +183,12 @@ export interface DataAsset {
   hasMetaColumns: boolean;
 }
 
-export type RunTriggerKind = "schedule" | "manual" | "backfill" | "agent";
-export type RunInstanceStatus = "running" | "success" | "failed" | "canceled";
+export type RunTriggerKind = "schedule" | "manual" | "backfill" | "agent" | "unknown";
+export type RunInstanceStatus = "queued" | "running" | "success" | "failed" | "canceled" | "unknown";
 
 export interface RunInstance {
   id: string;
-  targetType: "pipeline" | "sql_model" | "workflow" | "import" | "tool" | "release";
+  targetType: "pipeline" | "sql_model" | "workflow" | "import" | "tool" | "release" | "unknown";
   flow?: Flow;
   results?: StepResult[];
   targetId: string;

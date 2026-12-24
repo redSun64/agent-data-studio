@@ -47,9 +47,37 @@ import type {
 
 export function OverviewPage() {
   const { w, go, dispatch } = useDesk();
+  const syncJobs = w.syncJobs ?? [];
+  const failedSyncCount = syncJobs.reduce((sum, j) => sum + (j.failedBatchCount || (j.status === "failed" ? 1 : 0)), 0);
+  const pendingCrCount = w.changeRequests.filter((c) => c.status === "pending").length;
+  const flowCount = (w.flows ?? []).length;
+  const recentItems = [
+    ...w.runInstances.map((r) => ({
+      id: `run:${r.id}`,
+      kind: "workflow" as const,
+      name: r.targetName,
+      sub: r.bizDate || "—",
+      sortTime: r.startedAt || "",
+      status: r.status,
+      onClick: () => go("runs", r.id),
+    })),
+    ...syncJobs
+      .filter((j) => j.lastRunAt || j.status !== "idle")
+      .map((j) => ({
+        id: `sync:${j.id}`,
+        kind: "sync" as const,
+        name: j.name,
+        sub: j.rowsSynced24h ? `${j.rowsSynced24h.toLocaleString()} 行` : "同步任务",
+        sortTime: j.lastRunAt || "",
+        status: j.status,
+        onClick: () => go("pipelines", `sync/${j.id}`),
+      })),
+  ]
+    .sort((a, b) => b.sortTime.localeCompare(a.sortTime))
+    .slice(0, 6);
   const actions = [
     { icon: FileUp, name: "导入文件", desc: "上传 Excel 或 CSV 快速建表", disabled: false, run: () => go("import") },
-    { icon: Database, name: "连接数据源", desc: "直连只读查询，或同步入库 DuckDB", disabled: false, run: () => go("connections", "new") },
+    { icon: Database, name: "连接数据源", desc: "直连只读查询，或同步入仓 DuckLake", disabled: false, run: () => go("connections", "new") },
     { icon: SquareTerminal, name: "SQL 开发", desc: "按目录浏览资产并加工建模", disabled: false, run: () => go("sql") },
     { icon: Workflow, name: "编排工作流", desc: "通过任务 DAG 配置依赖与调度", disabled: false, run: () => go("flows") },
   ];
@@ -57,7 +85,7 @@ export function OverviewPage() {
     <div className="space-y-6">
       <Head title="工作台" description={w.description}>
         <Badge variant="outline" className="text-[12px] font-medium">
-          内置引擎 · DuckDB
+          内置引擎 · DuckDB + DuckLake
         </Badge>
       </Head>
 
@@ -66,8 +94,7 @@ export function OverviewPage() {
           <button
             key={x.name}
             disabled={x.disabled}
-            title={x.disabled ? "该能力将在后续阶段开放（当前已禁用）" : undefined}
-            onClick={x.disabled ? () => toast.error("该能力将在后续阶段开放") : x.run}
+            onClick={x.run}
             className="group rounded-xl border bg-card p-4 text-left transition-colors hover:border-teal-600/45 hover:bg-muted/30 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-border disabled:hover:bg-card 2xl:p-5"
           >
             <div className="mb-3 flex items-center justify-between">
@@ -84,41 +111,84 @@ export function OverviewPage() {
         ))}
       </div>
 
+      <div className="grid grid-cols-2 overflow-hidden rounded-xl border bg-card md:grid-cols-4 md:divide-x">
+        <button
+          className="border-b px-4 py-3 text-left transition-colors hover:bg-muted/30 md:border-b-0"
+          onClick={() => go("pipelines")}
+        >
+          <div className="text-[12px] text-muted-foreground">同步任务</div>
+          <div className="mt-0.5 text-[18px] font-semibold tabular-nums">{syncJobs.length}</div>
+        </button>
+        <button
+          className="border-b border-l px-4 py-3 text-left transition-colors hover:bg-muted/30 md:border-b-0 md:border-l-0"
+          onClick={() => go("pipelines")}
+        >
+          <div className="text-[12px] text-muted-foreground">同步异常批次</div>
+          <div className={`mt-0.5 text-[18px] font-semibold tabular-nums ${failedSyncCount > 0 ? "text-amber-600 dark:text-amber-400" : ""}`}>
+            {failedSyncCount}
+          </div>
+        </button>
+        <button
+          className="px-4 py-3 text-left transition-colors hover:bg-muted/30"
+          onClick={() => go("flows")}
+        >
+          <div className="text-[12px] text-muted-foreground">工作流</div>
+          <div className="mt-0.5 text-[18px] font-semibold tabular-nums">{flowCount}</div>
+        </button>
+        <button
+          className="border-l px-4 py-3 text-left transition-colors hover:bg-muted/30 md:border-l-0"
+          onClick={() => dispatch({ type: "SET_CHANGE_DRAWER", open: true })}
+        >
+          <div className="text-[12px] text-muted-foreground">待审变更</div>
+          <div className="mt-0.5 text-[18px] font-semibold tabular-nums">{pendingCrCount}</div>
+        </button>
+      </div>
+
       <div className="grid gap-5 2xl:gap-6 lg:grid-cols-[1.55fr_1fr]">
         <section className="rounded-xl border bg-card">
           <div className="flex items-center justify-between border-b px-4 py-3 2xl:px-5 2xl:py-3.5">
             <h2 className="text-[14px] font-semibold 2xl:text-[15px]">最近运行</h2>
-            <Button size="xs" variant="ghost" onClick={() => go("runs")}>
-              全部实例 →
-            </Button>
+            <div className="flex items-center gap-1">
+              {syncJobs.length > 0 && (
+                <Button size="xs" variant="ghost" onClick={() => go("pipelines")}>
+                  同步批次
+                </Button>
+              )}
+              <Button size="xs" variant="ghost" onClick={() => go("runs")}>
+                工作流实例 →
+              </Button>
+            </div>
           </div>
           <div className="divide-y">
-            {w.runInstances.slice(0, 6).map((r) => (
+            {recentItems.map((item) => (
               <button
-                key={r.id}
+                key={item.id}
                 className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-[13px] transition-colors hover:bg-muted/40 2xl:px-5 2xl:py-3 2xl:text-[14px]"
-                onClick={() => go("runs", r.id)}
+                onClick={item.onClick}
               >
                 <Activity className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate font-medium">{r.targetName}</span>
-                <span className="text-[12px] text-muted-foreground tabular-nums 2xl:text-[13px]">{r.bizDate}</span>
+                <span className="min-w-0 flex-1 truncate font-medium">{item.name}</span>
+                <Badge variant="outline" className="hidden sm:inline-flex text-[11px] font-normal">
+                  {item.kind === "sync" ? "同步" : "工作流"}
+                </Badge>
+                <span className="text-[12px] text-muted-foreground tabular-nums 2xl:text-[13px]">{item.sub}</span>
                 <StatusDot
                   status={
-                    r.status === "failed"
+                    item.status === "failed"
                       ? "error"
-                      : r.status === "running"
+                      : item.status === "running"
                         ? "running"
-                        : r.status === "success"
+                        : item.status === "success"
                           ? "published"
                           : "paused"
                   }
-                  label={statuses[r.status]}
+                  label={statuses[item.status] || item.status}
                 />
               </button>
             ))}
-            {!w.runInstances.length && (
+            {recentItems.length === 0 && (
               <p className="px-4 py-8 text-center text-[12px] text-muted-foreground">
-                尚无运行记录，直连工具无需同步管道。
+                暂无同步或工作流运行记录。可前往「数据集成」执行首次同步，或在「工作流」创建并试运行。
               </p>
             )}
           </div>
@@ -474,7 +544,11 @@ export function SettingsPage() {
     <div className="space-y-6">
       <Head
         title="工作空间设置"
-        description="参考 DataWorks 介质模型：默认仅内置 DuckDB；启用外部存储介质后，可在同步管道目标表、SQL 物化与导入中直接选取。"
+        description={
+          isProduction()
+            ? "管理内置存储引擎（DuckDB + DuckLake）健康状态、发布恢复与工作空间运行参数。"
+            : "默认内置 DuckDB；启用外部存储介质后，可在同步管道、SQL 物化与导入中选取。"
+        }
       />
 
       {/* Unified Built-in Storage Engine (DuckDB + DuckLake) */}

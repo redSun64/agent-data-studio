@@ -30,7 +30,12 @@ export function ConnectionsPage() {
   const all = catalog(workspace);
   const analyticsSources = allSources.filter((c) => c.allowDirectQuery === true);
   const syncSources = allSources.filter((c) => c.allowDirectQuery !== true && c.allowSync === true);
-  const [group, setGroup] = useState<SourceGroup>("analytics");
+  const [group, setGroup] = useState<SourceGroup>(() => {
+    const target = workspace.connections.find((c) => c.id === state.focus);
+    if (target?.role === "source") return target.allowDirectQuery ? "analytics" : "sync";
+    if (analyticsSources.length === 0 && syncSources.length > 0) return "sync";
+    return "analytics";
+  });
   const sources = group === "analytics" ? analyticsSources : syncSources;
   const [editor, edit] = useState<Connection | "new" | null>(state.focus === "new" ? "new" : null);
   const [selected, view] = useState(state.focus),

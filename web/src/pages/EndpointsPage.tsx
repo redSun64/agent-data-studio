@@ -62,6 +62,7 @@ export function EndpointsPage() {
   const [newSlug, setNewSlug] = useState("");
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
+  const [publishing, setPublishing] = useState(false);
 
   const ep =
     workspace.endpoints.find((e) => e.id === activeId) ?? workspace.endpoints[0] ?? null;
@@ -227,11 +228,17 @@ export function EndpointsPage() {
       }
     : { cursor: "", claude: "", adk: "", langgraph: "" };
 
+  const totalAuthTools = workspace.endpoints.reduce(
+    (sum, item) => sum + item.toolIds.length + item.prebuiltToolKeys.length,
+    0,
+  );
+  const canPublish = workspace.endpoints.length > 0 && (draftOrModCount > 0 || workspace.releases.length === 0 || totalAuthTools > 0);
+
   return (
     <>
       <PageHeader
         title="MCP 端点与发布快照"
-        description="参考 database-mcp-studio 端点分组模式：按场景拆分多个端点，独立配置鉴权、按数据源分组授权工具与发布快照。"
+        description="按场景拆分多个端点，独立配置鉴权、按数据源分组授权工具与发布不可变快照。"
         actions={
           <Button size="sm" onClick={() => setCreateOpen(true)}>
             <Plus />
@@ -266,7 +273,23 @@ export function EndpointsPage() {
         </div>
       )}
 
-      {/* 3-Column Group Layout (matching database-mcp-studio) */}
+      {workspace.endpoints.length === 0 ? (
+        <div className="flex min-h-[240px] flex-col items-center justify-center rounded-xl border bg-card px-6 py-10 text-center">
+          <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+            <Radio className="h-5 w-5" />
+          </div>
+          <h2 className="text-[15px] font-semibold text-foreground">还没有 MCP 端点</h2>
+          <p className="mt-1 max-w-md text-[13px] leading-[20px] text-muted-foreground">
+            创建第一个端点分组后，可按数据源授权工具、签发访问凭据并发布不可变快照供外部 Agent 接入。
+          </p>
+          <div className="mt-4">
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus />
+              新建第一个端点
+            </Button>
+          </div>
+        </div>
+      ) : (
       <div className="grid min-h-[600px] min-w-0 gap-4 xl:grid-cols-[232px_minmax(0,1fr)_292px]">
         {/* Left: Endpoint Group List */}
         <aside className="flex flex-col overflow-hidden rounded-xl border bg-card">
@@ -917,13 +940,29 @@ export function EndpointsPage() {
             <Button
               size="sm"
               className="w-full"
+              disabled={publishing || !canPublish}
               onClick={() => {
-                dispatch({ type: "PUBLISH_RELEASE", summary: releaseNote || "手动发布更新" });
-                if (!production) toast.success("已发布本地模拟版本");
+                if (publishing) return;
+                const summary = releaseNote.trim() || "手动发布更新";
+                if (
+                  production &&
+                  !confirm(
+                    `确认发布新快照？\n\n• 影响端点：${workspace.endpoints.length} 个\n• 已授权工具总数：${totalAuthTools} 个\n• 草稿/待发布修改工具：${draftOrModCount} 个\n• 发布说明：${summary}\n\n发布后新会话将立即切换到此不可变快照。`,
+                  )
+                ) {
+                  return;
+                }
+                setPublishing(true);
+                try {
+                  dispatch({ type: "PUBLISH_RELEASE", summary });
+                  if (!production) toast.success("已发布本地模拟版本");
+                } finally {
+                  window.setTimeout(() => setPublishing(false), 600);
+                }
               }}
             >
               <ShieldCheck />
-              发布新版本
+              {publishing ? "发布中…" : "发布新版本"}
             </Button>
           </section>
 
@@ -934,6 +973,9 @@ export function EndpointsPage() {
               历史版本与回滚
             </div>
             <div className="space-y-2">
+              {workspace.releases.length === 0 && (
+                <p className="py-2 text-[12px] text-muted-foreground">暂无已发布版本</p>
+              )}
               {workspace.releases.map((r) => (
                 <div key={r.id} className="space-y-1 rounded-lg border p-2.5">
                   <div className="flex items-center justify-between">
@@ -966,6 +1008,7 @@ export function EndpointsPage() {
           </section>
         </aside>
       </div>
+      )}
 
       {/* Create Endpoint Dialog */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
