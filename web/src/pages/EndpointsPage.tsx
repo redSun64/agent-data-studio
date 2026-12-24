@@ -222,7 +222,7 @@ export function EndpointsPage() {
           null,
           2,
         ),
-        adk: `from toolbox_core import ToolboxSyncClient\n\nwith ToolboxSyncClient("http://studio.example.com:8080/mcp/${workspace.slug}") as client:\n    tools = client.load_toolset("${ep.slug}")\n    print(f"Loaded {len(tools)} tools")`,
+        adk: `from mcp import ClientSession\nfrom mcp.client.streamable_http import streamablehttp_client\n\nasync with streamablehttp_client("${url}") as (read, write, _):\n    async with ClientSession(read, write) as session:\n        await session.initialize()\n        tools = await session.list_tools()\n        print([t.name for t in tools.tools])`,
         langgraph: `from langchain_mcp_adapters.client import MultiServerMCPClient\n\nclient = MultiServerMCPClient({\n    "${epName}": {\n        "url": "${url}",\n        "transport": "streamable_http",\n    }\n})\ntools = await client.get_tools()`,
       }
     : { cursor: "", claude: "", adk: "", langgraph: "" };

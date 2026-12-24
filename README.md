@@ -31,10 +31,11 @@
 ## 二期新增（外部连接到可验证模型）
 
 - **PostgreSQL 连接**：数据源页新建/编辑/测试连接，服务端强制 `direct`（分析直连）与 `sync`（同步入仓）用途互斥，连接只保存 `env:` / `secret://` 凭据引用，明文密码仅用于瞬时测试不落库；未保存配置测试不写库。
-- **直连工具走 Toolbox**：参数化 SQL 工具绑定直连连接后由 MCP Toolbox CLI 执行，发布与 MCP 调用复用一期快照、鉴权、端点与参数/输出契约；零同步时可调用且外部表不登记为平台资产。
-- **dlt 同步**：数据集成页选择同步连接创建任务，手动运行 `dlt` 全量/水位增量同步；批次先落独立暂存目录并记录文件清单、dlt 状态，发布原始层资产版本成功后才推进已确认水位；增量以 `updated_at >= 水位` 取数并按主键 overlay 合并，支持本地 Parquet 与 S3 兼容存储。
+- **直连工具走 Go 原生驱动**：参数化 SQL 工具绑定直连连接后由 Go 原生驱动（`pgx`、`go-sql-driver/mysql`、`go-mssqldb`）在只读事务/只读账号校验下执行，不再依赖 MCP Toolbox 子进程；发布与 MCP 调用复用一期快照、鉴权、端点与参数/输出契约，零同步时可调用且外部表不登记为平台资产。
+- **dlt 同步**：数据集成页选择同步连接创建任务，手动运行 `dlt` 全量/水位增量同步；批次先落独立暂存目录并记录文件清单、dlt 状态，发布原始层资产版本成功后才推进已确认水位；增量以 `updated_at >= 水位` 取数并按主键 overlay 合并，支持本地 Parquet 与 S3 兼容存储（DuckLake 启用时使用本地 Parquet）。
 - **dbt-duckdb 模型**：资产与 SQL 页可新建/编辑模型（表/视图/增量）、唯一/非空测试、参数、目录；预览走受控 Jinja 编译与当前不可变输入快照；"保存并物化" 生成隔离 dbt 项目（临时 DuckDB、profiles、models、tests）执行 `dbt build`，失败保留旧版本与诊断，测试通过后发布不可变资产版本；兼容字段变更直接生效，破坏性字段变更阻断并提示受影响工具；提供一键创建 `stg_orders`（增量清洗）+ `mart_store_sales`（门店汇总视图）示例模型。
-- **容器依赖**：运行镜像内置锁定 Python venv（dbt-duckdb 1.12.0、dlt 1.34.0、sqlalchemy、psycopg2-binary）与 Toolbox 1.21.0，无需常驻 Python 服务，按需由 Go 拉起子进程并清理进程树。
+- **容器依赖**：运行镜像内置锁定 Python venv（duckdb 2.0.1、dbt-duckdb 1.12.0、dlt 1.34.0、sqlalchemy、psycopg2-binary、PyMySQL、pymssql）及预装 DuckLake/SQLite 扩展，无需常驻 Python 服务，按需由 Go 拉起子进程并清理进程树。
+- **DuckLake 默认启用**：新建及默认工作空间默认启用 DuckLake（SQLite catalog + 本地 Parquet），可在“工作空间设置”页查看 Catalog ID、待确认发布、阻断状态并执行恢复或切换开关。
 
 ### 二期 PostgreSQL / 模型初始化命令
 

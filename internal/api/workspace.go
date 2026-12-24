@@ -122,7 +122,7 @@ type createWorkspaceReq struct {
 	Slug            string `json:"slug"`
 	Name            string `json:"name"`
 	Description     string `json:"description"`
-	DuckLakeEnabled bool   `json:"ducklakeEnabled"`
+	DuckLakeEnabled *bool  `json:"ducklakeEnabled"`
 }
 
 func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -139,7 +139,11 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = req.Slug
 	}
-	ws, err := s.store.CreateWorkspace(r.Context(), model.Workspace{Slug: req.Slug, Name: req.Name, Description: req.Description, AutonomyPolicy: "review_required", DuckLakeEnabled: req.DuckLakeEnabled})
+	ducklakeEnabled := true
+	if req.DuckLakeEnabled != nil {
+		ducklakeEnabled = *req.DuckLakeEnabled
+	}
+	ws, err := s.store.CreateWorkspace(r.Context(), model.Workspace{Slug: req.Slug, Name: req.Name, Description: req.Description, AutonomyPolicy: "review_required", DuckLakeEnabled: ducklakeEnabled})
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "conflict", "工作空间标识已存在")
 		return

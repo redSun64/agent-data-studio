@@ -327,12 +327,10 @@ type DirectToolResult struct {
 	LatencyMs   int64          `json:"latencyMs"`
 }
 
-// ExecuteToolbox executes a parameterized direct tool. The function name is
-// kept for API compatibility; execution uses Go native drivers inside a
-// read-only transaction (MySQL ? placeholders, PostgreSQL $n, SQL Server @pN),
-// matching the dialects supported by Toolbox while never spawning a subprocess
-// or writing secrets to temporary files.
-func ExecuteToolbox(ctx context.Context, c model.Connection, password, toolName, content string, params []model.ToolParam, input map[string]any, dataDir string) (DirectToolResult, error) {
+// ExecuteDirectTool executes a parameterized direct tool using Go native
+// drivers inside a read-only transaction (MySQL ? placeholders, PostgreSQL $n,
+// SQL Server @pN) without spawning a subprocess or writing secrets to disk.
+func ExecuteDirectTool(ctx context.Context, c model.Connection, password, toolName, content string, params []model.ToolParam, input map[string]any, dataDir string) (DirectToolResult, error) {
 	start := time.Now()
 	rendered, err := tools.RenderSQL(content, params, input)
 	if err != nil {

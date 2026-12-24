@@ -576,6 +576,9 @@ export interface Workspace {
   queries?: { name: string; sql: string; connectionId: string }[];
   schedules?: Record<string, { time: string; enabled: boolean }>;
   assetFolders?: string[];
+  ducklakeEnabled?: boolean;
+  ducklakeCatalogId?: string;
+  ducklakeLastError?: string;
   duckdbStorage?: DuckdbStorageConfig;
   externalEngines?: ExternalEngineConfig[];
   id: string;

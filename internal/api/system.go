@@ -32,6 +32,8 @@ func dependencyLicenses() []licenseEntry {
 		{Name: "yaml.v3", Module: "gopkg.in/yaml.v3", License: "MIT/Apache-2.0", Role: "ads.io/v1 YAML parsing"},
 		{Name: "aws-sdk-go-v2", Module: "github.com/aws/aws-sdk-go-v2", License: "Apache-2.0", Role: "S3 compatible storage"},
 		{Name: "pgx", Module: "github.com/jackc/pgx/v5", License: "MIT", Role: "PostgreSQL client"},
+		{Name: "go-sql-driver/mysql", Module: "github.com/go-sql-driver/mysql", License: "MPL-2.0", Role: "MySQL/MariaDB client"},
+		{Name: "go-mssqldb", Module: "github.com/microsoft/go-mssqldb", License: "MIT", Role: "SQL Server client"},
 		{Name: "excelize", Module: "github.com/xuri/excelize/v2", License: "BSD-3-Clause", Role: "XLSX parsing"},
 		{Name: "React", Module: "react", License: "MIT", Role: "web UI"},
 		{Name: "Vite", Module: "vite", License: "MIT", Role: "web build"},
@@ -42,7 +44,9 @@ func dependencyLicenses() []licenseEntry {
 		{Name: "React Flow", Module: "@xyflow/react", License: "MIT", Role: "DAG canvas"},
 		{Name: "dbt Core / dbt-duckdb", Module: "dbt-core, dbt-duckdb", License: "Apache-2.0", Role: "model build runtime"},
 		{Name: "dlt", Module: "dlt", License: "Apache-2.0", Role: "EL ingestion runtime"},
-		{Name: "MCP Toolbox", Module: "mcp-toolbox", License: "Apache-2.0", Role: "direct SQL tools"},
+		{Name: "PyMySQL", Module: "PyMySQL", License: "MIT", Role: "MySQL sync driver"},
+		{Name: "pymssql", Module: "pymssql", License: "LGPL-2.1", Role: "SQL Server sync driver"},
+		{Name: "DuckLake extension", Module: "duckdb ducklake/sqlite", License: "MIT", Role: "table catalog and snapshots"},
 	}
 }
 

@@ -75,8 +75,9 @@ func (s *Store) ensureDefaultWorkspace(ctx context.Context) error {
 		return nil
 	}
 	now := model.NowISO()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO workspaces (id, slug, name, description, control_plane, autonomy_policy, asset_folders_json, created_at, updated_at) VALUES (?, ?, ?, ?, 'sqlite', 'review_required', ?, ?, ?)`,
-		"default", "default", "默认工作空间", "Agent Data Studio 本地工作空间", `[]`, now, now)
+	catalogID := NewID("dl")
+	_, err := s.db.ExecContext(ctx, `INSERT INTO workspaces (id, slug, name, description, control_plane, autonomy_policy, asset_folders_json, ducklake_enabled, ducklake_catalog_id, ducklake_last_error, created_at, updated_at) VALUES (?, ?, ?, ?, 'sqlite', 'review_required', ?, 1, ?, '', ?, ?)`,
+		"default", "default", "默认工作空间", "Agent Data Studio 本地工作空间", `[]`, catalogID, now, now)
 	return err
 }
 

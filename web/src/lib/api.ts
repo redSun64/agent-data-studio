@@ -68,8 +68,23 @@ export interface BackendWorkspaceSummary {
   controlPlane: string;
   autonomyPolicy: string;
   assetFolders?: string[];
+  ducklakeEnabled?: boolean;
+  ducklakeCatalogId?: string;
+  ducklakeLastError?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface DuckLakeStatus {
+  enabled: boolean;
+  catalogId: string;
+  catalogPath: string;
+  dataPath: string;
+  blocked: boolean;
+  blockedReason: string;
+  pendingPublications: number;
+  faultInjectionEnabled: boolean;
+  publications: Record<string, unknown>[];
 }
 
 export const api = {
@@ -358,6 +373,15 @@ export const api = {
       method: "DELETE",
     }),
   systemInfo: () => request<Record<string, unknown>>("/system/info"),
+  ducklakeStatus: (ws: string) =>
+    request<DuckLakeStatus>(`/workspaces/${encodeURIComponent(ws)}/ducklake/status`),
+  ducklakeRecover: (ws: string) =>
+    request<DuckLakeStatus>(`/workspaces/${encodeURIComponent(ws)}/ducklake/recover`, { method: "POST" }),
+  ducklakeUnblock: (ws: string, reason = "manual unblock from settings") =>
+    request<DuckLakeStatus>(`/workspaces/${encodeURIComponent(ws)}/ducklake/unblock`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
 };
 
 export function eventsUrl(ws: string, after?: number): string {

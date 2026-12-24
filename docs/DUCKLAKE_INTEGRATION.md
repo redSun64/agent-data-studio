@@ -44,9 +44,9 @@
 
 ## 正式接入实现与复现接口
 
-### 工作空间显式启用
+### 工作空间启用（默认开启）
 
-DuckLake 仍是按工作空间显式启用，默认关闭并保持旧 Parquet 读取路径。可创建工作空间时传入 `ducklakeEnabled: true`，或通过现有接口开启：
+默认工作空间与新建工作空间均默认启用 DuckLake（创建时可显式传入 `ducklakeEnabled: false` 关闭），也可在「工作空间设置」页面直接开关、查看状态与执行恢复，或通过现有接口切换：
 
 ```bash
 curl -sS -X PATCH "$ADS_BASE/api/workspaces/$WS" \

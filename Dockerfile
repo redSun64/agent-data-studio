@@ -27,10 +27,9 @@ RUN CGO_ENABLED=1 go build -trimpath -tags embedweb \
 
 # ---- Runtime (lightweight Debian slim + CA certs + libstdc++ for DuckDB static bindings) ----
 FROM debian:bookworm-slim
-ARG TOOLBOX_VERSION=1.21.0
 COPY requirements-runtime.txt /tmp/requirements-runtime.txt
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 python3 python3-venv curl \
+ && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 python3 python3-venv \
  && rm -rf /var/lib/apt/lists/* \
  && python3 -m venv /opt/ads-venv \
  && /opt/ads-venv/bin/pip install --no-cache-dir --default-timeout=180 --retries=5 -r /tmp/requirements-runtime.txt \
@@ -38,9 +37,6 @@ RUN apt-get update \
  && mkdir -p /opt/ads-duckdb-ext \
  && /opt/ads-venv/bin/python3 -c "import duckdb; c=duckdb.connect(config={'extension_directory':'/opt/ads-duckdb-ext'}); c.execute('INSTALL ducklake'); c.execute('INSTALL sqlite'); c.execute('LOAD ducklake'); c.execute('LOAD sqlite'); c.close()" \
  && chmod -R a+rX /opt/ads-duckdb-ext \
- && curl -fsSL -o /usr/local/bin/toolbox \
-      "https://storage.googleapis.com/mcp-toolbox-for-databases/v${TOOLBOX_VERSION}/linux/amd64/toolbox" \
- && chmod +x /usr/local/bin/toolbox \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin ads \
  && mkdir -p /data \
  && chown -R ads:ads /data /opt/ads-duckdb-ext
@@ -54,8 +50,7 @@ ENV PATH=/opt/ads-venv/bin:$PATH \
     ADS_RUN_HISTORY_LIMIT=500 \
     ADS_DBT_BIN=/opt/ads-venv/bin/dbt \
     ADS_PYTHON_BIN=/opt/ads-venv/bin/python3 \
-    ADS_DUCKDB_EXTENSION_DIR=/opt/ads-duckdb-ext \
-    ADS_TOOLBOX_BIN=/usr/local/bin/toolbox
+    ADS_DUCKDB_EXTENSION_DIR=/opt/ads-duckdb-ext
 VOLUME ["/data"]
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/ads"]

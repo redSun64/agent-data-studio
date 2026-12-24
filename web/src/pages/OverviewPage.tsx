@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   ArrowUpRight,
@@ -9,6 +9,7 @@ import {
   FileUp,
   HardDrive,
   Plus,
+  RefreshCw,
   ScrollText,
   Settings2,
   SquareTerminal,
@@ -35,6 +36,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { DbIcon } from "@/components/db-icon";
 import { StatusDot } from "@/components/studio-bits";
 import { Head, useDesk } from "@/components/workbench";
+import { api, isProduction, type DuckLakeStatus } from "@/lib/api";
 import { statuses } from "@/lib/flows";
 import type {
   Connection,
@@ -239,6 +241,68 @@ export function SettingsPage() {
   const [editing, setEditing] = useState<ExternalEngineConfig | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [duckdbEditing, setDuckdbEditing] = useState<DuckdbStorageConfig | null>(null);
+  const [lakeStatus, setLakeStatus] = useState<DuckLakeStatus | null>(null);
+  const [lakeLoading, setLakeLoading] = useState(false);
+
+  const loadLakeStatus = async () => {
+    if (!isProduction()) return;
+    setLakeLoading(true);
+    try {
+      setLakeStatus(await api.ducklakeStatus(w.id));
+    } catch {
+      // ignore on transient errors
+    } finally {
+      setLakeLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadLakeStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [w.id, w.ducklakeEnabled]);
+
+  const toggleDuckLake = async (enabled: boolean) => {
+    setLakeLoading(true);
+    try {
+      const updated = await api.patchWorkspace(w.id, { ducklakeEnabled: enabled });
+      patch({
+        ducklakeEnabled: Boolean(updated.ducklakeEnabled),
+        ducklakeCatalogId: updated.ducklakeCatalogId || undefined,
+      });
+      setLakeStatus(await api.ducklakeStatus(w.id));
+      toast.success(enabled ? "已启用 DuckLake" : "已关闭 DuckLake");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "切换 DuckLake 失败");
+    } finally {
+      setLakeLoading(false);
+    }
+  };
+
+  const recoverDuckLake = async () => {
+    setLakeLoading(true);
+    try {
+      const st = await api.ducklakeRecover(w.id);
+      setLakeStatus(st);
+      toast.success("DuckLake 待确认发布恢复完成");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "恢复失败");
+    } finally {
+      setLakeLoading(false);
+    }
+  };
+
+  const unblockDuckLake = async () => {
+    setLakeLoading(true);
+    try {
+      const st = await api.ducklakeUnblock(w.id);
+      setLakeStatus(st);
+      toast.success("已解除 DuckLake catalog 阻断");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "解除阻断失败");
+    } finally {
+      setLakeLoading(false);
+    }
+  };
 
   const saveDuckdbConfig = () => {
     if (!duckdbEditing) return;
@@ -492,6 +556,79 @@ export function SettingsPage() {
           </div>
         </div>
       </section>
+
+      {/* DuckLake Catalog (production) */}
+      {isProduction() && (
+        <section className="rounded-xl border bg-card">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[14px] font-semibold">DuckLake 事务表格式（默认启用）</h2>
+                <Badge
+                  variant="outline"
+                  className={
+                    lakeStatus?.enabled ?? w.ducklakeEnabled
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : ""
+                  }
+                >
+                  {lakeStatus?.enabled ?? w.ducklakeEnabled ? "已启用" : "未启用"}
+                </Badge>
+                {lakeStatus?.blocked && (
+                  <Badge variant="destructive">已阻断</Badge>
+                )}
+              </div>
+              <p className="text-[12px] text-muted-foreground">
+                基于 SQLite catalog + 本地 Parquet，提供原始表与模型原子发布、快照回读与中断恢复。
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void loadLakeStatus()}>
+                <RefreshCw className={lakeLoading ? "animate-spin" : ""} />
+                刷新
+              </Button>
+              <Switch
+                checked={Boolean(lakeStatus?.enabled ?? w.ducklakeEnabled)}
+                disabled={lakeLoading}
+                onCheckedChange={(v) => void toggleDuckLake(v)}
+                aria-label="启用 DuckLake"
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+            <div className="min-w-0 flex-1 space-y-1 text-[12px] text-muted-foreground tabular-nums">
+              <div>
+                Catalog ID：
+                <span className="font-mono text-foreground/85">
+                  {lakeStatus?.catalogId || w.ducklakeCatalogId || "将在首次启用时生成"}
+                </span>
+                {" · 待确认发布 "}
+                <span className="text-foreground/85">{lakeStatus?.pendingPublications ?? 0}</span>
+              </div>
+              {lakeStatus?.catalogPath && (
+                <div className="truncate">
+                  Catalog 路径：<span className="font-mono text-foreground/80">{lakeStatus.catalogPath}</span>
+                </div>
+              )}
+              {lakeStatus?.blocked && lakeStatus.blockedReason && (
+                <div className="text-destructive">阻断原因：{lakeStatus.blockedReason}</div>
+              )}
+            </div>
+            {(lakeStatus?.enabled ?? w.ducklakeEnabled) && (
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void recoverDuckLake()}>
+                  恢复待确认发布
+                </Button>
+                {lakeStatus?.blocked && (
+                  <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void unblockDuckLake()}>
+                    解除阻断
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* External Storage Media (selectable as destination when enabled) */}
       <section className="rounded-xl border bg-card">

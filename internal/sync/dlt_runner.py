@@ -20,11 +20,13 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+SOURCE_IDENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_$-]*$")
 
 
-def safe_ident(value: str, label: str) -> str:
+def safe_ident(value: str, label: str, *, allow_hyphen: bool = False) -> str:
     value = str(value or "").strip()
-    if not value or not IDENT_RE.match(value):
+    pattern = SOURCE_IDENT_RE if allow_hyphen else IDENT_RE
+    if not value or len(value) > 128 or not pattern.match(value):
         raise ValueError(f"{label} 不是合法标识符: {value!r}")
     return value
 
@@ -162,8 +164,8 @@ def main() -> int:
         "mysql": cfg.get("database") or "",
         "sqlserver": "dbo",
     }.get(family, "public")
-    schema = safe_ident(cfg.get("source_schema") or default_schema, "source_schema")
-    table = safe_ident(cfg.get("source_table"), "source_table")
+    schema = safe_ident(cfg.get("source_schema") or default_schema, "source_schema", allow_hyphen=True)
+    table = safe_ident(cfg.get("source_table"), "source_table", allow_hyphen=True)
     pk = safe_ident(cfg.get("primary_key"), "primary_key")
     cursor = str(cfg.get("cursor_field") or "").strip()
     if cursor:

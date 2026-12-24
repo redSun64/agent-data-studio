@@ -166,7 +166,7 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		return RunOutcome{}, err
 	}
 	if ws.DuckLakeEnabled && job.StorageMode != "local" {
-		return RunOutcome{}, fmt.Errorf("启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，不支持 S3 存储")
+		return RunOutcome{}, fmt.Errorf("DuckLake 当前仅支持本地 Parquet 存储，请切换为本地 Parquet 或先关闭 DuckLake")
 	}
 	conn, err := r.Store.GetConnection(ctx, wsID, job.ConnectionID)
 	if err != nil {

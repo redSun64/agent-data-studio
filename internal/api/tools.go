@@ -197,7 +197,7 @@ func (s *Server) executeToolConfig(ctx context.Context, wsID string, pins []mode
 		if err != nil {
 			return toolExecResult{}, err
 		}
-		res, err := direct.ExecuteToolbox(ctx, conn, password, cfg.Name, cfg.Content, cfg.Params, input, s.cfg.DataDir)
+		res, err := direct.ExecuteDirectTool(ctx, conn, password, cfg.Name, cfg.Content, cfg.Params, input, s.cfg.DataDir)
 		if err != nil {
 			return toolExecResult{}, err
 		}

@@ -28,6 +28,26 @@ func validSQLIdent(s string) bool {
 	return true
 }
 
+// validSourceIdent allows hyphens and '$' in external source schema/database
+// and table names (e.g. MySQL databases like "geek-special-job"). All SQL
+// construction quotes identifiers using the dialect's quote character.
+func validSourceIdent(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i, r := range s {
+		isAlnumOrUnderscore := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+		if i == 0 {
+			if !isAlnumOrUnderscore {
+				return false
+			}
+		} else if !(isAlnumOrUnderscore || r == '-' || r == '$') {
+			return false
+		}
+	}
+	return true
+}
+
 func applySyncSchemaDefault(j *model.SyncJob, conn model.Connection) {
 	family := model.FamilyOfConnection(conn)
 	def := model.DefaultSchemaFor(conn)
@@ -49,14 +69,14 @@ func validateSyncJob(j model.SyncJob, conn model.Connection) error {
 	if strings.TrimSpace(j.Name) == "" || len(j.Name) > 96 {
 		return errors.New("请填写同步任务名称（不超过 96 个字符）")
 	}
-	if !validSQLIdent(j.SourceTable) {
+	if !validSourceIdent(j.SourceTable) {
 		return errors.New("源表名必须是合法标识符")
 	}
-	if !validSQLIdent(j.SourceSchema) {
+	if !validSourceIdent(j.SourceSchema) {
 		if model.FamilyOfConnection(conn) == model.FamilyMySQL {
-			return errors.New("MySQL 同步任务的源 Schema 即源数据库名，必须填写合法标识符")
+			return errors.New("MySQL 同步任务的源 Schema 即源数据库名，仅支持字母、数字、下划线、短横线与 $")
 		}
-		return errors.New("源 Schema 必须是合法标识符")
+		return errors.New("源 Schema 仅支持字母、数字、下划线、短横线与 $")
 	}
 	if !validSQLIdent(j.TargetTable) {
 		return errors.New("目标表名必须是合法标识符")
@@ -163,7 +183,7 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ws.DuckLakeEnabled && j.StorageMode != "local" {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，S3 同步未覆盖")
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "DuckLake 当前仅支持本地 Parquet 存储，请切换为本地 Parquet 或先关闭 DuckLake")
 		return
 	}
 	saved, err := s.store.CreateSyncJob(r.Context(), j)
@@ -268,7 +288,7 @@ func (s *Server) handleUpdateSyncJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ws.DuckLakeEnabled && j.StorageMode != "local" {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，S3 同步未覆盖")
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "DuckLake 当前仅支持本地 Parquet 存储，请切换为本地 Parquet 或先关闭 DuckLake")
 		return
 	}
 	j.Status, j.LastRunAt, j.LastError = existing.Status, existing.LastRunAt, existing.LastError

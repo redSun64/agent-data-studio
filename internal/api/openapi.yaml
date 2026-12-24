@@ -40,6 +40,7 @@ paths:
                 slug: { type: string }
                 name: { type: string }
                 description: { type: string }
+                ducklakeEnabled: { type: boolean, default: true }
       responses:
         "201": { description: Created }
   /api/workspaces/{ws}:

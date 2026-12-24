@@ -1,26 +1,26 @@
 # 技术栈与复用决策
 
-本文定义后端实现基线。[三期开发与验收方案](DEVELOPMENT.md) 规定交付顺序。当前只有 Web 原型，选型已定，兼容性和资源成本待实测。依赖以 go.mod、uv.lock 和镜像摘要锁定，组件变更同步记录原因、许可与验证结果。
+本文定义后端实现基线与当前实际落地状态。[三期开发与验收方案](DEVELOPMENT.md) 规定交付顺序。依赖以 `go.mod`、`requirements-runtime.txt`、`web/pnpm-lock.yaml` 和镜像摘要锁定，组件变更同步记录原因、许可与验证结果。
 
 ## 交付方式
 
-Go 模块化单体内嵌 Web。标准容器随附锁版的 Python 环境，Go 按任务启动 dlt 和 dbt CLI，无常驻 Python API 服务。Toolbox 由 Go 管理生命周期，默认无需外置数据库、对象存储、消息队列、调度集群或 BI。用户只配置工作空间和数据连接。
+Go 模块化单体内嵌 Web。标准容器随附锁版的 Python 环境，Go 按任务启动 dlt、dbt 与 DuckLake 执行器，无常驻 Python API 服务。外部数据库直连查询与直连工具统一走 Go 原生驱动（不再打包或拉起 MCP Toolbox 子进程）。默认无需外置数据库、对象存储、消息队列、调度集群或 BI。用户只配置工作空间和数据连接。
 
 | 层 | 默认选择 | 可选扩展与启用条件 | 状态 |
 | --- | --- | --- | --- |
 | 界面 | React 19、TypeScript、Vite 7、Tailwind v4、shadcn/ui、Radix、Lucide | Geist、MiSans VF、JetBrains Mono 本地打包 | 已使用 |
 | 开发与运维 | Monaco、React Flow、TanStack Table、Recharts、YAML | 画布只管理节点和连线，运行语义归后端 | 已使用 |
-| 样本执行 | Papa Parse、read-excel-file、sql.js Worker、localStorage | 保留为演示环境，正式导入和查询由服务端负责 | 已使用 |
-| 服务与协议 | Go、chi、embed、OpenAPI 3、SSE、slog | 前端通过 TanStack Query 管理服务端数据 | 已定待实现 |
-| 控制面 | SQLite、sqlc、goose | 多实例切 PostgreSQL | 已定待实现 |
-| 分析面 | duckdb-go、DuckDB、Parquet、本地目录 | RustFS/S3 同一资产接口 | 已定待实现 |
-| DuckLake 可选存储 | 独立 SQLite catalog + 本地 Parquet | [正式接入方案](DUCKLAKE_INTEGRATION.md) | 独立样例已验收，正式接入待开发 |
-| 数据集成 | DuckDB 文件读取、Excelize、dlt 数据库与 API 抽取 | Airbyte 只通过落地数据互通 | 已定待实现 |
-| CDC | Go 微批、持久日志、DuckDB MERGE、分区快照 | 后续原生采集与 ClickHouse / PostgreSQL Sink | [一期压测](CDC.md)待执行 |
-| 转换与测试 | 临时 SQL 用 DuckDB，模型用 dbt Core + dbt-duckdb 和 dbt Tests | uv 锁定 Python 环境 | 已定待实现 |
-| 调度执行 | robfig/cron + go-workflows | Dagster 外部适配 | 已定待实现 |
-| 数据服务 | MCP Toolbox 参数工具、官方 MCP Go SDK、MCP Apps SDK | 本地资产由 Go 查询服务持有连接 | 已定待实现 |
-| BI | 表格、Recharts 和 MCP Apps | 外接已有 BI | 非默认 |
+| 样本执行 | Papa Parse、read-excel-file、sql.js Worker、localStorage | 仅无后端原型演示模式 | 已使用 |
+| 服务与协议 | Go、chi、embed、OpenAPI 3.1、SSE、slog | 前端通过 REST + SSE 同步 | 已落地（一期） |
+| 控制面 | SQLite（`modernc.org/sqlite`）、goose（0001–0004） | 多实例切 PostgreSQL（待做） | 已落地（一期–四期迁移） |
+| 分析面 | go-duckdb/v2、DuckDB、Parquet、本地目录 | RustFS/S3 同一资产接口 | 已落地（一期–二期） |
+| DuckLake 表格式 | 独立 SQLite catalog + 本地 Parquet | [正式接入方案](DUCKLAKE_INTEGRATION.md) | 默认启用（支持设置页切换/恢复） |
+| 数据集成 | DuckDB 文件读取、Excelize、dlt（PG/MySQL/SQL Server） | Airbyte 只通过落地数据互通 | 已落地（二期 + 多数据源） |
+| CDC | Go 微批、持久日志、DuckDB MERGE、分区快照 | 后续原生采集与 ClickHouse / PostgreSQL Sink | 一期压测已验收（`cmd/cdcbench`） |
+| 转换与测试 | 临时 SQL 用 DuckDB，模型用 dbt Core + dbt-duckdb 和 dbt Tests | 锁定 Python venv | 已落地（二期） |
+| 调度执行 | robfig/cron/v3 + go-workflows（SQLite backend） | Dagster 外部适配（待做） | 已落地（三期） |
+| 数据服务 | Go 原生直连驱动（pgx/mysql/mssqldb）、官方 MCP Go SDK | Control MCP + 业务 Endpoint 隔离 | 已落地（一期–三期 + 多数据源） |
+| BI | 表格、Recharts 和 MCP Apps | 外接已有 BI | 基础已落地 |
 
 ## 最短运行路径
 
