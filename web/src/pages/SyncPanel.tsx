@@ -378,6 +378,7 @@ export function SyncPanel() {
 
   const [search, setSearch] = useState("");
   const [modeFilter, setModeFilter] = useState("all");
+  const [onlyFailed, setOnlyFailed] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string>(() =>
     state.focus?.startsWith("sync/") && jobs.some((j) => j.id === state.focus?.slice(5))
       ? state.focus.slice(5)
@@ -525,6 +526,7 @@ export function SyncPanel() {
     const q = search.trim().toLowerCase();
     return jobs.filter((j) => {
       if (modeFilter !== "all" && j.mode !== modeFilter) return false;
+      if (onlyFailed && !(j.failedBatchCount || j.status === "failed")) return false;
       if (!q) return true;
       return (
         j.name.toLowerCase().includes(q) ||
@@ -533,7 +535,7 @@ export function SyncPanel() {
         j.targetTable.toLowerCase().includes(q)
       );
     });
-  }, [jobs, search, modeFilter]);
+  }, [jobs, search, modeFilter, onlyFailed]);
 
   const visibleBatches = useMemo(
     () => batches.filter((b) => batchStatusFilter === "all" || b.status === batchStatusFilter),
@@ -902,8 +904,17 @@ export function SyncPanel() {
               <div className="text-[12px] text-muted-foreground">最近最大耗时</div>
               <div className="mt-0.5 text-[15px] font-semibold tabular-nums">{formatDuration(maxDurationMs)}</div>
             </div>
-            <div className="px-4 py-3">
-              <div className="text-[12px] text-muted-foreground">异常 / 阻塞批次</div>
+            <button
+              type="button"
+              onClick={() => setOnlyFailed((v) => !v)}
+              className={`px-4 py-3 text-left transition-colors hover:bg-muted/30 ${
+                onlyFailed ? "bg-amber-500/10" : ""
+              }`}
+              title="点击仅看含失败或异常批次的任务（按批次粒度重试恢复）"
+            >
+              <div className="text-[12px] text-muted-foreground">
+                异常 / 阻塞批次{onlyFailed ? "（筛选中）" : ""}
+              </div>
               <div
                 className={`mt-0.5 text-[15px] font-semibold tabular-nums ${
                   totalFailedBatches > 0 ? "text-amber-600 dark:text-amber-400" : ""
@@ -911,7 +922,7 @@ export function SyncPanel() {
               >
                 {totalFailedBatches}
               </div>
-            </div>
+            </button>
           </div>
 
           {/* Unified Filter & Table Shell */}

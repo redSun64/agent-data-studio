@@ -708,10 +708,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
         title="资产与 SQL"
         description={production ? "统一目录管理工作空间资产；真实 DuckDB / 外部直连只读查询，dbt-duckdb 模型构建、测试与发布。" : "统一目录管理工作空间表资产（默认 DuckDB），同时支持表预览、血缘查看与 SQL 建模。"}
       >
-        {production && allAssets.length > 0 && (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void createExampleModels()}>
+        {production && allAssets.length > 0 && tab === "sql" && !model && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void createExampleModels()} title="向当前工作空间创建 stg_orders 与 mart_store_sales 示例模型">
             <Sparkles />
-            示例模型（清洗+门店汇总）
+            创建示例模型
           </Button>
         )}
         <Button size="sm" variant="outline" onClick={() => setNewFolderOpen(true)}>
@@ -724,7 +724,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
         </Button>
         <Button
           size="sm"
-          variant="outline"
+          variant={tab === "sql" ? "outline" : "default"}
           onClick={() => loadSql("SELECT 1 AS value", conn, "dm_result")}
         >
           <Plus />
@@ -1409,11 +1409,26 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
           {tab === "table" && activeAsset && (
             <div key={activeAsset.id} className="min-w-0 flex-1 space-y-4 overflow-y-auto p-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="flex items-center gap-2 font-mono text-[16px] font-semibold">
-                    <Table2 className="h-4 w-4 text-teal-600" />
-                    {activeAsset.schema}.{activeAsset.name}
-                  </h2>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h2 className="flex min-w-0 items-center gap-2 font-mono text-[16px] font-semibold">
+                      <Table2 className="h-4 w-4 shrink-0 text-teal-600" />
+                      <span className="truncate" title={`${activeAsset.schema}.${activeAsset.name}`}>
+                        {activeAsset.schema}.{activeAsset.name}
+                      </span>
+                    </h2>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-6 px-1.5 text-[11px] text-muted-foreground"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(`${activeAsset.schema}.${activeAsset.name}`);
+                        toast.success("已复制完整表名");
+                      }}
+                    >
+                      复制表名
+                    </Button>
+                  </div>
                   <p className="mt-0.5 text-[12px] text-muted-foreground tabular-nums">
                     {ORIGIN_LABEL[activeAsset.origin]} ·{" "}
                     {w.connections.find((k) => k.id === activeAsset.connectionId)?.name ??

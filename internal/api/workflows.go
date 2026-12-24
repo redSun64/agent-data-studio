@@ -441,11 +441,37 @@ func (s *Server) enrichRuns(ctx context.Context, wsID string, runs []model.Run) 
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	ws := workspaceFrom(r)
-	runs, err := s.store.ListRuns(r.Context(), ws.ID, 200)
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	filter := store.RunFilter{
+		Status:     strings.TrimSpace(q.Get("status")),
+		TargetType: strings.TrimSpace(q.Get("targetType")),
+		Query:      strings.TrimSpace(q.Get("q")),
+		Limit:      limit,
+		Offset:     offset,
+	}
+	runs, total, err := s.store.ListRunsFiltered(r.Context(), ws.ID, filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"runs": s.enrichRuns(r.Context(), ws.ID, runs)})
+	enriched := s.enrichRuns(r.Context(), ws.ID, runs)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"runs":    enriched,
+		"total":   total,
+		"limit":   limit,
+		"offset":  offset,
+		"hasMore": offset+len(enriched) < total,
+	})
 }
 

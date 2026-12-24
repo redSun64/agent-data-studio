@@ -87,24 +87,66 @@ func (s *Store) GetRun(ctx context.Context, wsID, runID string) (model.Run, erro
 	return r, err
 }
 
+type RunFilter struct {
+	Status     string
+	TargetType string
+	Query      string
+	Limit      int
+	Offset     int
+}
+
 func (s *Store) ListRuns(ctx context.Context, wsID string, limit int) ([]model.Run, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
+	runs, _, err := s.ListRunsFiltered(ctx, wsID, RunFilter{Limit: limit})
+	return runs, err
+}
+
+func (s *Store) ListRunsFiltered(ctx context.Context, wsID string, f RunFilter) ([]model.Run, int, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+runCols+` FROM runs WHERE workspace_id = ? ORDER BY started_at DESC, id DESC LIMIT ?`, wsID, limit)
+	if limit > 200 {
+		limit = 200
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	where := []string{"workspace_id = ?"}
+	args := []any{wsID}
+	if st := strings.TrimSpace(f.Status); st != "" && st != "all" {
+		where = append(where, "status = ?")
+		args = append(args, st)
+	}
+	if tt := strings.TrimSpace(f.TargetType); tt != "" && tt != "all" {
+		where = append(where, "target_type = ?")
+		args = append(args, tt)
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := "%" + strings.ToLower(q) + "%"
+		where = append(where, "(LOWER(target_name) LIKE ? OR LOWER(id) LIKE ? OR LOWER(biz_date) LIKE ?)")
+		args = append(args, like, like, like)
+	}
+	whereSQL := strings.Join(where, " AND ")
+	var total int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM runs WHERE `+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	pageArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+runCols+` FROM runs WHERE `+whereSQL+` ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []model.Run{}
 	for rows.Next() {
 		r, err := scanRun(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 func (s *Store) AddAudit(ctx context.Context, e model.AuditEvent) (model.AuditEvent, error) {

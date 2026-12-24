@@ -18,7 +18,10 @@ import {
   todayInTimezone,
 } from "@/lib/schedule";
 import { api } from "@/lib/api";
+import { mapRunInstance } from "@/lib/store";
 import type { Flow, RunInstance } from "@/types/studio";
+
+const PAGE_SIZE = 50;
 
 export function OpsPage() {
   const { w, dispatch, state, patch, go, production, refreshWorkspace } = useDesk(),
@@ -29,18 +32,106 @@ export function OpsPage() {
     [filter, show] = useState("all"),
     [busy, wait] = useState(false),
     [savingIds, setSavingIds] = useState<Record<string, boolean>>({}),
-    [date, pick] = useState(() => todayInTimezone());
+    [date, pick] = useState(() => todayInTimezone()),
+    [serverRuns, setServerRuns] = useState<RunInstance[] | null>(null),
+    [serverTotal, setServerTotal] = useState(0),
+    [hasMore, setHasMore] = useState(false),
+    [loadingMore, setLoadingMore] = useState(false),
+    [deepRun, setDeepRun] = useState<RunInstance | null>(null),
+    [deepNotFound, setDeepNotFound] = useState(false);
 
   useEffect(() => {
-    if (state.focus) set(state.focus);
+    if (state.focus) {
+      set(state.focus);
+      setDeepNotFound(false);
+    }
   }, [state.focus]);
 
-  const allRuns = w.runInstances;
-  const runs = allRuns.filter((r) => filter === "all" || r.status === filter);
+  // Server-side filtered & paginated run history in production (avoids clipping >100 runs).
+  useEffect(() => {
+    if (!production || state.activePage !== "runs") return;
+    let cancelled = false;
+    void api
+      .listRuns(w.id, { status: filter, limit: PAGE_SIZE, offset: 0 })
+      .then((res) => {
+        if (cancelled) return;
+        setServerRuns((res.runs || []).map((x) => mapRunInstance(x)));
+        setServerTotal(Number(res.total || 0));
+        setHasMore(Boolean(res.hasMore));
+      })
+      .catch(() => {
+        if (!cancelled) setServerRuns(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [production, state.activePage, w.id, filter, w.runInstances.length]);
+
+  const loadMoreRuns = async () => {
+    if (!production || loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const offset = serverRuns?.length ?? 0;
+      const res = await api.listRuns(w.id, { status: filter, limit: PAGE_SIZE, offset });
+      const next = (res.runs || []).map((x) => mapRunInstance(x));
+      setServerRuns((prev) => {
+        const seen = new Set((prev || []).map((x) => x.id));
+        return [...(prev || []), ...next.filter((x) => !seen.has(x.id))];
+      });
+      setServerTotal(Number(res.total || 0));
+      setHasMore(Boolean(res.hasMore));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const baseRuns = production && serverRuns !== null ? serverRuns : w.runInstances;
+  const runs = production && serverRuns !== null ? serverRuns : baseRuns.filter((r) => filter === "all" || r.status === filter);
+
+  // If a deep-linked run ID is outside the loaded page, fetch it directly before showing not-found.
+  useEffect(() => {
+    if (!production || state.activePage !== "runs" || !current) {
+      setDeepRun(null);
+      setDeepNotFound(false);
+      return;
+    }
+    if (runs.some((x) => x.id === current) || w.runInstances.some((x) => x.id === current)) {
+      setDeepRun(null);
+      setDeepNotFound(false);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getRun(w.id, current)
+      .then((res) => {
+        if (cancelled) return;
+        setDeepRun(mapRunInstance(res.run));
+        setDeepNotFound(false);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDeepRun(null);
+          setDeepNotFound(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [production, state.activePage, w.id, current, runs, w.runInstances]);
+
+  const allRunsCount = production && serverRuns !== null && filter === "all" ? serverTotal : w.runInstances.length;
   const missingTarget = Boolean(
-    current && !allRuns.some((x) => x.id === current),
+    current &&
+      !runs.some((x) => x.id === current) &&
+      !w.runInstances.some((x) => x.id === current) &&
+      !deepRun &&
+      (!production || deepNotFound),
   );
-  const r = current ? runs.find((x) => x.id === current) ?? (missingTarget ? undefined : runs[0]) : runs[0];
+  const r = current
+    ? runs.find((x) => x.id === current) ?? deepRun ?? (missingTarget ? undefined : runs[0])
+    : runs[0];
 
   async function updateFlowProd(f: Flow, changes: Partial<Flow>) {
     if (savingIds[f.id]) return;
@@ -333,7 +424,7 @@ export function OpsPage() {
         </div>
       </Head>
 
-      {allRuns.length === 0 ? (
+      {allRunsCount === 0 && !missingTarget && filter === "all" ? (
         <div className="flex min-h-[220px] flex-col items-center justify-center rounded-xl border bg-card px-6 py-10 text-center">
           <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
             <Workflow className="h-5 w-5" />
@@ -398,6 +489,18 @@ export function OpsPage() {
                 </div>
               </button>
             ))}
+            {production && serverRuns !== null && serverTotal > 0 && (
+              <div className="space-y-1.5 border-t pt-2 text-center">
+                <div className="text-[11px] text-muted-foreground tabular-nums">
+                  已加载 {runs.length} / {serverTotal}
+                </div>
+                {hasMore && (
+                  <Button size="xs" variant="outline" className="w-full" disabled={loadingMore} onClick={() => void loadMoreRuns()}>
+                    {loadingMore ? "加载中…" : "加载更多"}
+                  </Button>
+                )}
+              </div>
+            )}
           </aside>
           {r && (
             <article className="space-y-4">

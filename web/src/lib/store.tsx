@@ -1221,6 +1221,61 @@ const VALID_RUN_STATUS = new Set(["queued", "running", "success", "failed", "can
 const VALID_RUN_TARGET = new Set(["pipeline", "sql_model", "workflow", "import", "tool", "release", "unknown"]);
 const VALID_RUN_TRIGGER = new Set(["schedule", "manual", "backfill", "agent", "unknown"]);
 
+function mapFlowRecord(raw: any) {
+  const steps = (Array.isArray(raw?.steps) ? raw.steps : []).map((s: any) => ({
+    ...s,
+    id: String(s.id || ""),
+    kind: s.kind || "query",
+    ref: String(s.ref || ""),
+    label: String(s.label || s.id || ""),
+    parents: Array.isArray(s.parents) ? s.parents : [],
+    x: Number(s.x || 0),
+    y: Number(s.y || 0),
+  }));
+  const cron = String(raw?.cron || "");
+  const time = String(raw?.time || "03:00");
+  return {
+    ...raw,
+    id: String(raw?.id || ""),
+    name: String(raw?.name || "未命名工作流"),
+    steps,
+    time,
+    cron,
+    timezone: raw?.timezone || "Asia/Shanghai",
+    enabled: Boolean(raw?.enabled),
+    status: raw?.status || (raw?.enabled ? "published" : "draft"),
+    revision: Number(raw?.revision || 1),
+    createdAt: raw?.createdAt || "",
+    updatedAt: raw?.updatedAt || "",
+    lastRunAt: raw?.lastRunAt || "",
+  };
+}
+
+export function mapRunInstance(raw: Record<string, unknown>): RunInstance {
+  const run = raw as Record<string, any>;
+  return {
+    ...run,
+    id: String(run.id || ""),
+    targetId: String(run.targetId || ""),
+    targetName: String(run.targetName || ""),
+    targetType: (VALID_RUN_TARGET.has(String(run.targetType || "")) ? run.targetType : "unknown") as RunInstance["targetType"],
+    trigger: (VALID_RUN_TRIGGER.has(String(run.trigger || "")) ? run.trigger : "unknown") as RunInstance["trigger"],
+    bizDate: run.bizDate || "",
+    status: (VALID_RUN_STATUS.has(String(run.status || "")) ? run.status : "unknown") as RunInstance["status"],
+    startedAt: run.startedAt || "",
+    durationMs: Number(run.durationMs || 0),
+    rowsRead: Number(run.rowsRead || 0),
+    rowsWritten: Number(run.rowsWritten || 0),
+    dlqCount: Number(run.dlqCount || 0),
+    logExcerpt: run.logExcerpt || "",
+    error: run.error || "",
+    flow: run.flow ? mapFlowRecord(run.flow) : undefined,
+    results: Array.isArray(run.results)
+      ? run.results.map((x: any) => ({ id: String(x.id || ""), status: x.status || "waiting", detail: String(x.detail || ""), ms: Number(x.ms || 0) }))
+      : undefined,
+  };
+}
+
 function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
   const r = raw as Record<string, any>;
   const fallbackConn = {
@@ -1287,53 +1342,8 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
     avgLatencyMs: Number(ep.avgLatencyMs || 0),
     publishedVersion: ep.publishedVersion || "未发布",
   }));
-  const mapFlow = (raw: any) => {
-    const steps = (Array.isArray(raw?.steps) ? raw.steps : []).map((s: any) => ({
-      ...s,
-      id: String(s.id || ""),
-      kind: s.kind || "query",
-      ref: String(s.ref || ""),
-      label: String(s.label || s.id || ""),
-      parents: Array.isArray(s.parents) ? s.parents : [],
-      x: Number(s.x || 0),
-      y: Number(s.y || 0),
-    }));
-    const cron = String(raw?.cron || "");
-    const time = String(raw?.time || "03:00");
-    return {
-      ...raw,
-      id: String(raw?.id || ""),
-      name: String(raw?.name || "未命名工作流"),
-      steps,
-      time,
-      cron,
-      timezone: raw?.timezone || "Asia/Shanghai",
-      enabled: Boolean(raw?.enabled),
-      status: raw?.status || (raw?.enabled ? "published" : "draft"),
-      revision: Number(raw?.revision || 1),
-      createdAt: raw?.createdAt || "",
-      updatedAt: raw?.updatedAt || "",
-      lastRunAt: raw?.lastRunAt || "",
-    };
-  };
-  const runInstances = (Array.isArray(r.runInstances) ? r.runInstances : []).map((run: any) => ({
-    ...run,
-    targetType: VALID_RUN_TARGET.has(String(run.targetType || "")) ? run.targetType : "unknown",
-    trigger: VALID_RUN_TRIGGER.has(String(run.trigger || "")) ? run.trigger : "unknown",
-    bizDate: run.bizDate || "",
-    status: VALID_RUN_STATUS.has(String(run.status || "")) ? run.status : "unknown",
-    startedAt: run.startedAt || "",
-    durationMs: Number(run.durationMs || 0),
-    rowsRead: Number(run.rowsRead || 0),
-    rowsWritten: Number(run.rowsWritten || 0),
-    dlqCount: Number(run.dlqCount || 0),
-    logExcerpt: run.logExcerpt || "",
-    error: run.error || "",
-    flow: run.flow ? mapFlow(run.flow) : undefined,
-    results: Array.isArray(run.results)
-      ? run.results.map((x: any) => ({ id: String(x.id || ""), status: x.status || "waiting", detail: String(x.detail || ""), ms: Number(x.ms || 0) }))
-      : undefined,
-  }));
+  const mapFlow = mapFlowRecord;
+  const runInstances = (Array.isArray(r.runInstances) ? r.runInstances : []).map((run: any) => mapRunInstance(run));
   const flows = (Array.isArray(r.flows) ? r.flows : []).map(mapFlow);
   const changeRequests = (Array.isArray(r.changeRequests) ? r.changeRequests : []).map((cr: any) => ({
     ...cr,

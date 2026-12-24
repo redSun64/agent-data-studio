@@ -93,15 +93,29 @@ export function Grid({ columns, rows }: { columns: DataAsset["columns"]; rows: D
           <TableBody>
             {rows.slice(0, 100).map((r, i) => (
               <TableRow key={i}>
-                {columns.map((c) => (
-                  <TableCell key={c.name} className="max-w-64 truncate whitespace-nowrap tabular-nums">
-                    {r[c.name] == null ? (
-                      <span className="text-muted-foreground italic">NULL</span>
-                    ) : (
-                      String(r[c.name])
-                    )}
-                  </TableCell>
-                ))}
+                {columns.map((c) => {
+                  const raw = r[c.name];
+                  const text =
+                    raw == null
+                      ? ""
+                      : typeof raw === "object"
+                        ? JSON.stringify(raw)
+                        : String(raw);
+                  const display = text.length > 120 ? `${text.slice(0, 120)}…` : text;
+                  return (
+                    <TableCell
+                      key={c.name}
+                      className="max-w-64 truncate whitespace-nowrap tabular-nums"
+                      title={text || undefined}
+                    >
+                      {raw == null ? (
+                        <span className="text-muted-foreground italic">NULL</span>
+                      ) : (
+                        display
+                      )}
+                    </TableCell>
+                  );
+                })}
               </TableRow>
             ))}
           </TableBody>

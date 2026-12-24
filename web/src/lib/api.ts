@@ -337,6 +337,25 @@ export const api = {
       `/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/run`,
       { method: "POST", body: JSON.stringify(req) },
     ),
+  listRuns: (
+    ws: string,
+    params: { status?: string; targetType?: string; q?: string; limit?: number; offset?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.status && params.status !== "all") qs.set("status", params.status);
+    if (params.targetType && params.targetType !== "all") qs.set("targetType", params.targetType);
+    if (params.q?.trim()) qs.set("q", params.q.trim());
+    if (params.limit) qs.set("limit", String(params.limit));
+    if (params.offset) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{
+      runs: Record<string, unknown>[];
+      total: number;
+      limit: number;
+      offset: number;
+      hasMore: boolean;
+    }>(`/workspaces/${encodeURIComponent(ws)}/runs${suffix}`);
+  },
   getRun: (ws: string, runId: string) =>
     request<{ run: Record<string, unknown>; steps: Record<string, unknown>[] }>(
       `/workspaces/${encodeURIComponent(ws)}/runs/${encodeURIComponent(runId)}`,
