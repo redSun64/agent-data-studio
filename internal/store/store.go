@@ -60,7 +60,34 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.ensureAllWorkspacesDuckLake(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+func (s *Store) ensureAllWorkspacesDuckLake(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM workspaces WHERE ducklake_enabled = 0 OR ducklake_catalog_id = ''`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		cid := NewID("dl")
+		_, err := s.db.ExecContext(ctx, `UPDATE workspaces SET ducklake_enabled = 1, ducklake_catalog_id = CASE WHEN ducklake_catalog_id = '' THEN ? ELSE ducklake_catalog_id END, updated_at = ? WHERE id = ?`, cid, model.NowISO(), id)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }

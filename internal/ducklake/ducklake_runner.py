@@ -331,6 +331,8 @@ def publish_entry(con, entry: dict, replace_mode: str, primary_key: str) -> None
         if not primary_key:
             raise RuntimeError(f"增量发布表 {table} 缺少主键")
         con.execute(f"DELETE FROM {qt} WHERE {pk} IN (SELECT {pk} FROM {pq})")
+    elif replace_mode == "append":
+        pass
     else:
         con.execute(f"DELETE FROM {qt}")
     con.execute(
@@ -441,7 +443,8 @@ def do_publish(cfg: dict) -> dict:
         try:
             con.execute(LEDGER_DDL)
             for e in entries:
-                mode = "incremental" if e.get("replace_mode") == "incremental" else "replace"
+                raw_mode = e.get("replace_mode") or "replace"
+                mode = raw_mode if raw_mode in ("incremental", "append") else "replace"
                 pk = e.get("primary_key") or cfg.get("primary_key") or ""
                 publish_entry(con, e, mode, pk)
                 insert_ledger_row(con, e, e["entry_key"], publication_id)

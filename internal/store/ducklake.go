@@ -383,6 +383,48 @@ func scanPublicationTx(ctx context.Context, tx *sql.Tx, id string) (model.DuckLa
 	return p, err
 }
 
+// ConfirmImportPublication atomically registers an imported file asset version,
+// switches its pointer and confirms the publication ledger record.
+func (s *Store) ConfirmImportPublication(ctx context.Context, pub model.DuckLakePublication, snapshotID int64) error {
+	if len(pub.Entries) != 1 {
+		return ErrConflict
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := model.NowISO()
+	entriesJSON, publishedJSON := publicationJSON(pub)
+	res, err := tx.ExecContext(ctx, `UPDATE ducklake_publications SET status='confirmed', snapshot_id=?, entries_json=?, published_version_ids_json=?, error='', confirmed_at=?, updated_at=?
+		WHERE id=? AND workspace_id=? AND status='pending'`,
+		snapshotID, entriesJSON, publishedJSON, now, now, pub.ID, pub.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		existing, gerr := scanPublicationTx(ctx, tx, pub.ID)
+		if gerr != nil {
+			return gerr
+		}
+		if existing.Status == "confirmed" && existing.SnapshotID == snapshotID {
+			return nil
+		}
+		return ErrConflict
+	}
+	entry := pub.Entries[0]
+	entry.ModelID = ""
+	if entry.Origin == "" {
+		entry.Origin = "file"
+	}
+	if err := applyAssetVersionTx(ctx, tx, pub, entry, snapshotID, now); err != nil {
+		return fmt.Errorf("confirm import asset/version: %w", err)
+	}
+	return tx.Commit()
+}
+
 // ConfirmModelPublication atomically registers all model closure asset
 // versions, switches every pointer, updates model runtime state and marks the
 // model build published together with the publication record.

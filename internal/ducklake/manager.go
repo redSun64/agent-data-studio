@@ -332,6 +332,8 @@ func buildPublishConfig(command string, ws model.Workspace, pub model.DuckLakePu
 		mode := "replace"
 		if pub.Kind == "sync" && pub.Mode == "incremental" {
 			mode = "incremental"
+		} else if pub.Kind == "import" && pub.Mode == "append" {
+			mode = "append"
 		}
 		cfgEntries = append(cfgEntries, map[string]any{
 			"entry_key":       e.EntryKey,
@@ -542,6 +544,8 @@ func (m *Manager) recoverWorkspaceLocked(ctx context.Context, ws model.Workspace
 		applyTableMetadata(&pub, res.Tables)
 		if pub.Kind == "sync" {
 			err = m.Store.ConfirmSyncPublication(ctx, pub, res.SnapshotID)
+		} else if pub.Kind == "import" {
+			err = m.Store.ConfirmImportPublication(ctx, pub, res.SnapshotID)
 		} else {
 			err = m.Store.ConfirmModelPublication(ctx, pub, res.SnapshotID)
 		}
@@ -653,6 +657,8 @@ func (m *Manager) publishConfirmed(ctx context.Context, ws model.Workspace, pub 
 	cur.SnapshotID = res.SnapshotID
 	if cur.Kind == "sync" {
 		err = m.Store.ConfirmSyncPublication(ctx, cur, res.SnapshotID)
+	} else if cur.Kind == "import" {
+		err = m.Store.ConfirmImportPublication(ctx, cur, res.SnapshotID)
 	} else {
 		err = m.Store.ConfirmModelPublication(ctx, cur, res.SnapshotID)
 	}
@@ -722,6 +728,16 @@ func (m *Manager) setSyncBatchPublishing(ctx context.Context, pub model.DuckLake
 // PublishSyncPublication runs recovery, verifies a single pending publication,
 // commits raw data + ledger in DuckLake and confirms the Go control-plane
 // transaction under the same per-catalog lock.
+func (m *Manager) PublishImportPublication(ctx context.Context, ws model.Workspace, pub model.DuckLakePublication) (model.DuckLakePublication, error) {
+	var out model.DuckLakePublication
+	err := m.withCatalogRecovered(ctx, ws, func() error {
+		var perr error
+		out, perr = m.publishConfirmed(ctx, ws, pub, "")
+		return perr
+	})
+	return out, err
+}
+
 func (m *Manager) PublishSyncPublication(ctx context.Context, ws model.Workspace, pub model.DuckLakePublication, crashPoint string) (model.DuckLakePublication, error) {
 	var out model.DuckLakePublication
 	err := m.withCatalogRecovered(ctx, ws, func() error {

@@ -261,23 +261,6 @@ export function SettingsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [w.id, w.ducklakeEnabled]);
 
-  const toggleDuckLake = async (enabled: boolean) => {
-    setLakeLoading(true);
-    try {
-      const updated = await api.patchWorkspace(w.id, { ducklakeEnabled: enabled });
-      patch({
-        ducklakeEnabled: Boolean(updated.ducklakeEnabled),
-        ducklakeCatalogId: updated.ducklakeCatalogId || undefined,
-      });
-      setLakeStatus(await api.ducklakeStatus(w.id));
-      toast.success(enabled ? "已启用 DuckLake" : "已关闭 DuckLake");
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "切换 DuckLake 失败");
-    } finally {
-      setLakeLoading(false);
-    }
-  };
-
   const recoverDuckLake = async () => {
     setLakeLoading(true);
     try {
@@ -494,143 +477,97 @@ export function SettingsPage() {
         description="参考 DataWorks 介质模型：默认仅内置 DuckDB；启用外部存储介质后，可在同步管道目标表、SQL 物化与导入中直接选取。"
       />
 
-      {/* Built-in DuckDB Storage Medium */}
+      {/* Unified Built-in Storage Engine (DuckDB + DuckLake) */}
       <section className="rounded-xl border bg-card">
-        <div className="flex items-center justify-between border-b px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5">
           <div className="space-y-0.5">
-            <h2 className="text-[14px] font-semibold">默认数据存储介质（内置）</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-[14px] font-semibold">
+                {isProduction() ? "内置存储引擎（DuckDB + DuckLake）" : "默认数据存储介质（内置）"}
+              </h2>
+              <Badge
+                variant="outline"
+                className="border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+              >
+                {isProduction() ? "统一启用" : "默认启用"}
+              </Badge>
+              {isProduction() && lakeStatus?.blocked && (
+                <Badge variant="destructive">已阻断</Badge>
+              )}
+            </div>
             <p className="text-[12px] text-muted-foreground">
-              开箱零依赖，所有导入表、同步目标表与 SQL 加工模型默认写入 DuckDB。
+              {isProduction()
+                ? "所有文件导入、同步入仓与 SQL 模型统一写入 DuckLake 事务表，由 DuckDB 执行查询与建模。"
+                : "开箱零依赖，所有导入表、同步目标表与 SQL 加工模型默认写入 DuckDB。"}
             </p>
           </div>
-          <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
-            默认启用
-          </Badge>
+          {isProduction() && (
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void loadLakeStatus()}>
+                <RefreshCw className={lakeLoading ? "animate-spin" : ""} />
+                刷新
+              </Button>
+              <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void recoverDuckLake()}>
+                恢复待确认发布
+              </Button>
+              {lakeStatus?.blocked && (
+                <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void unblockDuckLake()}>
+                  解除阻断
+                </Button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-4 px-5 py-4">
           <DbIcon kind="duckdb" size="lg" />
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[14px] font-semibold">{duckdb?.name ?? "local_duckdb"}</span>
-              <Badge variant="secondary">DuckDB + Parquet</Badge>
-              <Badge variant="outline">
-                {duckdbCfg.mode === "s3" ? "S3 / RustFS 对象存储" : "本地文件"}
-              </Badge>
-              <StatusDot status="connected" label="就绪" />
+              <span className="text-[14px] font-semibold">
+                {isProduction() ? "DuckDB + DuckLake" : duckdb?.name ?? "local_duckdb"}
+              </span>
+              <Badge variant="secondary">SQLite Catalog + Parquet</Badge>
+              <StatusDot status={lakeStatus?.blocked ? "error" : "connected"} label={lakeStatus?.blocked ? "已阻断" : "就绪"} />
             </div>
             <div className="text-[12px] text-muted-foreground tabular-nums">
-              <span className="font-mono text-foreground/85">
-                {duckdbCfg.mode === "s3"
-                  ? duckdbCfg.s3BucketPrefix
-                  : duckdbCfg.localPath}
-              </span>
-              {duckdbCfg.mode === "s3" ? (
+              {isProduction() ? (
                 <>
-                  {" · Endpoint "}
-                  <span className="font-mono">{duckdbCfg.s3Endpoint}</span>
+                  Catalog ID{" "}
+                  <span className="font-mono text-foreground/85">
+                    {lakeStatus?.catalogId || w.ducklakeCatalogId || "—"}
+                  </span>
+                  {" · "}
+                  {w.assets.length} 张统一资产表
+                  {" · 待确认发布 "}
+                  <span className="text-foreground/85">{lakeStatus?.pendingPublications ?? 0}</span>
                 </>
               ) : (
-                " · 未挂载 S3（可选）"
+                <>
+                  <span className="font-mono text-foreground/85">
+                    {duckdbCfg.mode === "s3" ? duckdbCfg.s3BucketPrefix : duckdbCfg.localPath}
+                  </span>
+                  {" · 控制面 SQLite · "}
+                  {w.assets.length} 张资产表
+                </>
               )}
-              {" · 控制面 SQLite · "}
-              {w.assets.length} 张资产表
-              {duckdb?.compressionRatio ? ` · 压缩比 ${duckdb.compressionRatio}` : ""}
             </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <div className="hidden text-right text-[12px] text-muted-foreground sm:block">
-              <div>微批单写 + 只读查询池</div>
-              <div className="mt-0.5 text-[12px]">
-                {duckdbCfg.mode === "s3" ? "经 httpfs 读写 Parquet" : "支持挂载 S3 / RustFS"}
+            {isProduction() && lakeStatus?.catalogPath && (
+              <div className="truncate text-[12px] text-muted-foreground">
+                Catalog 路径：<span className="font-mono text-foreground/80">{lakeStatus.catalogPath}</span>
               </div>
-            </div>
-            {!isProduction() && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => setDuckdbEditing({ ...duckdbCfg })}
-              >
-                <Settings2 />
-                配置
-              </Button>
+            )}
+            {isProduction() && lakeStatus?.blocked && lakeStatus.blockedReason && (
+              <div className="text-[12px] text-destructive">阻断原因：{lakeStatus.blockedReason}</div>
             )}
           </div>
+          {!isProduction() && (
+            <Button size="sm" variant="outline" onClick={() => setDuckdbEditing({ ...duckdbCfg })}>
+              <Settings2 />
+              配置
+            </Button>
+          )}
         </div>
       </section>
-
-      {/* DuckLake Catalog (production) */}
-      {isProduction() && (
-        <section className="rounded-xl border bg-card">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-2">
-                <h2 className="text-[14px] font-semibold">DuckLake 事务表格式（默认启用）</h2>
-                <Badge
-                  variant="outline"
-                  className={
-                    lakeStatus?.enabled ?? w.ducklakeEnabled
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                      : ""
-                  }
-                >
-                  {lakeStatus?.enabled ?? w.ducklakeEnabled ? "已启用" : "未启用"}
-                </Badge>
-                {lakeStatus?.blocked && (
-                  <Badge variant="destructive">已阻断</Badge>
-                )}
-              </div>
-              <p className="text-[12px] text-muted-foreground">
-                基于 SQLite catalog + 本地 Parquet，提供原始表与模型原子发布、快照回读与中断恢复。
-              </p>
-            </div>
-            <div className="flex items-center gap-2.5">
-              <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void loadLakeStatus()}>
-                <RefreshCw className={lakeLoading ? "animate-spin" : ""} />
-                刷新
-              </Button>
-              <Switch
-                checked={Boolean(lakeStatus?.enabled ?? w.ducklakeEnabled)}
-                disabled={lakeLoading}
-                onCheckedChange={(v) => void toggleDuckLake(v)}
-                aria-label="启用 DuckLake"
-              />
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-            <div className="min-w-0 flex-1 space-y-1 text-[12px] text-muted-foreground tabular-nums">
-              <div>
-                Catalog ID：
-                <span className="font-mono text-foreground/85">
-                  {lakeStatus?.catalogId || w.ducklakeCatalogId || "将在首次启用时生成"}
-                </span>
-                {" · 待确认发布 "}
-                <span className="text-foreground/85">{lakeStatus?.pendingPublications ?? 0}</span>
-              </div>
-              {lakeStatus?.catalogPath && (
-                <div className="truncate">
-                  Catalog 路径：<span className="font-mono text-foreground/80">{lakeStatus.catalogPath}</span>
-                </div>
-              )}
-              {lakeStatus?.blocked && lakeStatus.blockedReason && (
-                <div className="text-destructive">阻断原因：{lakeStatus.blockedReason}</div>
-              )}
-            </div>
-            {(lakeStatus?.enabled ?? w.ducklakeEnabled) && (
-              <div className="flex items-center gap-2">
-                <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void recoverDuckLake()}>
-                  恢复待确认发布
-                </Button>
-                {lakeStatus?.blocked && (
-                  <Button size="sm" variant="outline" disabled={lakeLoading} onClick={() => void unblockDuckLake()}>
-                    解除阻断
-                  </Button>
-                )}
-              </div>
-            )}
-          </div>
-        </section>
-      )}
 
       {/* External Storage Media (prototype only until real multi-destination support) */}
       {!isProduction() && (

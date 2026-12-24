@@ -283,7 +283,6 @@ export function SyncPanel() {
   const syncConns = workspace.connections.filter(
     (c) => c.role === "source" && isSupportedSyncConnection(c),
   );
-  const duckdbConn = workspace.connections.find((c) => c.role === "destination" && c.kind === "duckdb");
   const jobs = workspace.syncJobs ?? [];
   const connById = (id: string) => workspace.connections.find((c) => c.id === id);
 
@@ -908,7 +907,7 @@ export function SyncPanel() {
                             <ArrowRight className="h-3 w-3 text-muted-foreground" />
                             <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                               <DbIcon kind="duckdb" size="xs" />
-                              {workspace.ducklakeEnabled ? "DuckLake" : duckdbConn?.name || "DuckDB"}
+                              DuckLake
                             </span>
                           </div>
                         </TableCell>
@@ -1109,8 +1108,7 @@ export function SyncPanel() {
                             </>
                           ) : (
                             <>
-                              <HardDrive className="h-3.5 w-3.5" />{" "}
-                              {workspace.ducklakeEnabled ? "DuckLake（本地 Parquet）" : "本地 Parquet"}
+                              <HardDrive className="h-3.5 w-3.5" /> DuckLake（内置统一存储）
                             </>
                           )}
                         </div>
@@ -1936,14 +1934,14 @@ export function SyncPanel() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="local">
-                        {workspace.ducklakeEnabled ? "本地 Parquet（DuckLake 事务表）" : "本地 Parquet 目录"}
+                        DuckLake（本地 Parquet 事务表）
                       </SelectItem>
-                      <SelectItem value="s3">S3 兼容对象存储</SelectItem>
+                      <SelectItem value="s3">S3 兼容对象存储（暂存）</SelectItem>
                     </SelectContent>
                   </Select>
-                  {wizardStorage === "s3" && workspace.ducklakeEnabled && (
+                  {wizardStorage === "s3" && (
                     <p className="text-[12px] text-amber-700 dark:text-amber-300">
-                      当前工作空间已启用 DuckLake，目前仅支持本地 Parquet 存储；如需 S3 请先在工作空间设置关闭 DuckLake。
+                      当前 DuckLake 统一存储使用本地 Parquet 目录，S3 后端适配将在后续补齐。
                     </p>
                   )}
                   {wizardStorage === "s3" && (

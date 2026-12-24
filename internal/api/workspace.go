@@ -141,9 +141,6 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		req.Name = req.Slug
 	}
 	ducklakeEnabled := true
-	if req.DuckLakeEnabled != nil {
-		ducklakeEnabled = *req.DuckLakeEnabled
-	}
 	ws, err := s.store.CreateWorkspace(r.Context(), model.Workspace{Slug: req.Slug, Name: req.Name, Description: req.Description, AutonomyPolicy: "review_required", DuckLakeEnabled: ducklakeEnabled})
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "conflict", "工作空间标识已存在")
@@ -299,11 +296,10 @@ func (s *Server) handlePatchWorkspace(w http.ResponseWriter, r *http.Request) {
 	if req.AssetFolders != nil {
 		ws.AssetFolders = *req.AssetFolders
 	}
-	if req.DuckLakeEnabled != nil {
-		ws.DuckLakeEnabled = *req.DuckLakeEnabled
-		if ws.DuckLakeEnabled && ws.DuckLakeCatalogID == "" {
-			ws.DuckLakeCatalogID = store.NewID("dl")
-		}
+	// DuckLake is always enabled for unified storage across imports, syncs and models.
+	ws.DuckLakeEnabled = true
+	if ws.DuckLakeCatalogID == "" {
+		ws.DuckLakeCatalogID = store.NewID("dl")
 	}
 	if err := s.store.UpdateWorkspace(r.Context(), ws); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
