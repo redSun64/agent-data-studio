@@ -32,6 +32,9 @@
 
 ## 后续扩展
 
+- [x] DuckLake 独立验证通过，覆盖本地 Parquet、快照回读、发布中断和位点对账。见[复跑与验收记录](../samples/deps/ducklake/README.md)。
+- [ ] 按 [DuckLake 正式接入方案](DUCKLAKE_INTEGRATION.md) 接通发布与读取，再串起同步和 dbt。性能专项安排在功能验收后。
+
 - [ ] 二期遗留：代码审查与 Linux/浏览器/MCP 全链路复验（见 PHASE2_REPORT.md 未测项）；S3 一致性与旧版本在途读取；预置工具包与 MCP Apps 完整页面接入。
 - [ ] MySQL、更多数据库与 HTTP 分页连接器，原生 Binlog / WAL 采集、位点衔接、模式演化、死信及背压。
 - [ ] 已有 dbt 项目导入、SQL 格式化、执行计划、导出及重命名影响分析。
