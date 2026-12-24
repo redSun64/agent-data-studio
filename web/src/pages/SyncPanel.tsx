@@ -500,26 +500,11 @@ export function SyncPanel() {
         title="数据集成"
         description="使用同步入仓连接配置 PostgreSQL 表全量或水位增量同步；批次先暂存并校验，原始层资产发布成功后才确认水位。"
       >
-        <Button size="sm" variant="outline" disabled={saveDisabled} onClick={() => setConnDialogOpen(true)}>
-          <Database /> 新建同步连接
-        </Button>
         <Button size="sm" onClick={() => openCreateWizard()}>
           <Plus /> 新建同步任务
         </Button>
       </Head>
 
-      {syncConns.length === 0 && (
-        <Card className="mb-4 border-amber-500/30 bg-amber-500/5">
-          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3 text-[13px] text-amber-800 dark:text-amber-300">
-            <span>
-              尚无同步入仓用途的 PostgreSQL 连接。分析直连连接不能执行同步，可在此处或「数据源」中新建同步数据源。
-            </span>
-            <Button size="xs" variant="outline" onClick={() => setConnDialogOpen(true)}>
-              <Plus /> 新建同步连接
-            </Button>
-          </CardContent>
-        </Card>
-      )}
       {otherSyncConns.length > 0 && (
         <Card className="mb-4 border-amber-500/30 bg-amber-500/5">
           <CardContent className="py-3 text-[13px] text-amber-800 dark:text-amber-300">
@@ -538,27 +523,12 @@ export function SyncPanel() {
             <div>
               <div className="text-[15px] font-semibold">还没有同步任务</div>
               <p className="mt-1 max-w-lg text-[13px] leading-[20px] text-muted-foreground">
-                {syncConns.length === 0
-                  ? "先新建一个同步入仓连接，向导会实际测试连接并读取表与字段元数据，然后保存同步任务。"
-                  : "从已有同步连接开始，选择元数据表与字段后保存任务；也可以首步当场新建连接并自动选中。"}
+                选择已有同步连接，或在第一步新建连接，再选择要同步的表。
               </p>
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              {syncConns.length === 0 ? (
-                <Button size="sm" onClick={() => setConnDialogOpen(true)}>
-                  <Plus /> 新建同步连接
-                </Button>
-              ) : (
-                <>
-                  <Button size="sm" onClick={() => openCreateWizard()}>
-                    <Plus /> 新建同步任务
-                  </Button>
-                  <Button size="sm" variant="outline" onClick={() => setConnDialogOpen(true)}>
-                    <Database /> 新建同步连接
-                  </Button>
-                </>
-              )}
-            </div>
+            <Button size="sm" onClick={() => openCreateWizard()}>
+              <Plus /> 新建同步任务
+            </Button>
           </CardContent>
         </Card>
       ) : (
@@ -1261,7 +1231,7 @@ export function SyncPanel() {
                 取消
               </Button>
               {wizardStep < 2 ? (
-                <Button disabled={saving} onClick={nextStep}>
+                <Button disabled={saving || (wizardStep === 0 && !draft.connectionId)} onClick={nextStep}>
                   下一步 <ChevronRight />
                 </Button>
               ) : (
