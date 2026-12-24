@@ -13,6 +13,8 @@ import {
   AppWindow,
   Bot,
   Database,
+  FileCode2,
+  FileUp,
   GitBranch,
   Layers,
   LayoutDashboard,
@@ -79,14 +81,17 @@ const TOP_ITEM: NavItem = { id: "overview", title: "工作台", icon: LayoutDash
 
 const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   {
-    label: "数据管理",
-    items: [{ id: "connections", title: "数据源", icon: Database }],
+    label: "数据接入",
+    items: [
+      { id: "connections", title: "数据源", icon: Database },
+      { id: "pipelines", title: "数据集成", hint: "批量同步与 CDC 实时同步", icon: GitBranch },
+    ],
   },
   {
     label: "数据开发",
     items: [
-      { id: "sql", title: "资产与 SQL", icon: Layers },
-      { id: "pipelines", title: "数据集成", icon: GitBranch },
+      { id: "sql", title: "数据资产与 SQL", icon: Layers },
+      { id: "import", title: "文件导入", icon: FileUp },
       { id: "flows", title: "工作流", icon: Workflow },
     ],
   },
@@ -95,6 +100,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     items: [
       { id: "schedule", title: "调度任务", icon: Clock },
       { id: "runs", title: "运行实例", icon: Activity },
+      { id: "logs", title: "运行日志与审计", icon: FileCode2 },
     ],
   },
   {
@@ -163,11 +169,11 @@ function StudioShell() {
 
   const activeNavMeta = (() => {
     if (state.activePage === "overview") return { group: "", title: "工作台" };
-    if (state.activePage === "import") return { group: "数据开发", title: "导入文件" };
-    if (state.activePage === "assets") return { group: "数据开发", title: "资产与 SQL" };
+    if (state.activePage === "import") return { group: "数据开发", title: "文件导入" };
+    if (state.activePage === "assets") return { group: "数据开发", title: "数据资产与 SQL" };
     if (state.activePage === "agent") return { group: "", title: "AI 协同与 Control MCP" };
     if (state.activePage === "yaml") return { group: "", title: "YAML 配置" };
-    if (state.activePage === "logs") return { group: "", title: "运行日志与审计" };
+    if (state.activePage === "logs") return { group: "任务运维", title: "运行日志与审计" };
     if (state.activePage === "settings") return { group: "", title: "工作空间设置" };
     for (const g of NAV_GROUPS) {
       const hit = g.items.find((i) => i.id === state.activePage);
@@ -316,9 +322,7 @@ function StudioShell() {
                       const disabled = production && Boolean(item.phase);
                       const active =
                         !disabled &&
-                        (state.activePage === item.id ||
-                          (state.activePage === "import" && item.id === "sql") ||
-                          (state.activePage === "assets" && item.id === "sql"));
+                        (state.activePage === item.id || (state.activePage === "assets" && item.id === "sql"));
                       const dlqTotal = production ? 0 : workspace.dlqRecords.length;
                       return (
                         <SidebarMenuItem key={item.id}>
@@ -377,16 +381,6 @@ function StudioShell() {
               >
                 <Layers />
                 <span>YAML 配置</span>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-            <SidebarMenuItem>
-              <SidebarMenuButton
-                isActive={state.activePage === "logs"}
-                className="text-[13.5px] leading-[20px] font-normal data-[active=true]:font-medium"
-                onClick={() => dispatch({ type: "SET_PAGE", page: "logs" })}
-              >
-                <Activity />
-                <span>运行日志与审计</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
             <SidebarMenuItem>

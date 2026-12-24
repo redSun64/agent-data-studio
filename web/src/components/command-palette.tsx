@@ -70,8 +70,8 @@ export function CommandPalette({
     const list: CommandItem[] = [
       { id: "nav-overview", group: "页面", label: "工作台", icon: LayoutDashboard, onSelect: () => jump("overview") },
       { id: "nav-connections", group: "页面", label: "数据源", icon: Database, onSelect: () => jump("connections") },
-      { id: "nav-sql", group: "页面", label: "资产与 SQL", icon: Layers, onSelect: () => jump("sql") },
-      { id: "nav-import", group: "页面", label: "导入文件", meta: "CSV / XLSX", icon: Layers, onSelect: () => jump("import") },
+      { id: "nav-sql", group: "页面", label: "数据资产与 SQL", icon: Layers, onSelect: () => jump("sql") },
+      { id: "nav-import", group: "页面", label: "文件导入", meta: "CSV / XLSX", icon: Layers, onSelect: () => jump("import") },
       { id: "nav-pipelines", group: "页面", label: "数据集成", icon: GitBranch, onSelect: () => jump("pipelines") },
       { id: "nav-flows", group: "页面", label: "工作流", icon: Workflow, onSelect: () => jump("flows") },
       { id: "nav-schedule", group: "页面", label: "调度任务", icon: Clock, onSelect: () => jump("schedule") },

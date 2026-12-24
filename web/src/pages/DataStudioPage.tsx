@@ -718,7 +718,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
   return (
     <>
       <Head
-        title="资产与 SQL"
+        title="数据资产与 SQL"
         description={production ? "统一目录管理工作空间资产；真实 DuckDB / 外部直连只读查询，dbt-duckdb 模型构建、测试与发布。" : "统一目录管理工作空间表资产（默认 DuckDB），同时支持表预览、血缘查看与 SQL 建模。"}
       >
         {production && allAssets.length > 0 && tab === "sql" && !model && (
