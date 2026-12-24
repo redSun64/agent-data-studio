@@ -86,7 +86,7 @@ try {
   const createToolRespP = page.waitForResponse(
     (r) => expectPath(r.url()) === "/api/workspaces/default/tools" && r.request().method() === "POST",
   );
-  await page.getByRole("menuitem", { name: /内置 DuckDB/ }).click();
+  await page.getByRole("menuitem", { name: /平台内置存储/ }).click();
   const createToolResp = await createToolRespP;
   assert.ok([200, 201].includes(createToolResp.status()), `create tool status ${createToolResp.status()}`);
   await page.waitForTimeout(400);

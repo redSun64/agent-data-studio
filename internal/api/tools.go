@@ -123,7 +123,7 @@ func (s *Server) validateTool(ctx context.Context, wsID string, t model.Tool) er
 		}
 	} else {
 		if t.ConnectionID != model.LocalConnectionID {
-			return fmt.Errorf("warehouse 工具只能绑定内置 DuckDB 平台资产；外部连接请使用 direct")
+			return fmt.Errorf("warehouse 工具只能绑定平台内置存储的平台资产；外部连接请使用 direct")
 		}
 	}
 	seen := map[string]bool{}

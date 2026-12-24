@@ -235,7 +235,7 @@ function PrototypePipelinesPage({
     <div className="space-y-4">
       <PageHeader
         title="数据集成"
-        description="配置外部数据源到内置 DuckDB 的同步任务。数据库同步使用模拟样本，文件导入保存在本机。"
+        description="配置外部数据源到平台内置存储的同步任务。数据库同步使用模拟样本，文件导入保存在本机。"
         actions={
           <DropdownMenu>
             <DropdownMenuTrigger asChild>

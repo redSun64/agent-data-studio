@@ -1280,7 +1280,7 @@ function mapBackendWorkspace(raw: Record<string, unknown>): Workspace {
   const r = raw as Record<string, any>;
   const fallbackConn = {
     id: "local-duckdb",
-    name: "内置 DuckDB",
+    name: "平台内置存储",
     role: "destination" as const,
     kind: "duckdb" as const,
     dialect: "duckdb" as const,

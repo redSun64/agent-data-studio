@@ -213,7 +213,7 @@ export function ImportPage() {
         description={
           production
             ? "上传 CSV 或 Excel (.xlsx)，校验列类型后直接写入 DuckLake 事务表（自动生成不可变快照），随后可在 DuckDB 中查询。"
-            : "上传 CSV 或 Excel (.xlsx) 直接写入内置 DuckDB 工作空间（仅在浏览器保存非敏感样本）。"
+            : "上传 CSV 或 Excel (.xlsx) 直接写入平台内置存储（仅在浏览器保存非敏感样本）。"
         }
       >
         <Button size="sm" variant="outline" onClick={() => go("assets")}>

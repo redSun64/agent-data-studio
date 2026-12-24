@@ -203,7 +203,7 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 		return workspaceState{}, err
 	}
 	conn := builtinConnection{
-		ID: model.LocalConnectionID, Name: "内置 DuckDB", Role: "destination", Kind: "duckdb", Dialect: "duckdb",
+		ID: model.LocalConnectionID, Name: "平台内置存储", Role: "destination", Kind: "duckdb", Dialect: "duckdb",
 		EndpointLabel: s.cfg.DuckDBPath, Database: "warehouse", Schema: "main", Status: "connected",
 		CDCSupported: false, ReadOnly: false, AllowDirectQuery: false, AllowSync: true,
 		IsDefaultDestination: true, TierLabel: "默认", LastCheckedAt: model.NowISO(), Tables: []any{},

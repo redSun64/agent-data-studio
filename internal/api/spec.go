@@ -486,7 +486,7 @@ func (s *Server) submitChangeRequest(ctx context.Context, wsID, actor string, re
 		req.Summary = defaultString(req.Summary, fmt.Sprintf("%s模型 %s（%s），%d 项质量测试", req.Action, m.Name, m.Materialization, len(m.Tests)))
 		req.Risk = defaultString(req.Risk, "low")
 		req.ValidationPassed = true
-		req.ValidationNotes = append(req.ValidationNotes, "ads.io/v1 模型定义校验通过", "SQL、物化方式与质量测试合法", "仅写入内置 DuckDB 存储")
+		req.ValidationNotes = append(req.ValidationNotes, "ads.io/v1 模型定义校验通过", "SQL、物化方式与质量测试合法", "仅写入平台内置存储")
 		req.DryRunReport = append(req.DryRunReport,
 			model.DryRunItem{Label: "物化方式", Value: m.Materialization},
 			model.DryRunItem{Label: "测试数量", Value: fmt.Sprintf("%d 项", len(m.Tests))},

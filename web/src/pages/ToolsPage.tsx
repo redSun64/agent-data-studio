@@ -10,6 +10,7 @@ import {
   Filter,
   Gauge,
   Hash,
+  Layers,
   LineChart,
   PieChart,
   Play,
@@ -244,15 +245,21 @@ export function ToolsPage() {
       targetConn.dialect === "sqlserver"
         ? `SELECT TOP (:limit) *\nFROM ${sqlTableRef};`
         : `SELECT *\nFROM ${sqlTableRef}\nLIMIT :limit;`;
+    const baseName = isRedis
+      ? `${targetConn.name}_lookup`
+      : isHttp
+        ? `${targetConn.name}_fetch`
+        : firstTable
+          ? `query_${firstTable.name}`
+          : `query_${targetConn.name}`;
+    const takenNames = new Set(workspace.tools.map((t) => t.name.toLowerCase()));
+    let toolName = baseName;
+    for (let i = 2; takenNames.has(toolName.toLowerCase()); i += 1) {
+      toolName = `${baseName}_${i}`;
+    }
     const newTool: ToolDef = {
       id: `tool-${Date.now()}`,
-      name: isRedis
-        ? `${targetConn.name}_lookup`
-        : isHttp
-          ? `${targetConn.name}_fetch`
-          : firstTable
-            ? `query_${firstTable.name}`
-            : `query_${targetConn.name}`,
+      name: toolName,
       description: isRedis
         ? `直连 ${targetConn.name} 只读查询`
         : isHttp
@@ -426,7 +433,7 @@ export function ToolsPage() {
           latencyMs: r.latencyMs,
           rows: r.rows,
           renderedSql: r.renderedSql,
-          sourceLabel: (selectedConn?.name ?? "内置 DuckDB") + " · 真实后端执行",
+          sourceLabel: (selectedConn?.name ?? "平台内置存储") + " · 真实后端执行",
         });
         if (openUiAfter && draft.hasApp) setResultTab("app");
         toast.success(`查询完成 (${r.latencyMs} ms · ${r.rowCount} 行)`);
@@ -687,13 +694,19 @@ export function ToolsPage() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all" className="text-2xs">
-              全部数据源 ({workspace.tools.length})
+              <span className="inline-flex items-center gap-1.5">
+                <Layers className="h-3.5 w-3.5 text-muted-foreground" />
+                全部数据源 ({workspace.tools.length})
+              </span>
             </SelectItem>
             {workspace.connections.map((c) => {
               const cnt = workspace.tools.filter((t) => t.connectionId === c.id).length;
               return (
                 <SelectItem key={c.id} value={c.id} className="text-2xs">
-                  {c.name} ({cnt})
+                  <span className="inline-flex items-center gap-1.5">
+                    <DbIcon kind={c.kind} size="xs" />
+                    {c.name} ({cnt})
+                  </span>
                 </SelectItem>
               );
             })}
@@ -854,9 +867,9 @@ export function ToolsPage() {
                           <span className="inline-flex items-center gap-2">
                             <DbIcon kind={c.kind} size="xs" />
                             <span className="font-mono">{c.name}</span>
-                            <span className="text-muted-foreground">
-                              ({c.role === "source" ? "直连" : "平台存储"})
-                            </span>
+                            {c.role === "source" && (
+                              <span className="text-muted-foreground">(直连)</span>
+                            )}
                           </span>
                         </SelectItem>
                       ))}
@@ -1452,7 +1465,7 @@ export function ToolsPage() {
             <Wrench className="h-6 w-6 text-muted-foreground" />
             <div className="text-sm font-medium">选择或新建一个 MCP 工具</div>
             <p className="text-2xs text-muted-foreground">
-              支持直连企业只读库（零 ETL）、Redis 命令、HTTP API 或查询内置 DuckDB 分析库。
+              支持直连企业只读库（零 ETL）、Redis 命令、HTTP API 或查询平台内置存储的分析库。
             </p>
             <Button
               size="sm"

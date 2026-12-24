@@ -176,7 +176,7 @@ func (s *Server) registerControlTools(srv *mcp.Server, mc *controlReqCtx) {
 		if err != nil {
 			return nil, err
 		}
-		out := []map[string]any{{"id": model.LocalConnectionID, "name": "内置 DuckDB", "kind": "duckdb", "dialect": "duckdb", "role": "destination", "purpose": "warehouse", "status": "connected"}}
+		out := []map[string]any{{"id": model.LocalConnectionID, "name": "平台内置存储", "kind": "duckdb", "dialect": "duckdb", "role": "destination", "purpose": "warehouse", "status": "connected"}}
 		for _, c := range conns {
 			out = append(out, map[string]any{
 				"id": c.ID, "name": c.Name, "kind": c.Kind, "dialect": c.Dialect, "purpose": c.Purpose,

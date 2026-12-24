@@ -36,7 +36,7 @@ func validateModelPayload(m *model.SqlModel) error {
 		m.DestinationID = model.LocalConnectionID
 	}
 	if m.DestinationID != model.LocalConnectionID {
-		return fmt.Errorf("模型只能写入平台维护的内置 DuckDB 存储")
+		return fmt.Errorf("模型只能写入平台内置存储")
 	}
 	m.Dialect = "duckdb"
 	if m.Params == nil {

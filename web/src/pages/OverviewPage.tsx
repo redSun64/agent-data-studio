@@ -547,7 +547,7 @@ export function SettingsPage() {
         description={
           isProduction()
             ? "管理内置存储引擎（DuckDB + DuckLake）健康状态、发布恢复与工作空间运行参数。"
-            : "默认内置 DuckDB；启用外部存储介质后，可在同步管道、SQL 物化与导入中选取。"
+            : "默认写入平台内置存储；启用外部存储介质后，可在同步管道、SQL 物化与导入中选取。"
         }
       />
 
@@ -557,7 +557,7 @@ export function SettingsPage() {
           <div className="space-y-0.5">
             <div className="flex items-center gap-2">
               <h2 className="text-[14px] font-semibold">
-                {isProduction() ? "内置存储引擎（DuckDB + DuckLake）" : "默认数据存储介质（内置）"}
+                {isProduction() ? "平台内置存储（DuckDB + DuckLake）" : "平台内置存储（默认）"}
               </h2>
               <Badge
                 variant="outline"
@@ -572,7 +572,7 @@ export function SettingsPage() {
             <p className="text-[12px] text-muted-foreground">
               {isProduction()
                 ? "所有文件导入、同步入仓与 SQL 模型统一写入 DuckLake 事务表，由 DuckDB 执行查询与建模。"
-                : "开箱零依赖，所有导入表、同步目标表与 SQL 加工模型默认写入 DuckDB。"}
+                : "开箱零依赖，所有导入表、同步目标表与 SQL 加工模型默认写入平台内置存储。"}
             </p>
           </div>
           {isProduction() && (
@@ -663,7 +663,7 @@ export function SettingsPage() {
           {storageMedia.map(renderEngineRow)}
           {!storageMedia.length && (
             <div className="px-5 py-8 text-center text-[12px] text-muted-foreground">
-              未配置外部存储介质，当前所有目标表默认写入内置 DuckDB。
+              未配置外部存储介质，当前所有目标表默认写入平台内置存储。
             </div>
           )}
         </div>
@@ -712,7 +712,7 @@ export function SettingsPage() {
       <Dialog open={Boolean(duckdbEditing)} onOpenChange={(o) => !o && setDuckdbEditing(null)}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>配置内置 DuckDB 存储</DialogTitle>
+            <DialogTitle>配置平台内置存储</DialogTitle>
             <DialogDescription>
               默认使用本地磁盘零依赖运行；如需无状态部署或跨节点共享 Parquet，可切换为 S3 兼容对象存储（RustFS / MinIO / S3 / OSS）。
             </DialogDescription>
