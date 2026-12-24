@@ -4,32 +4,33 @@ package model
 // table into a DuckLake asset table. Positions are opaque source-specific
 // strings (MySQL binlog file:pos JSON or PostgreSQL LSN JSON).
 type CDCJob struct {
-	ID                     string   `json:"id"`
-	WorkspaceID            string   `json:"workspaceId"`
-	ConnectionID           string   `json:"connectionId"`
-	Name                   string   `json:"name"`
-	Description            string   `json:"description,omitempty"`
-	SourceSchema           string   `json:"sourceSchema"`
-	SourceTable            string   `json:"sourceTable"`
-	TargetSchema           string   `json:"targetSchema"`
-	TargetTable            string   `json:"targetTable"`
-	PrimaryKeys            []string `json:"primaryKeys"`
-	Columns                []Column `json:"columns,omitempty"`
-	Status                 string   `json:"status"`
-	SlotName               string   `json:"slotName,omitempty"`
-	PublicationName        string   `json:"publicationName,omitempty"`
-	PersistedPosition      string   `json:"persistedPosition"`
-	AppliedPosition        string   `json:"appliedPosition"`
-	PublishedPosition      string   `json:"publishedPosition"`
-	CurrentAssetID         string   `json:"currentAssetId"`
-	CurrentVersionID       string   `json:"currentVersionId"`
-	ConfirmedBatchID       string   `json:"confirmedBatchId"`
-	ConfirmedBatchKey      string   `json:"confirmedBatchKey"`
-	ConfirmedPublicationID string   `json:"confirmedPublicationId"`
-	LastError              string   `json:"lastError"`
-	LastRunAt              string   `json:"lastRunAt"`
-	CreatedAt              string   `json:"createdAt,omitempty"`
-	UpdatedAt              string   `json:"updatedAt,omitempty"`
+	ID                     string              `json:"id"`
+	WorkspaceID            string              `json:"workspaceId"`
+	ConnectionID           string              `json:"connectionId"`
+	Name                   string              `json:"name"`
+	Description            string              `json:"description,omitempty"`
+	SourceSchema           string              `json:"sourceSchema"`
+	SourceTable            string              `json:"sourceTable"`
+	TargetSchema           string              `json:"targetSchema"`
+	TargetTable            string              `json:"targetTable"`
+	PrimaryKeys            []string            `json:"primaryKeys"`
+	Columns                []Column            `json:"columns,omitempty"`
+	ColumnMappings         []SyncColumnMapping `json:"columnMappings,omitempty"`
+	Status                 string              `json:"status"`
+	SlotName               string              `json:"slotName,omitempty"`
+	PublicationName        string              `json:"publicationName,omitempty"`
+	PersistedPosition      string              `json:"persistedPosition"`
+	AppliedPosition        string              `json:"appliedPosition"`
+	PublishedPosition      string              `json:"publishedPosition"`
+	CurrentAssetID         string              `json:"currentAssetId"`
+	CurrentVersionID       string              `json:"currentVersionId"`
+	ConfirmedBatchID       string              `json:"confirmedBatchId"`
+	ConfirmedBatchKey      string              `json:"confirmedBatchKey"`
+	ConfirmedPublicationID string              `json:"confirmedPublicationId"`
+	LastError              string              `json:"lastError"`
+	LastRunAt              string              `json:"lastRunAt"`
+	CreatedAt              string              `json:"createdAt,omitempty"`
+	UpdatedAt              string              `json:"updatedAt,omitempty"`
 }
 
 // CDCBatch is one durable micro-batch of a CDC stream. The staged Parquet file

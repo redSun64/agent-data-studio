@@ -193,6 +193,11 @@ func (m *Manager) runWorker(ctx context.Context, wsID, jobID string) {
 		m.failJob(ctx, wsID, jobID, fmt.Errorf("源表 %s.%s 没有主键，暂不支持无主键表的 CDC", job.SourceSchema, job.SourceTable))
 		return
 	}
+	plan, err := BuildMappingPlan(cols, pks, job.ColumnMappings)
+	if err != nil {
+		m.failJob(ctx, wsID, jobID, err)
+		return
+	}
 	slotName, pubName := "", ""
 	if model.FamilyOfConnection(conn) == model.FamilyPostgreSQL {
 		slotName = cdcSlotName(job.ID)
@@ -225,7 +230,7 @@ func (m *Manager) runWorker(ctx context.Context, wsID, jobID string) {
 			_ = wal.PruneUpTo(rec.Seq)
 			continue
 		}
-		if err := m.applyWALBatch(ctx, ws, &job, wal, rec.Seq, &rec.Batch); err != nil {
+		if err := m.applyWALBatch(ctx, ws, &job, wal, rec.Seq, &rec.Batch, plan); err != nil {
 			m.failJob(ctx, wsID, jobID, err)
 			return
 		}
@@ -235,7 +240,7 @@ func (m *Manager) runWorker(ctx context.Context, wsID, jobID string) {
 
 	// Initial consistent snapshot.
 	if job.PublishedPosition == "" {
-		if err := m.runSnapshot(ctx, ws, &job, connector, wal, cols, pks); err != nil {
+		if err := m.runSnapshot(ctx, ws, &job, connector, wal, plan, cols, pks); err != nil {
 			m.failJob(ctx, wsID, jobID, err)
 			return
 		}
@@ -251,7 +256,7 @@ func (m *Manager) runWorker(ctx context.Context, wsID, jobID string) {
 			if len(events) == 0 {
 				return nil
 			}
-			batch, err := m.prepareIncrementalBatch(&job, cols, pks, job.PublishedPosition, endPos, events)
+			batch, err := m.prepareIncrementalBatch(&job, plan, job.PublishedPosition, endPos, events)
 			if err != nil {
 				return err
 			}
@@ -260,7 +265,7 @@ func (m *Manager) runWorker(ctx context.Context, wsID, jobID string) {
 				return err
 			}
 			_ = m.Store.UpdateCDCJobPersisted(ctx, ws.ID, job.ID, batch.PositionEnd)
-			if err := m.applyWALBatch(ctx, ws, &job, wal, seq, batch); err != nil {
+			if err := m.applyWALBatch(ctx, ws, &job, wal, seq, batch, plan); err != nil {
 				return err
 			}
 			reloaded, gerr := m.Store.GetCDCJob(ctx, ws.ID, job.ID)
@@ -297,7 +302,7 @@ func (m *Manager) failJob(ctx context.Context, wsID, jobID string, err error) {
 	_ = m.Store.UpdateCDCJobStatus(context.Background(), wsID, jobID, "error", err.Error())
 }
 
-func (m *Manager) runSnapshot(ctx context.Context, ws model.Workspace, job *model.CDCJob, connector Connector, wal *WAL, cols []model.Column, pks []string) error {
+func (m *Manager) runSnapshot(ctx context.Context, ws model.Workspace, job *model.CDCJob, connector Connector, wal *WAL, plan MappingPlan, cols []model.Column, pks []string) error {
 	nonce := store.NewID("snap")
 	batchDir := filepath.Join(m.jobDir(ws.ID, job.ID), "staging", nonce)
 	if err := os.MkdirAll(batchDir, 0o755); err != nil {
@@ -311,15 +316,18 @@ func (m *Manager) runSnapshot(ctx context.Context, ws model.Workspace, job *mode
 			return nil
 		}
 		path := filepath.Join(batchDir, fmt.Sprintf("part-%06d.parquet", len(files)))
+		mapped := make([]model.Row, 0, len(rows))
 		for _, r := range rows {
-			r[CDCDeletedColumn] = false
+			mr := plan.MapRow(r)
+			mr[CDCDeletedColumn] = false
+			mapped = append(mapped, mr)
 		}
-		if _, werr := m.Engine.WriteParquet(ctx, path, "cdc_snapshot", StageColumns(cols), rows); werr != nil {
+		if _, werr := m.Engine.WriteParquet(ctx, path, "cdc_snapshot", StageColumns(plan.Columns), mapped); werr != nil {
 			stagingErr = werr
 			return werr
 		}
 		files = append(files, path)
-		totalRows += int64(len(rows))
+		totalRows += int64(len(mapped))
 		return nil
 	})
 	if err != nil {
@@ -331,7 +339,7 @@ func (m *Manager) runSnapshot(ctx context.Context, ws model.Workspace, job *mode
 	if len(files) == 0 {
 		// Empty source table still needs a valid snapshot Parquet with schema.
 		path := filepath.Join(batchDir, "part-000000.parquet")
-		if _, werr := m.Engine.WriteParquet(ctx, path, "cdc_snapshot", StageColumns(cols), []model.Row{}); werr != nil {
+		if _, werr := m.Engine.WriteParquet(ctx, path, "cdc_snapshot", StageColumns(plan.Columns), []model.Row{}); werr != nil {
 			return werr
 		}
 		files = append(files, path)
@@ -340,32 +348,40 @@ func (m *Manager) runSnapshot(ctx context.Context, ws model.Workspace, job *mode
 	batchKey := MakeBatchKey(job.ID, "snapshot", nonce, startPos, []byte(hash))
 	batch := &WALBatch{
 		BatchKey: batchKey, Mode: "snapshot", PositionStart: "", PositionEnd: startPos,
-		Columns: cols, Files: files, StagingDir: batchDir, RowCount: totalRows, DeleteCount: 0, CreatedAt: model.NowISO(),
+		Columns: plan.Columns, Files: files, StagingDir: batchDir, RowCount: totalRows, DeleteCount: 0, CreatedAt: model.NowISO(),
 	}
 	seq, err := wal.Append(batch)
 	if err != nil {
 		return err
 	}
 	_ = m.Store.UpdateCDCJobPersisted(ctx, ws.ID, job.ID, startPos)
-	return m.applyWALBatch(ctx, ws, job, wal, seq, batch)
+	return m.applyWALBatch(ctx, ws, job, wal, seq, batch, plan)
 }
 
-func (m *Manager) prepareIncrementalBatch(job *model.CDCJob, cols []model.Column, pks []string, startPos, endPos string, events []Event) (*WALBatch, error) {
-	payload, _ := json.Marshal(events)
+func (m *Manager) prepareIncrementalBatch(job *model.CDCJob, plan MappingPlan, startPos, endPos string, events []Event) (*WALBatch, error) {
+	mapped := make([]Event, 0, len(events))
+	for _, ev := range events {
+		mev, err := plan.MapEvent(ev)
+		if err != nil {
+			return nil, err
+		}
+		mapped = append(mapped, mev)
+	}
+	payload, _ := json.Marshal(mapped)
 	batchKey := MakeBatchKey(job.ID, "incremental", startPos, endPos, payload)
 	// Fold once here to compute counts and fail early on invalid events.
-	rows, live, deletes, err := FoldEvents(events, cols, pks)
+	rows, live, deletes, err := FoldEvents(mapped, plan.Columns, plan.TargetPKs)
 	if err != nil {
 		return nil, err
 	}
 	_, _, _, _ = rows, live, deletes, err
 	return &WALBatch{
 		BatchKey: batchKey, Mode: "incremental", PositionStart: startPos, PositionEnd: endPos,
-		Columns: cols, Events: events, RowCount: live, DeleteCount: deletes, CreatedAt: model.NowISO(),
+		Columns: plan.Columns, Events: mapped, RowCount: live, DeleteCount: deletes, CreatedAt: model.NowISO(),
 	}, nil
 }
 
-func (m *Manager) applyWALBatch(ctx context.Context, ws model.Workspace, job *model.CDCJob, wal *WAL, seq int64, batch *WALBatch) error {
+func (m *Manager) applyWALBatch(ctx context.Context, ws model.Workspace, job *model.CDCJob, wal *WAL, seq int64, batch *WALBatch, plan MappingPlan) error {
 	freshJob, err := m.Store.GetCDCJob(ctx, ws.ID, job.ID)
 	if err != nil {
 		return err
@@ -386,14 +402,14 @@ func (m *Manager) applyWALBatch(ctx context.Context, ws model.Workspace, job *mo
 	liveCount := batch.RowCount
 	deleteCount := batch.DeleteCount
 	if batch.Mode == "incremental" {
-		rows, live, deletes, ferr := FoldEvents(batch.Events, batch.Columns, job.PrimaryKeys)
+		rows, live, deletes, ferr := FoldEvents(batch.Events, plan.Columns, plan.TargetPKs)
 		if ferr != nil {
 			return ferr
 		}
 		liveCount, deleteCount = live, deletes
 		path := filepath.Join(batchDir, "batch.parquet")
 		if len(rows) > 0 {
-			if _, werr := m.Engine.WriteParquet(ctx, path, "cdc_batch", StageColumns(batch.Columns), rows); werr != nil {
+			if _, werr := m.Engine.WriteParquet(ctx, path, "cdc_batch", StageColumns(plan.Columns), rows); werr != nil {
 				return werr
 			}
 			files = []string{path}
@@ -407,7 +423,8 @@ func (m *Manager) applyWALBatch(ctx context.Context, ws model.Workspace, job *mo
 	inputHash := hashFiles(files)
 	defBytes, _ := json.Marshal(map[string]any{
 		"jobId": job.ID, "connectionId": job.ConnectionID, "sourceSchema": job.SourceSchema, "sourceTable": job.SourceTable,
-		"targetTable": job.TargetTable, "primaryKeys": job.PrimaryKeys, "mode": "cdc",
+		"targetTable": job.TargetTable, "primaryKeys": job.PrimaryKeys, "targetPrimaryKeys": plan.TargetPKs,
+		"columnMappings": job.ColumnMappings, "mode": "cdc",
 	})
 	defHash := sha256Hex(defBytes)
 	candidateHash := sha256Hex([]byte(strings.Join([]string{job.ID, batch.BatchKey, batch.Mode, batch.PositionStart, batch.PositionEnd, defHash, inputHash}, "|")))
@@ -455,7 +472,7 @@ func (m *Manager) applyWALBatch(ctx context.Context, ws model.Workspace, job *mo
 	if uerr != nil {
 		return uerr
 	}
-	return m.publishBatchLocked(ctx, ws, job, wal, seq, batch, batchRow, files, liveCount, deleteCount, inputHash, defHash, candidateHash, totalSize, assetID, versionNo, expectedParentVersion, exists, versionID)
+	return m.publishBatchLocked(ctx, ws, job, wal, seq, batch, batchRow, files, liveCount, deleteCount, inputHash, defHash, candidateHash, totalSize, assetID, versionNo, expectedParentVersion, exists, versionID, plan.TargetPKs)
 }
 
 func (m *Manager) lockWorkspace(wsID string) func() {
@@ -468,13 +485,13 @@ func (m *Manager) lockWorkspace(wsID string) func() {
 // publishBatchLocked serializes publication creation/confirmation across all
 // CDC streams of a workspace so two streams never leave competing pending
 // publications in the same DuckLake catalog.
-func (m *Manager) publishBatchLocked(ctx context.Context, ws model.Workspace, job *model.CDCJob, wal *WAL, seq int64, batch *WALBatch, batchRow model.CDCBatch, files []string, liveCount, deleteCount int64, inputHash, defHash, candidateHash string, totalSize int64, assetID string, versionNo int, expectedParentVersion string, exists bool, versionID string) error {
+func (m *Manager) publishBatchLocked(ctx context.Context, ws model.Workspace, job *model.CDCJob, wal *WAL, seq int64, batch *WALBatch, batchRow model.CDCBatch, files []string, liveCount, deleteCount int64, inputHash, defHash, candidateHash string, totalSize int64, assetID string, versionNo int, expectedParentVersion string, exists bool, versionID string, targetPKs []string) error {
 	unlock := m.lockWorkspace(ws.ID)
 	defer unlock()
 	entryKey := batch.BatchKey
 	effPK := ""
-	if len(job.PrimaryKeys) > 0 {
-		effPK = job.PrimaryKeys[0]
+	if len(targetPKs) > 0 {
+		effPK = targetPKs[0]
 	}
 	payloadHash := sha256Hex([]byte(strings.Join([]string{
 		entryKey, "cdc", job.TargetSchema, job.TargetTable, assetID, versionID, candidateHash, defHash, inputHash,
@@ -489,7 +506,7 @@ func (m *Manager) publishBatchLocked(ctx context.Context, ws model.Workspace, jo
 		IsNewAsset: !exists, ExpectedParentVersion: expectedParentVersion,
 		CandidateFiles: files, CandidateHash: candidateHash, DefinitionHash: defHash, InputHash: inputHash,
 		PayloadHash: payloadHash, RowCount: liveCount, SizeBytes: totalSize,
-		JobID: job.ID, PrimaryKeys: job.PrimaryKeys, RunKey: batch.BatchKey, BatchKey: batch.BatchKey,
+		JobID: job.ID, PrimaryKeys: targetPKs, RunKey: batch.BatchKey, BatchKey: batch.BatchKey,
 		WatermarkStart: batch.PositionStart, WatermarkEnd: batch.PositionEnd,
 		RawRowCount: liveCount + deleteCount, PublishedAt: now,
 	}
@@ -507,7 +524,7 @@ func (m *Manager) publishBatchLocked(ctx context.Context, ws model.Workspace, jo
 			ExpectedPrevWatermark:   job.PublishedPosition, ExpectedPrevBatchID: job.ConfirmedBatchID,
 			ExpectedPrevBatchKey: job.ConfirmedBatchKey, ExpectedParentAssetID: job.CurrentAssetID,
 			WatermarkStart: batch.PositionStart, WatermarkEnd: batch.PositionEnd,
-			RawRowCount: liveCount + deleteCount, Mode: batch.Mode, PrimaryKey: effPK, PrimaryKeys: job.PrimaryKeys,
+			RawRowCount: liveCount + deleteCount, Mode: batch.Mode, PrimaryKey: effPK, PrimaryKeys: targetPKs,
 			Description: description, Folder: "ODS / 贴源层", Entries: []model.DuckLakePublicationEntry{entry},
 			Status: "pending",
 		}

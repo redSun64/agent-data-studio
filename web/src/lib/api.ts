@@ -1,3 +1,5 @@
+import type { ColumnMapping } from "@/types/studio";
+
 const API_BASE = "/api";
 
 let accessToken = "";
@@ -99,6 +101,7 @@ export interface CDCJob {
   targetTable: string;
   primaryKeys: string[];
   columns?: { name: string; type: string; nullable?: boolean }[];
+  columnMappings?: ColumnMapping[];
   status: string;
   slotName?: string;
   publicationName?: string;
@@ -478,6 +481,7 @@ export const api = {
       sourceTable: string;
       targetTable?: string;
       primaryKeys?: string[];
+      columnMappings?: ColumnMapping[];
       start?: boolean;
     },
   ) =>

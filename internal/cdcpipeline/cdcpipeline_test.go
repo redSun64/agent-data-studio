@@ -144,3 +144,95 @@ func TestPostgresTypeMappingAndText(t *testing.T) {
 		t.Errorf("bool conversion: %#v", v)
 	}
 }
+
+func TestMappingPlanRenameTransformAndDrop(t *testing.T) {
+	cols := []model.Column{
+		{Name: "id", Type: "BIGINT"},
+		{Name: "name", Type: "VARCHAR"},
+		{Name: "phone", Type: "VARCHAR"},
+		{Name: "amount", Type: "BIGINT"},
+	}
+	mappings := []model.SyncColumnMapping{
+		{SourceColumn: "id", TargetColumn: "order_id", TargetType: "BIGINT", Enabled: true, Transform: "passthrough"},
+		{SourceColumn: "name", TargetColumn: "customer_name", TargetType: "VARCHAR", Enabled: true, Transform: "passthrough"},
+		{SourceColumn: "phone", TargetColumn: "phone_mask", TargetType: "VARCHAR", Enabled: true, Transform: "mask_phone"},
+		{SourceColumn: "amount", TargetColumn: "amount", TargetType: "BIGINT", Enabled: false, Transform: "drop"},
+	}
+	plan, err := BuildMappingPlan(cols, []string{"id"}, mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.TargetPKs) != 1 || plan.TargetPKs[0] != "order_id" {
+		t.Fatalf("unexpected target pk: %#v", plan.TargetPKs)
+	}
+	if len(plan.Columns) != 3 {
+		t.Fatalf("want 3 target cols, got %#v", plan.Columns)
+	}
+	row := plan.MapRow(map[string]any{"id": int64(7), "name": "alice", "phone": "13812345678", "amount": int64(99)})
+	if row["order_id"] != int64(7) || row["customer_name"] != "alice" || row["phone_mask"] != "138****5678" {
+		t.Fatalf("unexpected mapped row: %#v", row)
+	}
+	if _, ok := row["amount"]; ok {
+		t.Fatalf("dropped column should not be emitted: %#v", row)
+	}
+	if _, ok := row["phone"]; ok {
+		t.Fatalf("source name should not be emitted after rename: %#v", row)
+	}
+}
+
+func TestMappingPlanRejectsDroppedPrimaryKey(t *testing.T) {
+	cols := []model.Column{{Name: "id", Type: "BIGINT"}, {Name: "name", Type: "VARCHAR"}}
+	mappings := []model.SyncColumnMapping{
+		{SourceColumn: "id", TargetColumn: "id", TargetType: "BIGINT", Enabled: false, Transform: "passthrough"},
+		{SourceColumn: "name", TargetColumn: "name", TargetType: "VARCHAR", Enabled: true, Transform: "passthrough"},
+	}
+	if _, err := BuildMappingPlan(cols, []string{"id"}, mappings); err == nil {
+		t.Fatal("expected dropped primary key error")
+	}
+}
+
+func TestMappingPlanEventsFoldOnTargetContract(t *testing.T) {
+	cols := []model.Column{
+		{Name: "id", Type: "BIGINT"},
+		{Name: "email", Type: "VARCHAR"},
+		{Name: "note", Type: "VARCHAR"},
+	}
+	mappings := []model.SyncColumnMapping{
+		{SourceColumn: "id", TargetColumn: "user_id", TargetType: "BIGINT", Enabled: true, Transform: "passthrough"},
+		{SourceColumn: "email", TargetColumn: "email_masked", TargetType: "VARCHAR", Enabled: true, Transform: "mask_email"},
+		{SourceColumn: "note", TargetColumn: "note_hash", TargetType: "VARCHAR", Enabled: true, Transform: "sha256"},
+	}
+	plan, err := BuildMappingPlan(cols, []string{"id"}, mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []Event{
+		{Op: OpInsert, PK: map[string]any{"id": int64(1)}, Row: map[string]any{"id": int64(1), "email": "alice@example.com", "note": "hello"}},
+		{Op: OpUpdate, PK: map[string]any{"id": int64(1)}, Row: map[string]any{"id": int64(1), "email": "bob@example.com", "note": "world"}},
+		{Op: OpDelete, PK: map[string]any{"id": int64(2)}},
+	}
+	mapped := make([]Event, 0, len(events))
+	for _, ev := range events {
+		mev, err := plan.MapEvent(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mapped = append(mapped, mev)
+	}
+	rows, live, del, err := FoldEvents(mapped, plan.Columns, plan.TargetPKs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live != 1 || del != 1 || len(rows) != 2 {
+		t.Fatalf("want live=1 del=1 rows=2, got %d/%d/%d", live, del, len(rows))
+	}
+	if rows[0]["user_id"] != int64(1) || rows[0]["email_masked"] != "b***@example.com" {
+		t.Fatalf("unexpected folded row: %#v", rows[0])
+	}
+	if rows[0]["note_hash"] != "486ea46224d1bb4f" {
+		t.Fatalf("unexpected sha256[:16]: %#v", rows[0]["note_hash"])
+	}
+	if rows[1]["user_id"] != int64(2) || rows[1][CDCDeletedColumn] != true {
+		t.Fatalf("unexpected tombstone: %#v", rows[1])
+	}
+}

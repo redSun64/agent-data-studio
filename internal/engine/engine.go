@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,6 +64,12 @@ func quoteString(s string) string {
 
 func normalizeType(t string) string {
 	u := strings.ToUpper(strings.TrimSpace(t))
+	if strings.HasPrefix(u, "DECIMAL(") || strings.HasPrefix(u, "NUMERIC(") {
+		return u
+	}
+	if strings.HasPrefix(u, "VARCHAR(") {
+		return "VARCHAR"
+	}
 	switch u {
 	case "INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "UBIGINT":
 		return "BIGINT"
@@ -84,6 +91,23 @@ func NormalizeColumnType(t string) string { return normalizeType(t) }
 func driverValue(v any, colType string) any {
 	if v == nil {
 		return nil
+	}
+	if strings.HasPrefix(colType, "DECIMAL(") || strings.HasPrefix(colType, "NUMERIC(") {
+		switch x := v.(type) {
+		case float64:
+			return x
+		case float32:
+			return float64(x)
+		case int:
+			return float64(x)
+		case int64:
+			return float64(x)
+		case string:
+			if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
+				return f
+			}
+		}
+		return v
 	}
 	switch colType {
 	case "BIGINT":

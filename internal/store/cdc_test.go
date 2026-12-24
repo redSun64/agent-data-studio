@@ -119,3 +119,39 @@ func TestConfirmCDCPublicationAtomic(t *testing.T) {
 		t.Fatal("reset should delete batches")
 	}
 }
+
+func TestCDCJobColumnMappingsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "ads.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ws, err := st.CreateWorkspace(ctx, model.Workspace{Slug: "cdc-mapping", Name: "cdc", DuckLakeEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := model.NowISO()
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO connections (id, workspace_id, name, kind, dialect, purpose, created_at, updated_at) VALUES ('c1', ?, 'mysql', 'mysql', 'mysql', 'sync', ?, ?)`, ws.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	mappings := []model.SyncColumnMapping{
+		{SourceColumn: "id", SourceType: "BIGINT", TargetColumn: "order_id", TargetType: "BIGINT", Enabled: true, Transform: "passthrough"},
+		{SourceColumn: "phone", SourceType: "VARCHAR", TargetColumn: "phone_mask", TargetType: "VARCHAR", Enabled: true, Transform: "mask_phone"},
+	}
+	job, err := st.CreateCDCJob(ctx, model.CDCJob{
+		WorkspaceID: ws.ID, ConnectionID: "c1", Name: "orders_cdc", SourceSchema: "shop", SourceTable: "orders",
+		TargetSchema: "main", TargetTable: "orders", PrimaryKeys: []string{"id"}, ColumnMappings: mappings,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetCDCJob(ctx, ws.ID, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.ColumnMappings) != 2 || got.ColumnMappings[0].TargetColumn != "order_id" || got.ColumnMappings[1].Transform != "mask_phone" {
+		t.Fatalf("mappings not persisted: %#v", got.ColumnMappings)
+	}
+}
+

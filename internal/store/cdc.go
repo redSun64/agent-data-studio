@@ -12,16 +12,16 @@ import (
 )
 
 const cdcJobCols = `id, workspace_id, connection_id, name, description, source_schema, source_table, target_schema, target_table,
-primary_keys_json, schema_json, status, slot_name, publication_name, persisted_position, applied_position, published_position,
+primary_keys_json, schema_json, column_mappings_json, status, slot_name, publication_name, persisted_position, applied_position, published_position,
 current_asset_id, current_version_id, confirmed_batch_id, confirmed_batch_key, confirmed_publication_id, last_error,
 last_run_at, created_at, updated_at`
 
 func scanCDCJob(row interface{ Scan(...any) error }) (model.CDCJob, error) {
 	var j model.CDCJob
-	var pks, schema string
+	var pks, schema, mappings string
 	err := row.Scan(
 		&j.ID, &j.WorkspaceID, &j.ConnectionID, &j.Name, &j.Description, &j.SourceSchema, &j.SourceTable,
-		&j.TargetSchema, &j.TargetTable, &pks, &schema, &j.Status, &j.SlotName, &j.PublicationName,
+		&j.TargetSchema, &j.TargetTable, &pks, &schema, &mappings, &j.Status, &j.SlotName, &j.PublicationName,
 		&j.PersistedPosition, &j.AppliedPosition, &j.PublishedPosition, &j.CurrentAssetID, &j.CurrentVersionID,
 		&j.ConfirmedBatchID, &j.ConfirmedBatchKey, &j.ConfirmedPublicationID, &j.LastError, &j.LastRunAt,
 		&j.CreatedAt, &j.UpdatedAt,
@@ -36,6 +36,10 @@ func scanCDCJob(row interface{ Scan(...any) error }) (model.CDCJob, error) {
 	_ = json.Unmarshal([]byte(schema), &j.Columns)
 	if j.Columns == nil {
 		j.Columns = []model.Column{}
+	}
+	_ = json.Unmarshal([]byte(mappings), &j.ColumnMappings)
+	if j.ColumnMappings == nil {
+		j.ColumnMappings = []model.SyncColumnMapping{}
 	}
 	return j, nil
 }
@@ -102,15 +106,19 @@ func (s *Store) CreateCDCJob(ctx context.Context, j model.CDCJob) (model.CDCJob,
 	if j.Columns == nil {
 		j.Columns = []model.Column{}
 	}
+	if j.ColumnMappings == nil {
+		j.ColumnMappings = []model.SyncColumnMapping{}
+	}
 	pks, _ := json.Marshal(j.PrimaryKeys)
 	cols, _ := json.Marshal(j.Columns)
+	mappings, _ := json.Marshal(j.ColumnMappings)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO cdc_jobs (id, workspace_id, connection_id, name, description, source_schema, source_table,
-		target_schema, target_table, primary_keys_json, schema_json, status, slot_name, publication_name, persisted_position,
+		target_schema, target_table, primary_keys_json, schema_json, column_mappings_json, status, slot_name, publication_name, persisted_position,
 		applied_position, published_position, current_asset_id, current_version_id, confirmed_batch_id, confirmed_batch_key,
 		confirmed_publication_id, last_error, last_run_at, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		j.ID, j.WorkspaceID, j.ConnectionID, j.Name, j.Description, j.SourceSchema, j.SourceTable,
-		j.TargetSchema, j.TargetTable, string(pks), string(cols), j.Status, j.SlotName, j.PublicationName,
+		j.TargetSchema, j.TargetTable, string(pks), string(cols), string(mappings), j.Status, j.SlotName, j.PublicationName,
 		j.PersistedPosition, j.AppliedPosition, j.PublishedPosition, j.CurrentAssetID, j.CurrentVersionID,
 		j.ConfirmedBatchID, j.ConfirmedBatchKey, j.ConfirmedPublicationID, j.LastError, j.LastRunAt, now, now)
 	if err != nil {
@@ -134,12 +142,16 @@ func (s *Store) UpdateCDCJobConfig(ctx context.Context, j model.CDCJob) (model.C
 		return j, fmt.Errorf("CDC 任务运行中，请先停止再修改")
 	}
 	now := model.NowISO()
+	if j.ColumnMappings == nil {
+		j.ColumnMappings = []model.SyncColumnMapping{}
+	}
 	pks, _ := json.Marshal(j.PrimaryKeys)
 	cols, _ := json.Marshal(j.Columns)
+	mappings, _ := json.Marshal(j.ColumnMappings)
 	res, err := s.db.ExecContext(ctx, `UPDATE cdc_jobs SET connection_id=?, name=?, description=?, source_schema=?, source_table=?,
-		target_schema=?, target_table=?, primary_keys_json=?, schema_json=?, updated_at=? WHERE workspace_id=? AND id=?`,
+		target_schema=?, target_table=?, primary_keys_json=?, schema_json=?, column_mappings_json=?, updated_at=? WHERE workspace_id=? AND id=?`,
 		j.ConnectionID, j.Name, j.Description, j.SourceSchema, j.SourceTable, j.TargetSchema, j.TargetTable,
-		string(pks), string(cols), now, j.WorkspaceID, j.ID)
+		string(pks), string(cols), string(mappings), now, j.WorkspaceID, j.ID)
 	if err != nil {
 		return j, err
 	}

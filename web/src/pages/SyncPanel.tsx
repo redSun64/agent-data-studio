@@ -425,6 +425,7 @@ export function SyncPanel() {
   const [cdcSourceKey, setCdcSourceKey] = useState("");
   const [cdcTargetTable, setCdcTargetTable] = useState("");
   const [cdcPrimaryKey, setCdcPrimaryKey] = useState("");
+  const [cdcMappings, setCdcMappings] = useState<ColumnMapping[]>([]);
   const [wizardStep, setWizardStep] = useState(0);
   const [wizardSourceId, setWizardSourceId] = useState("");
   const [wizardTableQuery, setWizardTableQuery] = useState("");
@@ -696,6 +697,7 @@ export function SyncPanel() {
     setCdcSourceKey("");
     setCdcTargetTable("");
     setCdcPrimaryKey("");
+    setCdcMappings([]);
     setManualTable({
       schema: defaultSchemaForConnection(connById(initialConn)) || "",
       table: "",
@@ -713,7 +715,7 @@ export function SyncPanel() {
   const wizardTables = wizardConn?.tables || [];
   const wizardSteps =
     wizardScenario === "cdc"
-      ? ["1. 数据源", "2. 选表与主键", "3. 确认并启动"]
+      ? ["1. 数据源", "2. 选表与主键", "3. 字段映射", "4. 确认并启动"]
       : WIZARD_STEPS;
 
   useEffect(() => {
@@ -765,13 +767,30 @@ export function SyncPanel() {
       return;
     }
     const current = tables.find((t) => tableKey(t) === cdcSourceKey);
-    if (current) return;
+    if (current) {
+      const currentCols = new Set(current.columns.map((c) => c.name.toLowerCase()));
+      if (!cdcMappings.length || cdcMappings.some((m) => !currentCols.has(m.sourceColumn.toLowerCase()))) {
+        setCdcMappings(defaultMappingsForTable(current));
+      }
+      return;
+    }
     const first = tables[0];
     setCdcSourceKey(tableKey(first));
     setCdcTargetTable(`raw_${first.name}`);
     setCdcPrimaryKey(defaultPrimaryKeyForTable(first));
+    setCdcMappings(defaultMappingsForTable(first));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wizardOpen, wizardScenario, wizardConn?.id, wizardTables.length]);
+
+  const chooseCdcTable = (t: TableSchema) => {
+    const k = tableKey(t);
+    if (k !== cdcSourceKey) {
+      setCdcMappings(defaultMappingsForTable(t));
+    }
+    setCdcSourceKey(k);
+    setCdcTargetTable(`raw_${t.name}`);
+    setCdcPrimaryKey(defaultPrimaryKeyForTable(t));
+  };
 
   const selectedWizardStreams = useMemo(
     () => Object.values(wizardStreams).filter((s) => s.enabled),
@@ -793,6 +812,12 @@ export function SyncPanel() {
     selectedWizardStreams.find((s) => tableKey(s.table) === wizardActiveMapKey) ||
     selectedWizardStreams[0];
   const cdcSelectedTable = wizardTables.find((t) => tableKey(t) === cdcSourceKey);
+  const cdcActiveMappings = cdcMappings.filter((m) => m.enabled && m.transform !== "drop");
+  const cdcEffectivePk = (() => {
+    const srcPk = cdcPrimaryKey || (cdcSelectedTable ? defaultPrimaryKeyForTable(cdcSelectedTable) : "");
+    const hit = cdcActiveMappings.find((m) => m.sourceColumn.toLowerCase() === srcPk.toLowerCase());
+    return hit?.targetColumn || srcPk;
+  })();
   const filteredCdcTables = useMemo(() => {
     const q = wizardTableQuery.trim().toLowerCase();
     if (!q) return wizardTables;
@@ -935,6 +960,7 @@ export function SyncPanel() {
         sourceTable,
         targetTable,
         primaryKeys: primaryKey ? [primaryKey] : undefined,
+        columnMappings: wizardTables.length > 0 && cdcMappings.length > 0 ? cdcMappings : undefined,
         start,
       });
       toast.success(start ? "实时同步任务已创建并启动，正在建立一致快照" : "实时同步任务已保存");
@@ -2160,9 +2186,7 @@ export function SyncPanel() {
                                 key={k}
                                 className={selected ? "bg-teal-600/[0.04]" : "cursor-pointer hover:bg-muted/30"}
                                 onClick={() => {
-                                  setCdcSourceKey(k);
-                                  setCdcTargetTable(`raw_${t.name}`);
-                                  setCdcPrimaryKey(defaultPrimaryKeyForTable(t));
+                                  chooseCdcTable(t);
                                 }}
                               >
                                 <td className="p-2.5 text-center" onClick={(e) => e.stopPropagation()}>
@@ -2170,9 +2194,7 @@ export function SyncPanel() {
                                     type="radio"
                                     checked={selected}
                                     onChange={() => {
-                                      setCdcSourceKey(k);
-                                      setCdcTargetTable(`raw_${t.name}`);
-                                      setCdcPrimaryKey(defaultPrimaryKeyForTable(t));
+                                      chooseCdcTable(t);
                                     }}
                                     className="h-3.5 w-3.5 accent-teal-600"
                                   />
@@ -2272,8 +2294,27 @@ export function SyncPanel() {
               </div>
             )}
 
-            {/* Step 2 (CDC): confirm & start */}
+            {/* Step 2 (CDC): Column Mapping */}
             {wizardStep === 2 && wizardScenario === "cdc" && (
+              <div className="space-y-3">
+                {cdcSelectedTable ? (
+                  <ColumnMappingEditor
+                    productionMode
+                    streamLabel={`${cdcSelectedTable.schema}.${cdcSelectedTable.name} → main.${cdcTargetTable || `raw_${cdcSelectedTable.name}`}`}
+                    mappings={cdcMappings}
+                    defaultMappings={defaultMappingsForTable(cdcSelectedTable)}
+                    onChange={(next) => setCdcMappings(next)}
+                  />
+                ) : (
+                  <div className="rounded-lg border border-dashed p-8 text-center text-[12.5px] text-muted-foreground">
+                    手动填表模式默认全列透传；刷新表元数据后可配置字段映射。
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Step 3 (CDC): confirm & start */}
+            {wizardStep === 3 && wizardScenario === "cdc" && (
               <div className="space-y-4">
                 <div className="rounded-lg border bg-muted/20 p-3.5 space-y-2 text-[12.5px]">
                   <div className="flex items-center gap-2 font-medium">
@@ -2285,6 +2326,10 @@ export function SyncPanel() {
                       <div>
                         {wizardConn?.name} · {cdcSelectedTable.schema}.{cdcSelectedTable.name} → main.
                         {cdcTargetTable || `raw_${cdcSelectedTable.name}`} · PK {cdcPrimaryKey || defaultPrimaryKeyForTable(cdcSelectedTable)}
+                        {cdcEffectivePk &&
+                        cdcEffectivePk !== (cdcPrimaryKey || defaultPrimaryKeyForTable(cdcSelectedTable))
+                          ? ` → ${cdcEffectivePk}`
+                          : ""}
                       </div>
                     ) : manualTable.table ? (
                       <div>
@@ -2294,6 +2339,11 @@ export function SyncPanel() {
                     ) : (
                       <div>尚未选择表</div>
                     )}
+                    <div>
+                      {cdcSelectedTable
+                        ? `字段映射：保留 ${cdcActiveMappings.length} / ${cdcMappings.length} 列（快照与增量共用）`
+                        : "字段映射：全列透传（手动填表模式）"}
+                    </div>
                     <div>存储：DuckLake（本地 Parquet 事务表 + 历史快照）</div>
                     <div>首次启动：自动建立一致快照，随后持续消费源端增量日志</div>
                   </div>
@@ -2462,6 +2512,23 @@ export function SyncPanel() {
                     } else {
                       if (!manualTable.table.trim()) return toast.error("请填写源表名");
                       if (!manualTable.primaryKey.trim()) return toast.error("请填写主键列");
+                    }
+                  }
+                  if (wizardStep === 2 && wizardScenario === "cdc" && cdcSelectedTable) {
+                    if (!cdcMappings.length) return toast.error("请配置字段映射");
+                    if (!cdcActiveMappings.length) return toast.error("字段映射至少需要保留一列");
+                    const seenDst = new Set<string>();
+                    for (const m of cdcActiveMappings) {
+                      const dst = (m.targetColumn || m.sourceColumn).trim();
+                      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(dst)) {
+                        return toast.error(`目标列名非法: ${dst || m.sourceColumn}`);
+                      }
+                      const key = dst.toLowerCase();
+                      if (seenDst.has(key)) return toast.error(`目标列名重复: ${dst}`);
+                      seenDst.add(key);
+                    }
+                    if (cdcPrimaryKey && !cdcActiveMappings.some((m) => m.sourceColumn.toLowerCase() === cdcPrimaryKey.toLowerCase())) {
+                      return toast.error("主键列必须在字段映射中保留并启用");
                     }
                   }
                   setWizardStep((s) => s + 1);

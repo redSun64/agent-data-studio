@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -12,6 +13,8 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/store"
 )
+
+var cdcTargetTypeRe = regexp.MustCompile(`(?i)^(BIGINT|INT|INTEGER|SMALLINT|TINYINT|DOUBLE|FLOAT|REAL|BOOLEAN|BOOL|DATE|TIMESTAMP|VARCHAR|TEXT|STRING|DECIMAL\(\d{1,3},\d{1,3}\))$`)
 
 func (s *Server) cdcSchema(ctx context.Context, ws model.Workspace, conn model.Connection, job model.CDCJob) ([]model.Column, []string, error) {
 	connector, err := cdcpipeline.NewConnector(s.cfg.DataDir, conn, job)
@@ -51,6 +54,79 @@ func validateCDCJob(j model.CDCJob, conn model.Connection, ws model.Workspace) e
 	for _, pk := range j.PrimaryKeys {
 		if !validSQLIdent(pk) {
 			return errors.New("主键字段必须是合法标识符")
+		}
+	}
+	return nil
+}
+
+// validateCDCMappings validates user-supplied column mappings against the
+// source schema and ensures every source primary key survives the mapping.
+func validateCDCMappings(mappings []model.SyncColumnMapping, cols []model.Column, pks []string) error {
+	if len(mappings) == 0 {
+		return nil
+	}
+	sourceCols := map[string]string{}
+	for _, c := range cols {
+		sourceCols[strings.ToLower(c.Name)] = c.Name
+	}
+	isPK := func(name string) bool {
+		for _, pk := range pks {
+			if strings.EqualFold(pk, name) {
+				return true
+			}
+		}
+		return false
+	}
+	seenTarget := map[string]bool{}
+	kept := 0
+	pkKept := map[string]bool{}
+	for _, m := range mappings {
+		if !m.Enabled || strings.EqualFold(strings.TrimSpace(m.Transform), "drop") {
+			continue
+		}
+		src := strings.TrimSpace(m.SourceColumn)
+		dst := strings.TrimSpace(m.TargetColumn)
+		if dst == "" {
+			dst = src
+		}
+		if src == "" {
+			return errors.New("字段映射源列名不能为空")
+		}
+		actualSrc, ok := sourceCols[strings.ToLower(src)]
+		if !ok {
+			return errors.New("字段映射源列不存在: " + src)
+		}
+		if !validSQLIdent(dst) {
+			return errors.New("字段映射目标列名非法: " + dst)
+		}
+		k := strings.ToLower(dst)
+		if seenTarget[k] {
+			return errors.New("字段映射存在重复的目标列名: " + dst)
+		}
+		seenTarget[k] = true
+		tr := strings.ToLower(strings.TrimSpace(m.Transform))
+		switch tr {
+		case "", "passthrough", "mask_phone", "mask_email", "sha256":
+		case "expr":
+			return errors.New("CDC 字段映射暂不支持表达式转换")
+		default:
+			return errors.New("不支持的字段转换方式: " + m.Transform)
+		}
+		tt := strings.TrimSpace(m.TargetType)
+		if tt != "" && !cdcTargetTypeRe.MatchString(tt) {
+			return errors.New("字段映射目标类型不支持: " + tt)
+		}
+		kept++
+		if isPK(actualSrc) {
+			pkKept[strings.ToLower(actualSrc)] = true
+		}
+	}
+	if kept == 0 {
+		return errors.New("字段映射至少需要保留一列")
+	}
+	for _, pk := range pks {
+		if !pkKept[strings.ToLower(pk)] {
+			return errors.New("主键列必须在字段映射中保留: " + pk)
 		}
 	}
 	return nil
@@ -143,6 +219,10 @@ func (s *Server) handleCreateCDCJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := validateCDCMappings(j.ColumnMappings, cols, j.PrimaryKeys); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
 	j.Columns = cols
 	j.Status = "stopped"
 	saved, err := s.store.CreateCDCJob(r.Context(), j)
@@ -211,6 +291,9 @@ func (s *Server) handleUpdateCDCJob(w http.ResponseWriter, r *http.Request) {
 	if len(j.PrimaryKeys) == 0 {
 		j.PrimaryKeys = existing.PrimaryKeys
 	}
+	if j.ColumnMappings == nil {
+		j.ColumnMappings = existing.ColumnMappings
+	}
 	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "CDC 任务引用的连接不存在")
@@ -231,6 +314,24 @@ func (s *Server) handleUpdateCDCJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(j.PrimaryKeys) == 0 {
 		j.PrimaryKeys = sourcePKs
+	}
+	if len(j.PrimaryKeys) == 0 {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "源表没有主键，暂不支持无主键表的 CDC")
+		return
+	}
+	colSet := map[string]bool{}
+	for _, c := range cols {
+		colSet[strings.ToLower(c.Name)] = true
+	}
+	for _, pk := range j.PrimaryKeys {
+		if !colSet[strings.ToLower(pk)] {
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", "主键列在源表中不存在: "+pk)
+			return
+		}
+	}
+	if err := validateCDCMappings(j.ColumnMappings, cols, j.PrimaryKeys); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
 	}
 	j.Columns = cols
 	saved, err := s.store.UpdateCDCJobConfig(r.Context(), j)
