@@ -308,6 +308,70 @@ func (s *Server) handlePatchWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ws)
 }
 
+func (s *Server) handleRenameAssetFolder(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	var req struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	from := strings.TrimSpace(req.From)
+	to := strings.TrimSpace(req.To)
+	if from == "" || to == "" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "目录名称不能为空")
+		return
+	}
+	if to == "未分组" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "「未分组」为内置分组，不能重命名")
+		return
+	}
+	updated, err := s.store.RenameAssetFolder(r.Context(), ws.ID, from, to)
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "conflict", "目录已存在: "+to)
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "目录不存在或已被删除: "+from)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	s.audit(ws.ID, "admin", "info", principalFrom(r).Actor, "rename_asset_folder", from, 0, "重命名目录「"+from+"」为「"+to+"」")
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteAssetFolder(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "目录名称不能为空")
+		return
+	}
+	if name == "未分组" {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "「未分组」为内置分组，不能删除")
+		return
+	}
+	updated, err := s.store.DeleteAssetFolder(r.Context(), ws.ID, name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	s.audit(ws.ID, "admin", "warn", principalFrom(r).Actor, "delete_asset_folder", name, 0, "删除目录「"+name+"」")
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ws := workspaceFrom(r)
 	s.hub.ServeSSE(w, r, ws.ID)

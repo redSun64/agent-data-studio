@@ -99,6 +99,8 @@ func (s *Server) routes() http.Handler {
 			ws.Use(s.workspaceContext)
 			ws.Get("/", s.handleGetWorkspace)
 			ws.Patch("/", s.handlePatchWorkspace)
+			ws.Post("/folders/rename", s.handleRenameAssetFolder)
+			ws.Post("/folders/delete", s.handleDeleteAssetFolder)
 			ws.Get("/events", s.handleEvents)
 			ws.Get("/connections", s.handleListConnections)
 			ws.Post("/connections", s.handleCreateConnection)

@@ -140,6 +140,16 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(input),
     }),
+  renameAssetFolder: (ws: string, from: string, to: string) =>
+    request<BackendWorkspaceSummary>(`/workspaces/${encodeURIComponent(ws)}/folders/rename`, {
+      method: "POST",
+      body: JSON.stringify({ from, to }),
+    }),
+  deleteAssetFolder: (ws: string, name: string) =>
+    request<BackendWorkspaceSummary>(`/workspaces/${encodeURIComponent(ws)}/folders/delete`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
 
   previewImport: (ws: string, file: File) => {
     const form = new FormData();

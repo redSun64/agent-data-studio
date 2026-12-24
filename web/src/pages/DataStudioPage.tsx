@@ -11,6 +11,7 @@ import {
   KeyRound,
   Layers,
   Link2,
+  Pencil,
   Play,
   Plus,
   Save,
@@ -122,6 +123,8 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
   const [openTables, setOpenTables] = useState<string[]>([]);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const [folderDialogMode, setFolderDialogMode] = useState<"create" | "rename">("create");
+  const [renamingFolder, setRenamingFolder] = useState("");
 
   // SQL / model editor state
   const [sql, write] = useState(firstModel?.sql ?? initialSql(initialBase));
@@ -260,6 +263,11 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
   const groupedModels = useMemo(() => {
     const keyword = q.trim().toLowerCase();
     const map = new Map<string, SqlModel[]>();
+    if (!keyword) {
+      for (const f of w.assetFolders ?? []) {
+        if (f) map.set(f, []);
+      }
+    }
     for (const m of w.models) {
       if (keyword && ![m.name, m.folder, m.description].join(" ").toLowerCase().includes(keyword)) {
         continue;
@@ -275,7 +283,7 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
       ...entries.filter(([k]) => k !== UNGROUPED_KEY),
       ...(ungrouped && ungrouped[1].length > 0 ? [ungrouped] : []),
     ];
-  }, [w.models, folders, q]);
+  }, [w.models, w.assetFolders, q]);
 
   function openCatalogAsset(assetId: string) {
     if (isCatalog) setOpenedAssetId(assetId);
@@ -345,10 +353,63 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
     });
   }
 
+  function openCreateFolder() {
+    setFolderDialogMode("create");
+    setRenamingFolder("");
+    setNewFolderName("");
+    setNewFolderOpen(true);
+  }
+
+  function openRenameFolder(folder: string) {
+    setFolderDialogMode("rename");
+    setRenamingFolder(folder);
+    setNewFolderName(folder);
+    setNewFolderOpen(true);
+  }
+
   function handleAddFolder() {
     const trimmed = newFolderName.trim();
     if (!trimmed) return toast.error("请输入目录名称");
-    if (trimmed === UNGROUPED_LABEL || folders.includes(trimmed)) return toast.error("目录已存在");
+    if (trimmed === UNGROUPED_LABEL) return toast.error("「未分组」为内置分组，请使用其他名称");
+    if (folderDialogMode === "rename") {
+      const from = renamingFolder;
+      if (!from) return;
+      if (trimmed === from) {
+        setNewFolderOpen(false);
+        return;
+      }
+      if (folders.includes(trimmed)) return toast.error("目录已存在");
+      if (production) {
+        void (async () => {
+          try {
+            await api.renameAssetFolder(w.id, from, trimmed);
+            await refreshWorkspace(w.id);
+            setOpenFolders((prev) =>
+              prev.includes(from) ? [...new Set(prev.map((f) => (f === from ? trimmed : f)))] : prev,
+            );
+            setOutputFolder((cur) => (cur === from ? trimmed : cur));
+            setNewFolderOpen(false);
+            toast.success(`已重命名目录「${from}」为「${trimmed}」`);
+          } catch (e) {
+            toast.error(e instanceof Error ? e.message : String(e));
+          }
+        })();
+        return;
+      }
+      patch({
+        assetFolders: [...new Set(folders.map((f) => (f === from ? trimmed : f)))],
+        assets: allAssets.map((a) => (a.folder === from ? { ...a, folder: trimmed } : a)),
+        models: w.models.map((m) => (m.folder === from ? { ...m, folder: trimmed } : m)),
+      });
+      setOpenFolders((prev) =>
+        prev.includes(from) ? [...new Set(prev.map((f) => (f === from ? trimmed : f)))] : prev,
+      );
+      setOutputFolder((cur) => (cur === from ? trimmed : cur));
+      setNewFolderOpen(false);
+      toast.success(`已重命名目录「${from}」为「${trimmed}」`);
+      return;
+    }
+    if (folders.includes(trimmed)) return toast.error("目录已存在");
     if (production) {
       void (async () => {
         try {
@@ -371,21 +432,38 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
     toast.success(`已创建目录「${trimmed}」`);
   }
 
-  function handleRemoveEmptyFolder(folder: string) {
+  function handleDeleteFolder(folder: string) {
+    const modelCount = w.models.filter((m) => m.folder === folder).length;
+    const assetCount = allAssets.filter((a) => a.folder === folder).length;
+    if (modelCount + assetCount > 0) {
+      if (!confirm(`删除目录「${folder}」？其中 ${modelCount} 个模型、${assetCount} 张表将移至「未分组」。`)) return;
+    }
     if (production) {
       void (async () => {
         try {
-          await api.patchWorkspace(w.id, { assetFolders: folders.filter((f) => f !== folder) });
+          await api.deleteAssetFolder(w.id, folder);
           await refreshWorkspace(w.id);
-          toast.success(`已删除空目录「${folder}」`);
+          setOpenFolders((prev) => prev.filter((f) => f !== folder));
+          setOutputFolder((cur) => (cur === folder ? UNGROUPED_KEY : cur));
+          toast.success(
+            modelCount + assetCount > 0
+              ? `已删除目录「${folder}」，内容已移至「未分组」`
+              : `已删除目录「${folder}」`,
+          );
         } catch (e) {
           toast.error(e instanceof Error ? e.message : String(e));
         }
       })();
       return;
     }
-    patch({ assetFolders: folders.filter((f) => f !== folder) });
-    toast.success(`已删除空目录「${folder}」`);
+    patch({
+      assetFolders: folders.filter((f) => f !== folder),
+      assets: allAssets.map((a) => (a.folder === folder ? { ...a, folder: "" } : a)),
+      models: w.models.map((m) => (m.folder === folder ? { ...m, folder: "" } : m)),
+    });
+    setOpenFolders((prev) => prev.filter((f) => f !== folder));
+    setOutputFolder((cur) => (cur === folder ? UNGROUPED_KEY : cur));
+    toast.success(`已删除目录「${folder}」`);
   }
 
   const createToolFromAsset = (asset: DataAsset) =>
@@ -767,7 +845,7 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
           </Button>
         )}
         {!isSql && (
-          <Button size="sm" variant="outline" onClick={() => setNewFolderOpen(true)}>
+          <Button size="sm" variant="outline" onClick={openCreateFolder}>
             <FolderPlus />
             新建目录
           </Button>
@@ -829,7 +907,7 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                     </span>
                     <div className="flex items-center gap-0.5">
                       <button
-                        onClick={() => setNewFolderOpen(true)}
+                        onClick={openCreateFolder}
                         title="新建目录"
                         className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                       >
@@ -886,6 +964,24 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                               >
                                 <Plus className="h-3 w-3" />
                               </button>
+                              {!isUngrouped && (
+                                <>
+                                  <button
+                                    onClick={() => openRenameFolder(group)}
+                                    title={`重命名目录「${label}」`}
+                                    className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteFolder(group)}
+                                    title={`删除目录「${label}」`}
+                                    className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-destructive"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </>
+                              )}
                             </div>
                             <span className="pr-1 text-[12px] text-muted-foreground tabular-nums group-hover/folder:hidden">
                               {entries.length}
@@ -1008,7 +1104,7 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                     {!isSource && (
                       <div className="flex items-center gap-0.5">
                         <button
-                          onClick={() => setNewFolderOpen(true)}
+                          onClick={openCreateFolder}
                           title="新建目录"
                           className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
@@ -1023,12 +1119,12 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                       const isUngrouped = group === UNGROUPED_KEY;
                       const label = isUngrouped ? UNGROUPED_LABEL : group;
                       const isFolderOpen = openFolders.includes(group) || q.trim().length > 0;
-                      const hasModelInFolder = w.models.some((m) => m.folder === group);
                       return (
                         <div key={group}>
                           <div className="group/folder flex h-7 w-full items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted">
                             <button
                               onClick={() => toggleFolder(group)}
+                              title={isUngrouped ? "未分组为内置分组，不可重命名或删除" : undefined}
                               className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium text-foreground"
                             >
                               {isFolderOpen ? (
@@ -1053,11 +1149,18 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                               )}
                               <span className="flex-1 truncate">{label}</span>
                             </button>
-                            {!isSource && !isUngrouped && entries.length === 0 && !hasModelInFolder && (
+                            {!isSource && !isUngrouped && (
                               <div className="hidden items-center gap-0.5 group-hover/folder:flex">
                                 <button
-                                  onClick={() => handleRemoveEmptyFolder(group)}
-                                  title={`删除空目录「${label}」`}
+                                  onClick={() => openRenameFolder(group)}
+                                  title={`重命名目录「${label}」`}
+                                  className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteFolder(group)}
+                                  title={`删除目录「${label}」`}
                                   className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-destructive"
                                 >
                                   <Trash2 className="h-3 w-3" />
@@ -1945,13 +2048,18 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
       <Dialog open={newFolderOpen} onOpenChange={setNewFolderOpen}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
-            <DialogTitle>新建目录</DialogTitle>
-            <DialogDescription>用于给 SQL 模型和数据表分组，如「销售分析」「财务报表」；分层不是强制的。</DialogDescription>
+            <DialogTitle>{folderDialogMode === "rename" ? "重命名目录" : "新建目录"}</DialogTitle>
+            <DialogDescription>
+              {folderDialogMode === "rename"
+                ? "重命名后，该目录下的 SQL 模型与数据表会一并迁移到新名称。"
+                : "用于给 SQL 模型和数据表分组，如「销售分析」「财务报表」；分层不是强制的。"}
+            </DialogDescription>
           </DialogHeader>
           <Input
             autoFocus
             value={newFolderName}
             placeholder="例如：运营分析"
+            onFocus={(e) => e.currentTarget.select()}
             onChange={(e) => setNewFolderName(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleAddFolder()}
           />
@@ -1959,7 +2067,7 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
             <Button variant="outline" onClick={() => setNewFolderOpen(false)}>
               取消
             </Button>
-            <Button onClick={handleAddFolder}>创建目录</Button>
+            <Button onClick={handleAddFolder}>{folderDialogMode === "rename" ? "保存" : "创建目录"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
