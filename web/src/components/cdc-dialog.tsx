@@ -177,7 +177,7 @@ export function CdcJobsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[86vh] max-w-4xl overflow-y-auto">
+      <DialogContent className="max-h-[86vh] w-[94vw] overflow-y-auto sm:max-w-4xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Activity className="h-4 w-4 text-teal-600" /> CDC 实时同步
@@ -191,10 +191,10 @@ export function CdcJobsDialog({
           <div className="rounded-lg border p-3">
             <div className="mb-2 text-[13px] font-medium">新建 CDC 管道</div>
             <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
+              <div className="min-w-0 space-y-1">
                 <Label className="text-[12px]">源连接</Label>
                 <Select value={connId} onValueChange={setConnId}>
-                  <SelectTrigger>
+                  <SelectTrigger className="w-full min-w-0 [&_[data-slot=select-value]]:truncate">
                     <SelectValue placeholder="选择 MySQL / PostgreSQL 同步连接" />
                   </SelectTrigger>
                   <SelectContent>
@@ -206,15 +206,15 @@ export function CdcJobsDialog({
                   </SelectContent>
                 </Select>
               </div>
-              <div className="space-y-1">
+              <div className="min-w-0 space-y-1">
                 <Label className="text-[12px]">源 Schema / 数据库</Label>
                 <Input value={sourceSchema} onChange={(e) => setSourceSchema(e.target.value)} placeholder="public 或数据库名" />
               </div>
-              <div className="space-y-1">
+              <div className="min-w-0 space-y-1">
                 <Label className="text-[12px]">源表</Label>
                 <Input value={sourceTable} onChange={(e) => setSourceTable(e.target.value)} placeholder="orders" />
               </div>
-              <div className="space-y-1">
+              <div className="min-w-0 space-y-1">
                 <Label className="text-[12px]">目标表（DuckLake）</Label>
                 <Input
                   value={targetTable}

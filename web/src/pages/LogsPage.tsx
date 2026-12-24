@@ -166,7 +166,7 @@ export function LogsPage() {
             <TabsTrigger value="all">全部 ({workspace.auditEvents.length})</TabsTrigger>
             <TabsTrigger value="run">工作流运行</TabsTrigger>
             <TabsTrigger value="sync">同步运行</TabsTrigger>
-            <TabsTrigger value="cdc">CDC 位点</TabsTrigger>
+            <TabsTrigger value="cdc">CDC 任务</TabsTrigger>
             <TabsTrigger value="mcp">MCP 调用</TabsTrigger>
             <TabsTrigger value="admin">管理与审批</TabsTrigger>
           </TabsList>
@@ -236,3 +236,4 @@ export function LogsPage() {
     </div>
   );
 }
+

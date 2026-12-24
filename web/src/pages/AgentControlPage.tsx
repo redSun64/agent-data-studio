@@ -24,7 +24,7 @@ const MCP_TOOLS = [
 
 export function AgentControlPage() {
   const { workspace, dispatch, production, refreshWorkspace } = useStudio();
-  const [keyLabel, setKeyLabel] = useState("fde-agent-key");
+  const [keyLabel, setKeyLabel] = useState("agent-key");
   const [simRunning, setSimRunning] = useState(false);
   const [simSteps, setSimSteps] = useState<{ label: string; detail: string }[]>([]);
 
@@ -84,7 +84,7 @@ export function AgentControlPage() {
           const cr = await api.createChangeRequest(workspace.id, {
             title: `新增工作流 ${name}（Control MCP 草稿）`,
             summary: "Agent 提交的只读查询工作流草稿，等待人工审核后才会应用。",
-            agentName: "fde-copilot",
+            agentName: "ads-copilot",
             targetType: "workflow",
             action: "create",
             risk: "low",
@@ -121,7 +121,7 @@ export function AgentControlPage() {
               id: `cr-sim-${Date.now()}`,
               title: "新增工具 query_vip_repurchase_summary（演练生成）",
               summary: "Agent 自动探测 DuckDB 资产并生成带参数绑定的会员复购汇总工具草稿，试跑通过。",
-              agentName: "fde-copilot-sim",
+              agentName: "ads-copilot-sim",
               targetType: "tool",
               action: "create",
               risk: "low",

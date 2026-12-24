@@ -154,7 +154,7 @@ func (s *Server) handleCreateCDCJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
-	s.audit(ws.ID, "admin", "info", principalFrom(r).Actor, "create_cdc_job", saved.Name, 0, "新建 CDC 任务 "+saved.SourceSchema+"."+saved.SourceTable)
+	s.audit(ws.ID, "cdc", "info", principalFrom(r).Actor, "create_cdc_job", saved.Name, 0, "新建 CDC 任务 "+saved.SourceSchema+"."+saved.SourceTable)
 	if req.Start {
 		if err := s.cdc.StartJob(r.Context(), ws.ID, saved.ID); err != nil {
 			writeError(w, http.StatusUnprocessableEntity, "start_failed", err.Error())
@@ -238,7 +238,7 @@ func (s *Server) handleUpdateCDCJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	s.audit(ws.ID, "admin", "info", principalFrom(r).Actor, "update_cdc_job", saved.Name, 0, "更新 CDC 任务配置")
+	s.audit(ws.ID, "cdc", "info", principalFrom(r).Actor, "update_cdc_job", saved.Name, 0, "更新 CDC 任务配置")
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -259,7 +259,7 @@ func (s *Server) handleDeleteCDCJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
-	s.audit(ws.ID, "admin", "warn", principalFrom(r).Actor, "delete_cdc_job", id, 0, "删除 CDC 任务")
+	s.audit(ws.ID, "cdc", "warn", principalFrom(r).Actor, "delete_cdc_job", id, 0, "删除 CDC 任务")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -275,7 +275,7 @@ func (s *Server) handleStartCDCJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	j, _ := s.store.GetCDCJob(r.Context(), ws.ID, id)
-	s.audit(ws.ID, "admin", "info", principalFrom(r).Actor, "start_cdc_job", id, 0, "启动 CDC 任务")
+	s.audit(ws.ID, "cdc", "info", principalFrom(r).Actor, "start_cdc_job", id, 0, "启动 CDC 任务")
 	writeJSON(w, http.StatusOK, j)
 }
 
@@ -291,7 +291,7 @@ func (s *Server) handleStopCDCJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	j, _ := s.store.GetCDCJob(r.Context(), ws.ID, id)
-	s.audit(ws.ID, "admin", "info", principalFrom(r).Actor, "stop_cdc_job", id, 0, "停止 CDC 任务")
+	s.audit(ws.ID, "cdc", "info", principalFrom(r).Actor, "stop_cdc_job", id, 0, "停止 CDC 任务")
 	writeJSON(w, http.StatusOK, j)
 }
 
@@ -303,7 +303,7 @@ func (s *Server) handleResetCDCJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	j, _ := s.store.GetCDCJob(r.Context(), ws.ID, id)
-	s.audit(ws.ID, "admin", "warn", principalFrom(r).Actor, "reset_cdc_job", id, 0, "复位 CDC 位点并清理本地 WAL")
+	s.audit(ws.ID, "cdc", "warn", principalFrom(r).Actor, "reset_cdc_job", id, 0, "复位 CDC 位点并清理本地 WAL")
 	writeJSON(w, http.StatusOK, j)
 }
 
