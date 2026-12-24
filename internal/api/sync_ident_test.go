@@ -10,12 +10,12 @@ func TestValidateSyncJobSourceIdentifiers(t *testing.T) {
 	mysqlConn := model.Connection{
 		Kind:     "mysql",
 		Family:   model.FamilyMySQL,
-		Database: "geek-special-job",
+		Database: "app-orders-db",
 	}
 
 	valid := model.SyncJob{
 		Name:         "work_ticket_sync",
-		SourceSchema: "geek-special-job",
+		SourceSchema: "app-orders-db",
 		SourceTable:  "work_ticket",
 		TargetTable:  "raw_work_ticket",
 		PrimaryKey:   "id",

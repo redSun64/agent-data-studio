@@ -6,7 +6,7 @@
 - 后端由 Go 管理工作空间、资产与版本、任务、调度、鉴权及审计。SQLite 保存控制状态，DuckDB 执行查询。dlt 抽取到 Parquet，dbt-duckdb 在隔离运行目录构建模型。工作流以 go-workflows 持久执行，发布版本供 MCP 和 SQL 消费。
 - 工作台已支持文件导入、数据源、生产同步向导、资产与 SQL、MCP 发布、DAG、运行实例、补跑、YAML 与人工审核。连接用途区分只读直连与入仓同步。同步向导可以选用已有连接，也可以在第一步创建连接并自动选中。
 - DuckLake 已默认对默认与新建工作空间启用，可在「工作空间设置」页面直接查看 Catalog 状态、切换开关或执行恢复。试点用独立 SQLite catalog 和本地 Parquet，验证了原始表和模型分别发布、历史快照、发布中断恢复、位点对账、MCP 发布与回滚。现有 Parquet 资产继续按既有引用读取。详见[接入与试点记录](DUCKLAKE_INTEGRATION.md)。
-- 镜像已移除历史未使用的 MCP Toolbox 二进制及 `ADS_TOOLBOX_BIN`，直连查询/直连工具统一由 Go 原生驱动执行；`internal/api/sync.go` 与 `dlt_runner.py` 已放宽外部源 Schema/表名允许连字符 `-` 与 `$`（如 MySQL 数据库 `geek-special-job`），仍通过方言引用符安全转义。
+- 镜像已移除历史未使用的 MCP Toolbox 二进制及 `ADS_TOOLBOX_BIN`，直连查询/直连工具统一由 Go 原生驱动执行；`internal/api/sync.go` 与 `dlt_runner.py` 已放宽外部源 Schema/表名允许连字符 `-` 与 `$`（如 MySQL 数据库 `app-orders-db`），仍通过方言引用符安全转义。
 - 数据源支持 PostgreSQL、MySQL/MariaDB、SQL Server，另提供 OceanBase 的 MySQL 模式及 Kingbase 的 PostgreSQL 兼容路径。VM 实测 PostgreSQL、MariaDB、SQL Server，含绑定查询、工具、DuckLake 入仓及同水位重放。OceanBase、Kingbase 仅通过协议夹具验证。详见[数据源能力和验收边界](MULTIDATASOURCE.md)。
 - Oracle、达梦、Redis、HTTP 仍是待接入项。原生 Binlog/WAL 采集、DuckLake 与 S3 的发布验证、长时间稳定性和容量数据也仍待完善。
 
@@ -16,7 +16,7 @@
 
 ## 开发与交付
 
-1. 先读 `D:/agent-home/AGENTS.md`（本机可用时）、仓库 README 和 [TODO](TODO.md)。前端使用现有 shadcn/ui 组件与字体，生产路径以真实 API 返回为准。
+1. 先读仓库 README、[TODO](TODO.md) 与相关模块文档。前端使用现有 shadcn/ui 组件与字体，生产路径以真实 API 返回为准。
 2. Windows 维护源码，优先通过 Linux VM 构建含 DuckDB 的 Go 服务。完整镜像包含前端、Python 运行时和扩展。使用独立 Docker 容器、网络和数据卷做开发验证。
 3. 开发阶段直接合入 `main`，保留可核对的提交。每次改动做相关快速测试与一个真实小样本。交付汇报提交 SHA、启动方式、已验证和待验证事项。性能压测集中到最后。
 4. 本地体验地址为 `http://127.0.0.1:5178/`。仅在本次任务授权更新时切换预览镜像，升级时保留当前数据卷，清理数据单独遵循用户指示。

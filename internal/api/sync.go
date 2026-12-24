@@ -30,7 +30,7 @@ func validSQLIdent(s string) bool {
 }
 
 // validSourceIdent allows hyphens and '$' in external source schema/database
-// and table names (e.g. MySQL databases like "geek-special-job"). All SQL
+// and table names (e.g. MySQL databases like "app-orders-db"). All SQL
 // construction quotes identifiers using the dialect's quote character.
 func validSourceIdent(s string) bool {
 	if s == "" || len(s) > 128 {
