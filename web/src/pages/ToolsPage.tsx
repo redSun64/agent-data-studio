@@ -339,9 +339,10 @@ export function ToolsPage() {
     if (production) {
       try {
         const exists = workspace.tools.some((t) => t.id === draft.id);
+        const payload = next;
         const saved = (exists
-          ? await api.updateTool(workspace.id, draft.id, next)
-          : await api.createTool(workspace.id, next)) as unknown as ToolDef;
+          ? await api.updateTool(workspace.id, draft.id, payload)
+          : await api.createTool(workspace.id, payload)) as unknown as ToolDef;
         await refreshWorkspace(workspace.id);
         setDraft(saved);
         toast.success(`已保存工具草稿：${saved.name}`);
@@ -854,13 +855,20 @@ export function ToolsPage() {
                 <div className="min-w-0 space-y-1.5">
                   <div className="flex items-center justify-between">
                     <Label className="text-2xs">内置交互视图（MCP App · 可选）</Label>
+                    {!production && (
                     <button
                       onClick={() => dispatch({ type: "SET_PAGE", page: "apps" })}
                       className="inline-flex items-center gap-1 text-3xs text-muted-foreground hover:text-foreground"
                     >
                       内置组件库 <ExternalLink className="h-2.5 w-2.5" />
                     </button>
+                    )}
                   </div>
+                  {production ? (
+                    <div className="flex h-9 items-center rounded-lg border bg-muted/30 px-3 text-[12px] text-muted-foreground">
+                      交互视图 / MCP App 尚未接入生产 API（当前已禁用）
+                    </div>
+                  ) : (
                   <div className="flex min-w-0 items-center gap-2">
                     <Select
                       value={draft.hasApp && draft.uiConfig ? draft.uiConfig.chartType : "__none__"}
@@ -932,11 +940,12 @@ export function ToolsPage() {
                       </Button>
                     )}
                   </div>
+                  )}
                 </div>
               </div>
 
               {/* Inline Built-in UI Component Config */}
-              {draft.hasApp && draft.uiConfig && (
+              {!production && draft.hasApp && draft.uiConfig && (
                 <div className="rounded-lg border bg-muted/20 p-3.5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -1323,7 +1332,7 @@ export function ToolsPage() {
                 </div>
 
                 {/* Channel 2: For MCP App UI rendering */}
-                {draft.hasApp && (
+                {!production && draft.hasApp && (
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-teal-600/5 border-teal-600/20 px-3 py-2.5">
                     <div className="space-y-0.5">
                       <div className="text-[12px] font-medium text-foreground">
@@ -1546,7 +1555,7 @@ export function ToolsPage() {
                           SQL
                         </TabsTrigger>
                       )}
-                      {draft?.hasApp && (
+                      {!production && draft?.hasApp && (
                         <TabsTrigger value="app" className="text-[12px]">
                           UI 预览
                         </TabsTrigger>
@@ -1602,7 +1611,7 @@ export function ToolsPage() {
                       </pre>
                     </TabsContent>
                   )}
-                  {draft?.hasApp && draft.uiConfig && (
+                  {!production && draft?.hasApp && draft.uiConfig && (
                     <TabsContent value="app" className="mt-2 space-y-2">
                       <div className="flex flex-wrap items-center gap-1">
                         {BUILTIN_UI_OPTIONS.map((opt) => (

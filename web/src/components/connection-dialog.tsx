@@ -148,6 +148,7 @@ type Props = {
 };
 
 export function ConnectionDialog(props: Props) {
+  const { production } = useStudio();
   const [driver, choose] = useState(drivers.find((d) => d.kind === props.existing?.kind));
   const [pickedKind, setPickedKind] = useState<ConnectorKind | undefined>(props.existing?.kind);
   const [category, setCategory] = useState<CategoryId>("all");
@@ -156,12 +157,15 @@ export function ConnectionDialog(props: Props) {
   const listRef = useRef<HTMLDivElement>(null);
 
   const availableDrivers = useMemo(() => {
+    if (production) {
+      return drivers.filter((d) => d.kind === "postgres");
+    }
     if (props.usage === "analytics") return drivers;
     if (props.usage === "sync") return drivers.filter((d) => !d.directOnly);
     return drivers.filter(
       (d) => !props.purpose || (props.purpose === "cdc_database" ? d.cdc : !d.directOnly),
     );
-  }, [props.purpose, props.usage]);
+  }, [production, props.purpose, props.usage]);
 
   const visibleCategories = useMemo(
     () =>
@@ -238,18 +242,24 @@ export function ConnectionDialog(props: Props) {
           </DialogTitle>
           <DialogDescription>
             {driver
-              ? props.usage === "analytics"
-                ? "分析直连数据源：用于只读 SQL 查询与 MCP 工具，必须指定数据库。"
-                : props.usage === "sync" || props.purpose
-                  ? "同步数据源：仅用于数据集成选表与入仓，不暴露为 MCP 工具。"
-                  : "仅模拟连接，请勿输入真实凭据。"
-              : props.usage === "analytics"
-                ? "选择分析直连数据库或服务（只读 SQL / MCP 工具）；CSV / Excel 文件请从「导入文件」上传。"
-                : props.usage === "sync"
-                  ? "选择用于数据同步入仓的数据库（MySQL / PostgreSQL / 达梦等），保存后归入同步数据源。"
-                  : props.purpose
-                    ? "按分类筛选支持同步的数据源，保存后将直接选中。"
-                    : "按分类选择外部数据库或服务；CSV / Excel 文件请从「导入文件」上传。"}
+              ? production
+                ? props.usage === "analytics"
+                  ? "分析直连数据源：当前版本仅支持 PostgreSQL，只读 SQL 与 MCP 工具，必须指定数据库。"
+                  : "同步数据源：当前版本仅支持 PostgreSQL，仅用于数据集成选表与入仓，不暴露为 MCP 工具。"
+                : props.usage === "analytics"
+                  ? "分析直连数据源：用于只读 SQL 查询与 MCP 工具，必须指定数据库。"
+                  : props.usage === "sync" || props.purpose
+                    ? "同步数据源：仅用于数据集成选表与入仓，不暴露为 MCP 工具。"
+                    : "仅模拟连接，请勿输入真实凭据。"
+              : production
+                ? "当前版本外部连接仅支持 PostgreSQL；CSV / Excel 文件请从「导入文件」上传。"
+                : props.usage === "analytics"
+                  ? "选择分析直连数据库或服务（只读 SQL / MCP 工具）；CSV / Excel 文件请从「导入文件」上传。"
+                  : props.usage === "sync"
+                    ? "选择用于数据同步入仓的数据库（MySQL / PostgreSQL / 达梦等），保存后归入同步数据源。"
+                    : props.purpose
+                      ? "按分类筛选支持同步的数据源，保存后将直接选中。"
+                      : "按分类选择外部数据库或服务；CSV / Excel 文件请从「导入文件」上传。"}
           </DialogDescription>
         </DialogHeader>
         {driver ? (
@@ -582,11 +592,20 @@ function Form({
             port: +port,
             password,
           };
-          if (c) await api.updateConnection(w.id, c.id, payload);
-          else await api.createConnection(w.id, payload);
+          const saved = c
+            ? await api.updateConnection(w.id, c.id, payload)
+            : await api.createConnection(w.id, payload);
+          const savedConn: Connection = {
+            ...next,
+            ...(saved as Partial<Connection>),
+            id: String((saved as any)?.id || next.id),
+            tables: Array.isArray((saved as any)?.tables)
+              ? ((saved as any).tables as Connection["tables"])
+              : next.tables,
+          };
           await refreshWorkspace(w.id);
           toast.success(c ? "连接已更新" : "已添加 " + next.name);
-          onSaved?.(next);
+          onSaved?.(savedConn);
           onClose();
         } catch (e) {
           toast.error(e instanceof Error ? e.message : String(e));

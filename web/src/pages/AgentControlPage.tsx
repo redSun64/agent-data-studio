@@ -157,7 +157,7 @@ export function AgentControlPage() {
           <CardHeader className="pb-2 flex flex-row items-center justify-between">
             <CardTitle className="flex items-center gap-2 text-xs font-semibold">
               <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
-              Control MCP 执行回执（实时演练）
+              Control MCP 执行回执
             </CardTitle>
             {!simRunning && (
               <Button size="sm" variant="outline" className="h-7 text-2xs" onClick={() => dispatch({ type: "SET_CHANGE_DRAWER", open: true })}>
@@ -192,7 +192,7 @@ export function AgentControlPage() {
                 key={p.id}
                 onClick={() => {
                   dispatch({ type: "SET_AUTONOMY_POLICY", policy: p.id });
-                  toast.success(`自主权策略已切换为：${p.title}`);
+                  if (!production) toast.success(`自主权策略已切换为：${p.title}`);
                 }}
                 className={`rounded-lg border p-4 text-left transition-colors ${
                   active ? "border-primary bg-muted/45" : "hover:bg-muted/25"
@@ -252,7 +252,7 @@ export function AgentControlPage() {
                     label: keyLabel || "agent-key",
                     scopes: ["catalog:read", "pipeline:draft", "tool:draft", "dry_run"],
                   });
-                  toast.success(`已签发 Control Key：${keyLabel}`);
+                  if (!production) toast.success(`已签发 Control Key：${keyLabel}`);
                 }}
               >
                 生成 Key

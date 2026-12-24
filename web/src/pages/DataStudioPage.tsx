@@ -898,7 +898,9 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                                     >
                                       {m.name}
                                     </span>
-                                    <span className="shrink-0 text-[11.5px] text-muted-foreground">草稿</span>
+                                    <span className="shrink-0 text-[11.5px] text-muted-foreground">
+                                      {m.status === "published" ? "已物化" : "草稿"}
+                                    </span>
                                   </div>
                                   {desc && (
                                     <div className="mt-0.5 truncate pl-5 text-[11.5px] leading-[16px] text-muted-foreground">
@@ -1182,8 +1184,10 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
               <Button
                 size="sm"
                 variant="outline"
-                disabled={!name || !sql}
+                disabled={production || !name || !sql}
+                title={production ? "当前版本暂不支持保存查询，请保存为 SQL 模型" : undefined}
                 onClick={() => {
+                  if (production) return;
                   patch({
                     queries: [{ name, sql, connectionId: conn }, ...queries.filter((x) => x.name !== name)],
                   });
@@ -1191,7 +1195,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                 }}
               >
                 <Save />
-                保存查询
+                {production ? "保存查询（暂不可用）" : "保存查询"}
               </Button>
               {!model && !isSource && (
                 <Button size="sm" variant="outline" onClick={() => openSaveModelDialog(true)}>
@@ -1292,14 +1296,22 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                     value={newTestCol}
                     onChange={(e) => setNewTestCol(e.target.value)}
                   />
-                  <select
-                    className="h-7 rounded-md border bg-background px-1.5 text-[12px]"
+                  <Select
                     value={newTestType}
-                    onChange={(e) => setNewTestType(e.target.value as ModelTest["type"])}
+                    onValueChange={(value) => setNewTestType(value as ModelTest["type"])}
                   >
-                    <option value="not_null">not_null</option>
-                    <option value="unique">unique</option>
-                  </select>
+                    <SelectTrigger className="h-7 w-32 text-[12px]" aria-label="模型测试类型">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="not_null" className="text-[12px]">
+                        not_null
+                      </SelectItem>
+                      <SelectItem value="unique" className="text-[12px]">
+                        unique
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
                   <Button
                     size="xs"
                     variant="outline"
@@ -1423,6 +1435,18 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                   onSubmit={(e) => {
                     e.preventDefault();
                     const description = String(new FormData(e.currentTarget).get("description")).trim();
+                    if (production) {
+                      void (async () => {
+                        try {
+                          await api.patchAsset(w.id, activeAsset.id, { description });
+                          await refreshWorkspace(w.id);
+                          toast.success("说明已保存");
+                        } catch (err) {
+                          toast.error(err instanceof Error ? err.message : String(err));
+                        }
+                      })();
+                      return;
+                    }
                     patch({
                       assets: allAssets.map((x) => (x.id === activeAsset.id ? { ...x, description } : x)),
                       models: activeAsset.modelId

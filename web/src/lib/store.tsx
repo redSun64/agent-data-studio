@@ -1663,6 +1663,19 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
         })();
         return;
       }
+      case "SET_ENDPOINT_AUTH": {
+        void (async () => {
+          try {
+            await api.updateEndpoint(ws.id, action.endpointId, { authMode: action.authMode });
+            await refreshWorkspace(ws.id);
+            toast.success(`端点鉴权已更新为：${action.authMode === "token" ? "Bearer Token" : "公开访问"}`);
+          } catch (e) {
+            fail(e);
+            await refreshWorkspace(ws.id).catch(() => undefined);
+          }
+        })();
+        return;
+      }
       case "UPSERT_ENDPOINT": {
         void (async () => {
           try {
@@ -1714,6 +1727,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
           try {
             await api.deleteEndpoint(ws.id, action.endpointId);
             await refreshWorkspace(ws.id);
+            toast.info("端点已删除");
           } catch (e) {
             fail(e);
           }
@@ -1774,6 +1788,7 @@ export function StudioProvider({ children }: { children: React.ReactNode }) {
           try {
             await api.patchWorkspace(ws.id, { autonomyPolicy: action.policy });
             await refreshWorkspace(ws.id);
+            toast.success("自主权策略已更新");
           } catch (e) {
             fail(e);
           }

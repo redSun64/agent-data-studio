@@ -665,6 +665,12 @@ export function FlowPage() {
                 </div>
 
                 {/* 3. Manual / Cross-Workflow Output Name Dependencies */}
+                {production ? (
+                  <div className="space-y-1 border-t pt-3.5 text-[12px] text-muted-foreground">
+                    <div className="font-medium text-foreground">跨工作流输出依赖（当前已禁用）</div>
+                    <div>当前真实执行器尚未实现跨工作流输出名校验与等待，生产模式已隐藏该入口，避免保存后不生效。</div>
+                  </div>
+                ) : (
                 <div className="space-y-2 border-t pt-3.5">
                   <div className="text-[12px] font-medium text-foreground">
                     手动添加上游输出名 ({node.externalDeps?.length ?? 0})
@@ -722,8 +728,15 @@ export function FlowPage() {
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* Cross-cycle self-dependency */}
+                {production ? (
+                  <div className="space-y-1 border-t pt-3.5 text-[12px] text-muted-foreground">
+                    <div className="font-medium text-foreground">跨周期自依赖（当前已禁用）</div>
+                    <div>当前调度器按业务日幂等执行，尚未实现上一周期成功门控，生产模式已禁用该开关。</div>
+                  </div>
+                ) : (
                 <div className="flex items-center justify-between border-t pt-3.5">
                   <div className="space-y-0.5">
                     <div className="text-[12px] font-medium text-foreground">跨周期自依赖</div>
@@ -734,6 +747,7 @@ export function FlowPage() {
                     onCheckedChange={(dependsOnPrev) => modify({ dependsOnPrev })}
                   />
                 </div>
+                )}
 
                 {children.length > 0 && (
                   <div className="space-y-1.5 border-t pt-3.5">

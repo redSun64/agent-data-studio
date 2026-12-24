@@ -47,7 +47,9 @@ export function ChangeRequestsDrawer() {
           <div className="space-y-4">
             {pending.length === 0 && (
               <div className="rounded-lg border border-dashed p-8 text-center text-xs text-muted-foreground">
-                当前没有待审核的 Agent 变更。可前往「AI 协同」页点击「演练 Agent 流程」生成一条示例变更。
+                {production
+                  ? "当前没有待审核的 Agent 变更。可前往「AI 协同」页提交 Agent 草稿，或通过 Control MCP 提交变更申请。"
+                  : "当前没有待审核的 Agent 变更。可前往「AI 协同」页点击「演练 Agent 流程」生成一条示例变更。"}
               </div>
             )}
             {pending.map((cr) => (

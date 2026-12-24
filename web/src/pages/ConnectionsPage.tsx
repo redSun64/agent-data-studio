@@ -103,7 +103,7 @@ export function ConnectionsPage() {
         createdBy: "human",
       },
     });
-    toast.success(`已基于 ${conn.name}${tableName ? `.${tableName}` : ""} 创建工具草稿`);
+    if (!production) toast.success(`已基于 ${conn.name}${tableName ? `.${tableName}` : ""} 创建工具草稿`);
   };
 
   return (
@@ -194,7 +194,8 @@ export function ConnectionsPage() {
           </TableHeader>
           <TableBody>
             {matches.map((c) => {
-              const pipes = workspace.pipelines.filter((p) => p.sourceId === c.id).length,
+              const syncJobs = (workspace.syncJobs ?? []).filter((j) => j.connectionId === c.id).length;
+              const pipes = workspace.pipelines.filter((p) => p.sourceId === c.id).length + syncJobs,
                 tools = workspace.tools.filter((t) => t.connectionId === c.id).length,
                 queries = workspace.queries?.filter((x) => x.connectionId === c.id).length ?? 0;
               const used = pipes || tools || queries;
@@ -382,6 +383,15 @@ export function ConnectionsPage() {
                         }}
                       >
                         任务 · {p.name}
+                      </Button>
+                    </div>
+                  ))}
+                {(workspace.syncJobs ?? [])
+                  .filter((j) => j.connectionId === conn.id)
+                  .map((j) => (
+                    <div key={j.id}>
+                      <Button variant="link" onClick={() => go("pipelines", "sync/" + j.id)}>
+                        同步任务 · {j.name}
                       </Button>
                     </div>
                   ))}

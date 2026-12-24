@@ -242,7 +242,11 @@ export function YamlPage() {
     <div className="space-y-5">
       <PageHeader
         title="YAML 配置"
-        description="整个 Agent Data Studio 工作空间的统一声明式 Spec（存储介质配置 + Agent 策略 + 数据源 + 同步管道 + SQL 加工 + 工具 + 视图 + 端点），Git 版本化与 Control MCP 共享同一份定义。"
+        description={
+          production
+            ? "正式版 ads.io/v1 资源校验与应用；生产 API 当前仅支持工作流与 SQL 模型资源的声明式变更，其余资源段仅随工作空间只读展示。"
+            : "整个 Agent Data Studio 工作空间的统一声明式 Spec（存储介质配置 + Agent 策略 + 数据源 + 同步管道 + SQL 加工 + 工具 + 视图 + 端点），Git 版本化与 Control MCP 共享同一份定义。"
+        }
         actions={
           <>
             <CopyButton text={text} label="复制 YAML" size="sm" />
@@ -250,9 +254,14 @@ export function YamlPage() {
               variant="outline"
               size="sm"
               className="gap-1.5"
-              onClick={() => toast.success(`已导出 ${workspace.slug}-full-bundle.zip（含 HTML App 资产）`)}
+              disabled={production}
+              title={production ? "导出 ZIP 尚未接入生产 API" : undefined}
+              onClick={() => {
+                if (production) return;
+                toast.success(`已导出 ${workspace.slug}-full-bundle.zip（含 HTML App 资产）`);
+              }}
             >
-              <FileArchive className="h-3.5 w-3.5" /> 导出 ZIP
+              <FileArchive className="h-3.5 w-3.5" /> 导出 ZIP{production ? "（暂不可用）" : ""}
             </Button>
             <Button
               variant="outline"
@@ -281,17 +290,25 @@ export function YamlPage() {
         }
       />
 
+      {production && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5 text-[12px] leading-[18px] text-amber-800 dark:text-amber-300">
+          生产模式当前仅校验与应用 <span className="font-mono">workflows</span> 与 <span className="font-mono">models</span> 段；
+          sources / syncJobs / tools / endpoints 等段落只读展示，不会因应用 YAML 而修改。
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Tabs value={section} onValueChange={(v) => setSection(v as SectionKey)}>
-          <TabsList>
-            <TabsTrigger value="all">全部模块</TabsTrigger>
-            <TabsTrigger value="sources">数据源 ({srcCount})</TabsTrigger>
-            <TabsTrigger value="pipelines">同步管道 ({workspace.pipelines.length})</TabsTrigger>
-            <TabsTrigger value="models">SQL 加工 ({workspace.models.length})</TabsTrigger>
-            <TabsTrigger value="tools">工具与视图 ({workspace.tools.length})</TabsTrigger>
-            <TabsTrigger value="endpoints">端点 ({workspace.endpoints.length})</TabsTrigger>
-          </TabsList>
-        </Tabs>
+        {!production && (
+          <Tabs value={section} onValueChange={(v) => setSection(v as SectionKey)}>
+            <TabsList>
+              <TabsTrigger value="all">全部模块</TabsTrigger>
+              <TabsTrigger value="sources">数据源 ({srcCount})</TabsTrigger>
+              <TabsTrigger value="pipelines">同步管道 ({workspace.pipelines.length})</TabsTrigger>
+              <TabsTrigger value="models">SQL 加工 ({workspace.models.length})</TabsTrigger>
+              <TabsTrigger value="tools">工具与视图 ({workspace.tools.length})</TabsTrigger>
+              <TabsTrigger value="endpoints">端点 ({workspace.endpoints.length})</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        )}
 
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" className="h-8 text-2xs" onClick={() => void handlePreview()} disabled={busy}>
@@ -303,7 +320,7 @@ export function YamlPage() {
             disabled={busy}
             onClick={() => void handleApply()}
           >
-            <Upload className="h-3.5 w-3.5" /> 应用至草稿
+            <Upload className="h-3.5 w-3.5" /> {production ? "校验并应用" : "应用至草稿"}
           </Button>
         </div>
       </div>
@@ -312,7 +329,7 @@ export function YamlPage() {
         <CardHeader className="pb-3">
           <CardTitle className="flex flex-wrap items-center gap-2 font-mono text-sm">
             <FileCode2 className="h-4 w-4" />
-            {workspace.slug}.{section === "all" ? "bundle" : section}.yaml
+            {workspace.slug}.{production || section === "all" ? "bundle" : section}.yaml
             <Badge variant="outline" className="font-mono text-3xs">
               ads.io/v1
             </Badge>

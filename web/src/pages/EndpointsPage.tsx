@@ -33,6 +33,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DbIcon } from "@/components/db-icon";
 import { CopyButton, PageHeader } from "@/components/studio-bits";
 import { PREBUILT_TOOL_OPTIONS } from "@/data/seed";
+import { api } from "@/lib/api";
 import { useStudio } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import type { EndpointDef } from "@/types/studio";
@@ -47,13 +48,15 @@ async function copyText(text: string, label: string) {
 }
 
 export function EndpointsPage() {
-  const { state, workspace, dispatch, production, issuedToken, clearIssuedToken } = useStudio();
+  const { state, workspace, dispatch, production, issuedToken, clearIssuedToken, refreshWorkspace } = useStudio();
   const [activeId, setActiveId] = useState<string>(workspace.endpoints[0]?.id ?? "");
   const [toolSearch, setToolSearch] = useState("");
   const [connSearch, setConnSearch] = useState("");
   const [selectedConnId, setSelectedConnId] = useState("");
   const [clientTab, setClientTab] = useState<"cursor" | "claude" | "adk" | "langgraph">("cursor");
-  const [releaseNote, setReleaseNote] = useState("同步最新草稿工具、预置工具包与 MCP App 资源");
+  const [releaseNote, setReleaseNote] = useState(
+    production ? "同步最新草稿工具" : "同步最新草稿工具、预置工具包与 MCP App 资源",
+  );
   const [tokenLabel, setTokenLabel] = useState("default-client");
   const [createOpen, setCreateOpen] = useState(false);
   const [newSlug, setNewSlug] = useState("");
@@ -73,10 +76,10 @@ export function EndpointsPage() {
       .map((conn) => ({
         conn,
         customTools: workspace.tools.filter((t) => t.connectionId === conn.id),
-        prebuilt: PREBUILT_TOOL_OPTIONS.filter((pt) => pt.sourceKind === conn.kind),
+        prebuilt: production ? [] : PREBUILT_TOOL_OPTIONS.filter((pt) => pt.sourceKind === conn.kind),
       }))
       .filter((g) => g.customTools.length + g.prebuilt.length > 0);
-  }, [workspace.connections, workspace.tools]);
+  }, [production, workspace.connections, workspace.tools]);
 
   const selectedInGroup = (g: (typeof connectionGroups)[number]) =>
     ep
@@ -152,6 +155,29 @@ export function EndpointsPage() {
       avgLatencyMs: 0,
       publishedVersion: "未发布",
     };
+    if (production) {
+      void (async () => {
+        try {
+          const saved = await api.createEndpoint(workspace.id, {
+            slug,
+            name: created.name,
+            description: created.description,
+            authMode: "token",
+            toolIds: [],
+          });
+          await refreshWorkspace(workspace.id);
+          setActiveId(String(saved.id || ""));
+          setNewSlug("");
+          setNewName("");
+          setNewDesc("");
+          setCreateOpen(false);
+          toast.success(`已新建端点「${saved.name || created.name}」`);
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : String(e));
+        }
+      })();
+      return;
+    }
     dispatch({ type: "UPSERT_ENDPOINT", endpoint: created });
     setActiveId(created.id);
     setNewSlug("");
@@ -334,9 +360,10 @@ export function EndpointsPage() {
                           endpointId: ep.id,
                           authMode: v as "token" | "none",
                         });
-                        toast.info(
-                          `鉴权已切换为：${v === "token" ? "Bearer Token" : "公开访问（无鉴权）"}`,
-                        );
+                        if (!production)
+                          toast.info(
+                            `鉴权已切换为：${v === "token" ? "Bearer Token" : "公开访问（无鉴权）"}`,
+                          );
                       }}
                     >
                       <SelectTrigger className="w-full">
@@ -381,6 +408,11 @@ export function EndpointsPage() {
                 </div>
 
                 {/* MCP Apps */}
+                {production ? (
+                  <div className="rounded-lg border bg-muted/20 px-3 py-2.5 text-[12px] text-muted-foreground">
+                    MCP Apps 交互视图尚未接入生产 API，当前已禁用。
+                  </div>
+                ) : (
                 <div className="space-y-2 border-t pt-4">
                   <div className="flex items-center justify-between">
                     <Label className="text-[12px]">关联 MCP Apps ({ep.appIds.length})</Label>
@@ -411,6 +443,7 @@ export function EndpointsPage() {
                     )}
                   </div>
                 </div>
+                )}
 
                 {workspace.endpoints.length > 1 && (
                   <div className="border-t pt-4">
@@ -420,7 +453,7 @@ export function EndpointsPage() {
                       onClick={() => {
                         if (!confirm(`确认删除端点「${ep.name}」？`)) return;
                         dispatch({ type: "DELETE_ENDPOINT", endpointId: ep.id });
-                        toast.info(`已删除端点「${ep.name}」`);
+                        if (!production) toast.info(`已删除端点「${ep.name}」`);
                       }}
                     >
                       <Trash2 />
@@ -597,6 +630,12 @@ export function EndpointsPage() {
                         </div>
 
                         {/* 预置只读工具（绑定当前数据源） */}
+                        {production && (
+                          <div className="rounded-lg border bg-muted/20 px-3 py-2.5 text-[12px] text-muted-foreground">
+                            预置工具包尚未接入生产 API，当前仅支持上方自定义工具授权。
+                          </div>
+                        )}
+                        {!production && (
                         <div className="space-y-2 border-t pt-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[12px] font-semibold">
@@ -658,6 +697,7 @@ export function EndpointsPage() {
                             </p>
                           )}
                         </div>
+                        )}
                       </>
                     ) : (
                       <p className="py-16 text-center text-[12px] text-muted-foreground">
