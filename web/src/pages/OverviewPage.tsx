@@ -168,7 +168,7 @@ export function OverviewPage() {
               >
                 <Activity className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                 <span className="min-w-0 flex-1 truncate font-medium">{item.name}</span>
-                <Badge variant="outline" className="hidden sm:inline-flex text-[11px] font-normal">
+                <Badge variant="outline" className="hidden sm:inline-flex text-[11.5px] font-normal">
                   {item.kind === "sync" ? "同步" : "工作流"}
                 </Badge>
                 <span className="text-[12px] text-muted-foreground tabular-nums 2xl:text-[13px]">{item.sub}</span>

@@ -19,6 +19,7 @@ import {
   Moon,
   Radio,
   RotateCcw,
+  Search,
   Sun,
   Wrench,
 } from "lucide-react";
@@ -45,6 +46,7 @@ import {
 } from "@/components/ui/sidebar";
 import { Toaster } from "@/components/ui/sonner";
 import { AppearanceMenu } from "@/components/appearance-menu";
+import { CommandPalette } from "@/components/command-palette";
 import { ChangeRequestsDrawer } from "@/components/change-requests-drawer";
 const PipelineWizard = lazy(() =>
   import("@/components/pipeline-wizard").then((m) => ({ default: m.PipelineWizard })),
@@ -157,6 +159,23 @@ function StudioShell() {
   const [hidden, hide] = useState<string[]>([]);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardScenario, setWizardScenario] = useState<PipelineScenario>("cdc_database");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  const activeNavMeta = (() => {
+    if (state.activePage === "overview") return { group: "", title: "工作台" };
+    if (state.activePage === "import") return { group: "数据开发", title: "导入文件" };
+    if (state.activePage === "assets") return { group: "数据开发", title: "资产与 SQL" };
+    if (state.activePage === "agent") return { group: "", title: "AI 协同与 Control MCP" };
+    if (state.activePage === "yaml") return { group: "", title: "YAML 配置" };
+    if (state.activePage === "logs") return { group: "", title: "运行日志与审计" };
+    if (state.activePage === "settings") return { group: "", title: "工作空间设置" };
+    for (const g of NAV_GROUPS) {
+      const hit = g.items.find((i) => i.id === state.activePage);
+      if (hit) return { group: g.label, title: hit.title };
+    }
+    return { group: "", title: "" };
+  })();
+  const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform);
 
   const openWizard = (scenario: PipelineScenario = "cdc_database") => {
     if (scenario === "file_import") {
@@ -389,10 +408,16 @@ function StudioShell() {
           <div className="flex items-center gap-2.5 min-w-0">
             <SidebarTrigger />
             <span className="truncate text-[12.5px] leading-[18px] text-muted-foreground">
-              <span className="font-mono text-foreground/85 tabular-nums">{workspace.slug}</span>
-              <span>{production ? " · 生产模式" : " · 本地原型"}</span>
+              <span className="font-mono text-foreground/90 tabular-nums">{workspace.slug}</span>
+              {activeNavMeta.title && (
+                <>
+                  <span className="mx-1.5 text-muted-foreground/50">/</span>
+                  <span className="text-foreground/75">{activeNavMeta.title}</span>
+                </>
+              )}
+              <span className="hidden lg:inline">{production ? " · 生产" : " · 原型"}</span>
             </span>
-            <Badge variant="outline" className="hidden sm:inline-flex font-mono text-3xs" title="工作空间 Agent 自主权策略（非待审数量）">
+            <Badge variant="outline" className="hidden sm:inline-flex font-mono text-[11.5px] font-normal" title="工作空间 Agent 自主权策略（非待审数量）">
               {workspace.autonomyPolicy === "review_required"
                 ? "策略：草稿待审"
                 : workspace.autonomyPolicy === "safe_auto_apply"
@@ -404,7 +429,7 @@ function StudioShell() {
                 type="button"
                 onClick={() => void refreshWorkspace(workspace.id).catch((e) => toast.error(e instanceof Error ? e.message : String(e)))}
                 title={lastSyncedAt ? `实时连接中断，上次同步：${new Date(lastSyncedAt).toLocaleTimeString()}，点击手动刷新` : "实时连接重连中，点击手动刷新"}
-                className="hidden md:inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                className="hidden md:inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11.5px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                 {sseStatus === "offline" ? "已断开 · 刷新" : "重连中 · 刷新"}
@@ -413,6 +438,26 @@ function StudioShell() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              className="hidden h-7 gap-2 px-2.5 text-[12px] font-normal text-muted-foreground hover:text-foreground md:inline-flex"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="打开快速跳转命令面板"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>跳转</span>
+              <kbd className="ads-kbd ml-1">{isMac ? "⌘K" : "Ctrl K"}</kbd>
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 md:hidden"
+              aria-label="打开快速跳转命令面板"
+              onClick={() => setPaletteOpen(true)}
+            >
+              <Search className="h-3.5 w-3.5" />
+            </Button>
             <Button
               variant={pendingCrCount > 0 ? "default" : "outline"}
               size="sm"
@@ -464,8 +509,8 @@ function StudioShell() {
           </div>
         </header>
 
-        <main className="min-w-0 flex-1 p-5 lg:p-6 2xl:px-8 2xl:py-7">
-          <div className="mx-auto min-w-0 w-full max-w-[2400px]">
+        <div className="min-w-0 flex-1 p-5 lg:p-6 2xl:px-8 2xl:py-7">
+          <div className="mx-auto min-w-0 w-full max-w-[1600px]">
             <PageErrorBoundary
               resetKey={`${workspace.id}:${state.activePage}`}
               onReset={() => {
@@ -478,13 +523,15 @@ function StudioShell() {
                 dispatch({ type: "RESET_DEMO" });
               }}
             >
-              <div key={workspace.id + state.activePage + (state.focus ?? "")}>
+              <div key={workspace.id + state.activePage + (state.focus ?? "")} className="ads-page-enter">
                 <Suspense fallback={<div className="sub">正在打开…</div>}>{renderPage()}</Suspense>
               </div>
             </PageErrorBoundary>
           </div>
-        </main>
+        </div>
       </SidebarInset>
+
+      <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
 
       <ChangeRequestsDrawer />
       {wizardOpen && (

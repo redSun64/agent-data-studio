@@ -109,7 +109,7 @@ export function Grid({ columns, rows }: { columns: DataAsset["columns"]; rows: D
                       title={text || undefined}
                     >
                       {raw == null ? (
-                        <span className="text-muted-foreground italic">NULL</span>
+                        <span className="font-mono text-[12px] text-muted-foreground/70">NULL</span>
                       ) : (
                         display
                       )}

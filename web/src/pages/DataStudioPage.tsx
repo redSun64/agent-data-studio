@@ -702,6 +702,19 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
     }
   }
 
+  useEffect(() => {
+    if (tab !== "sql") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        if (!busy) void run("preview");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, busy, sql, conn, params]);
+
   return (
     <>
       <Head
@@ -734,6 +747,9 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
           <Button size="sm" disabled={busy} onClick={() => run("preview")}>
             <Play />
             运行预览
+            <kbd className="ml-1 hidden rounded bg-primary-foreground/15 px-1 py-0.5 font-mono text-[11px] font-normal leading-none sm:inline-block">
+              Ctrl↵
+            </kbd>
           </Button>
         )}
       </Head>
@@ -1060,7 +1076,7 @@ export function DataStudioPage({ defaultTab }: { defaultTab: "overview" | "sql" 
                                             {f.name}
                                           </span>
                                           <span
-                                            className="max-w-[92px] shrink-0 truncate font-mono text-[11px] uppercase tracking-tight text-muted-foreground/85"
+                                            className="max-w-[92px] shrink-0 truncate font-mono text-[11.5px] uppercase text-muted-foreground"
                                             title={f.type}
                                           >
                                             {f.type

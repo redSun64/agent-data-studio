@@ -491,7 +491,7 @@ export function OpsPage() {
             ))}
             {production && serverRuns !== null && serverTotal > 0 && (
               <div className="space-y-1.5 border-t pt-2 text-center">
-                <div className="text-[11px] text-muted-foreground tabular-nums">
+                <div className="text-[11.5px] text-muted-foreground tabular-nums">
                   已加载 {runs.length} / {serverTotal}
                 </div>
                 {hasMore && (

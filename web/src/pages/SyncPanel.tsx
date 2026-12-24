@@ -249,12 +249,12 @@ function StageProgressBar({
                       : done
                         ? "bg-emerald-500"
                         : current
-                          ? "bg-teal-500 animate-pulse"
+                          ? "bg-teal-500"
                           : "bg-border"
                 }`}
               />
               <div
-                className={`truncate text-[11px] ${
+                className={`truncate text-[11.5px] ${
                   done || current ? "font-medium text-foreground" : "text-muted-foreground"
                 }`}
               >
@@ -335,7 +335,7 @@ function ColumnFieldSelect({
           <SelectItem value={value} className="font-mono text-[11.5px]">
             <span className="flex w-full items-center justify-between gap-3">
               <span className="truncate">{value}</span>
-              <span className="shrink-0 text-[10px] text-amber-600">当前值</span>
+              <span className="shrink-0 text-[11.5px] text-amber-600">当前值</span>
             </span>
           </SelectItem>
         )}
@@ -345,7 +345,7 @@ function ColumnFieldSelect({
             <SelectItem key={c.name} value={c.name} className="font-mono text-[11.5px]">
               <span className="flex w-full items-center justify-between gap-3">
                 <span className="truncate">{c.name}</span>
-                <span className="shrink-0 text-[10px] text-muted-foreground">
+                <span className="shrink-0 text-[11.5px] text-muted-foreground">
                   {c.primaryKey ? "PK · " : isTime ? "时间 · " : ""}
                   {shortColumnType(c.type)}
                 </span>
