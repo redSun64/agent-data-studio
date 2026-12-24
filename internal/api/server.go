@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/redSun64/agent-data-studio/internal/cdcpipeline"
 	"github.com/redSun64/agent-data-studio/internal/config"
 	"github.com/redSun64/agent-data-studio/internal/ducklake"
 	"github.com/redSun64/agent-data-studio/internal/engine"
@@ -39,6 +40,7 @@ type Server struct {
 	syncCancels    sync.Map // jobId -> context.CancelFunc
 	syncSem        chan struct{}
 	duckLake       *ducklake.Manager
+	cdc            *cdcpipeline.Manager
 }
 
 func NewServer(cfg config.Config, st *store.Store, eng *engine.Engine, webFS fs.FS) *Server {
@@ -62,13 +64,18 @@ func NewServer(cfg config.Config, st *store.Store, eng *engine.Engine, webFS fs.
 		slog.Warn("ducklake startup recovery", "err", err)
 	}
 	mgr.Start(context.Background())
+	s.cdc = cdcpipeline.NewManager(st, eng, dl, cfg.DataDir)
 	s.mux = s.routes()
+	s.cdc.StartAll(context.Background())
 	return s
 }
 
 func (s *Server) Handler() http.Handler { return s.mux }
 
 func (s *Server) Close() {
+	if s.cdc != nil {
+		s.cdc.Close()
+	}
 	if s.wf != nil {
 		s.wf.Close()
 	}
@@ -110,6 +117,15 @@ func (s *Server) routes() http.Handler {
 			ws.Post("/sync-jobs/{jobId}/reset-state", s.handleResetSyncJobState)
 			ws.Get("/sync-jobs/{jobId}/batches", s.handleListSyncBatches)
 			ws.Get("/sync-jobs/{jobId}/batches/{batchId}/log", s.handleGetSyncBatchLog)
+			ws.Get("/cdc-jobs", s.handleListCDCJobs)
+			ws.Post("/cdc-jobs", s.handleCreateCDCJob)
+			ws.Get("/cdc-jobs/{jobId}", s.handleGetCDCJob)
+			ws.Patch("/cdc-jobs/{jobId}", s.handleUpdateCDCJob)
+			ws.Delete("/cdc-jobs/{jobId}", s.handleDeleteCDCJob)
+			ws.Post("/cdc-jobs/{jobId}/start", s.handleStartCDCJob)
+			ws.Post("/cdc-jobs/{jobId}/stop", s.handleStopCDCJob)
+			ws.Post("/cdc-jobs/{jobId}/reset", s.handleResetCDCJob)
+			ws.Get("/cdc-jobs/{jobId}/batches", s.handleListCDCBatches)
 			ws.Get("/saved-queries", s.handleListSavedQueries)
 			ws.Post("/saved-queries", s.handleUpsertSavedQuery)
 			ws.Delete("/saved-queries/{queryId}", s.handleDeleteSavedQuery)

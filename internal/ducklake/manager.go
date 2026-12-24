@@ -334,6 +334,16 @@ func buildPublishConfig(command string, ws model.Workspace, pub model.DuckLakePu
 			mode = "incremental"
 		} else if pub.Kind == "import" && pub.Mode == "append" {
 			mode = "append"
+		} else if pub.Kind == "cdc" {
+			if pub.Mode == "snapshot" {
+				mode = "cdc_replace"
+			} else {
+				mode = "cdc"
+			}
+		}
+		pks := e.PrimaryKeys
+		if len(pks) == 0 && pub.PrimaryKey != "" {
+			pks = []string{pub.PrimaryKey}
 		}
 		cfgEntries = append(cfgEntries, map[string]any{
 			"entry_key":       e.EntryKey,
@@ -358,6 +368,7 @@ func buildPublishConfig(command string, ws model.Workspace, pub model.DuckLakePu
 			"candidate_files": files,
 			"replace_mode":    mode,
 			"primary_key":     pub.PrimaryKey,
+			"primary_keys":    pks,
 		})
 	}
 	cfg := map[string]any{
@@ -514,7 +525,7 @@ func (m *Manager) recoverWorkspaceLocked(ctx context.Context, ws model.Workspace
 		return err
 	}
 	for _, pub := range pending {
-		if pub.Kind == "sync" || pub.Kind == "model" {
+		if pub.Kind == "sync" || pub.Kind == "model" || pub.Kind == "cdc" {
 			// publication catalog id is authoritative (may differ for isolated backfill)
 			if pub.CatalogID == "" {
 				pub.CatalogID = cid
@@ -544,6 +555,8 @@ func (m *Manager) recoverWorkspaceLocked(ctx context.Context, ws model.Workspace
 		applyTableMetadata(&pub, res.Tables)
 		if pub.Kind == "sync" {
 			err = m.Store.ConfirmSyncPublication(ctx, pub, res.SnapshotID)
+		} else if pub.Kind == "cdc" {
+			err = m.Store.ConfirmCDCPublication(ctx, pub, res.SnapshotID)
 		} else if pub.Kind == "import" {
 			err = m.Store.ConfirmImportPublication(ctx, pub, res.SnapshotID)
 		} else {
@@ -577,6 +590,8 @@ func (m *Manager) publishLocked(ctx context.Context, ws model.Workspace, pub mod
 	command := "publish_sync"
 	if pub.Kind == "model" {
 		command = "publish_models"
+	} else if pub.Kind == "cdc" {
+		command = "publish_cdc"
 	}
 	cfg := buildPublishConfig(command, ws, pub, catalogPath, dataDir, crashPoint, m.AllowTestFault)
 	res, err := m.runExecutor(ctx, ws.ID, cfg)
@@ -657,6 +672,8 @@ func (m *Manager) publishConfirmed(ctx context.Context, ws model.Workspace, pub 
 	cur.SnapshotID = res.SnapshotID
 	if cur.Kind == "sync" {
 		err = m.Store.ConfirmSyncPublication(ctx, cur, res.SnapshotID)
+	} else if cur.Kind == "cdc" {
+		err = m.Store.ConfirmCDCPublication(ctx, cur, res.SnapshotID)
 	} else if cur.Kind == "import" {
 		err = m.Store.ConfirmImportPublication(ctx, cur, res.SnapshotID)
 	} else {
@@ -714,6 +731,17 @@ func (m *Manager) preflightPublication(ctx context.Context, ws model.Workspace, 
 				ErrLedgerConflict, pub.ExpectedPrevWatermark, pub.ExpectedPrevBatchID, pub.ExpectedPrevBatchKey)
 		}
 	}
+	if pub.Kind == "cdc" {
+		job, err := m.Store.GetCDCJob(ctx, ws.ID, pub.JobID)
+		if err != nil {
+			return err
+		}
+		if job.PublishedPosition != pub.ExpectedPrevWatermark || job.ConfirmedBatchID != pub.ExpectedPrevBatchID ||
+			job.ConfirmedBatchKey != pub.ExpectedPrevBatchKey || job.CurrentAssetID != pub.ExpectedParentAssetID {
+			return fmt.Errorf("%w: CDC 任务位点或前序批次身份已变化（expected position=%q batch=%q/%q）",
+				ErrLedgerConflict, pub.ExpectedPrevWatermark, pub.ExpectedPrevBatchID, pub.ExpectedPrevBatchKey)
+		}
+	}
 	return nil
 }
 
@@ -739,6 +767,18 @@ func (m *Manager) PublishImportPublication(ctx context.Context, ws model.Workspa
 }
 
 func (m *Manager) PublishSyncPublication(ctx context.Context, ws model.Workspace, pub model.DuckLakePublication, crashPoint string) (model.DuckLakePublication, error) {
+	var out model.DuckLakePublication
+	err := m.withCatalogRecovered(ctx, ws, func() error {
+		var perr error
+		out, perr = m.publishConfirmed(ctx, ws, pub, crashPoint)
+		return perr
+	})
+	return out, err
+}
+
+// PublishCDCPublication publishes one folded CDC micro-batch (upsert/delete or
+// snapshot rebuild) into DuckLake and confirms the control-plane positions.
+func (m *Manager) PublishCDCPublication(ctx context.Context, ws model.Workspace, pub model.DuckLakePublication, crashPoint string) (model.DuckLakePublication, error) {
 	var out model.DuckLakePublication
 	err := m.withCatalogRecovered(ctx, ws, func() error {
 		var perr error

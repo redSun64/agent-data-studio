@@ -44,14 +44,15 @@ type DuckLakePublicationEntry struct {
 	Definition            json.RawMessage   `json:"definition,omitempty"`
 	InputVersions         map[string]string `json:"inputVersions,omitempty"`
 	// Ledger columns copied into DuckLake publish_ledger for reconciliation.
-	JobID          string `json:"jobId,omitempty"`
-	RunKey         string `json:"runKey,omitempty"`
-	BatchKey       string `json:"batchKey,omitempty"`
-	WatermarkStart string `json:"watermarkStart,omitempty"`
-	WatermarkEnd   string `json:"watermarkEnd,omitempty"`
-	RawRowCount    int64  `json:"rawRowCount,omitempty"`
-	ModelRowCount  int64  `json:"modelRowCount,omitempty"`
-	PublishedAt    string `json:"publishedAt,omitempty"`
+	JobID          string   `json:"jobId,omitempty"`
+	PrimaryKeys    []string `json:"primaryKeys,omitempty"`
+	RunKey         string   `json:"runKey,omitempty"`
+	BatchKey       string   `json:"batchKey,omitempty"`
+	WatermarkStart string   `json:"watermarkStart,omitempty"`
+	WatermarkEnd   string   `json:"watermarkEnd,omitempty"`
+	RawRowCount    int64    `json:"rawRowCount,omitempty"`
+	ModelRowCount  int64    `json:"modelRowCount,omitempty"`
+	PublishedAt    string   `json:"publishedAt,omitempty"`
 }
 
 // DuckLakePublication is the durable Go-side record created before a DuckLake
@@ -86,6 +87,7 @@ type DuckLakePublication struct {
 	BuildDurationMs         int64                      `json:"buildDurationMs,omitempty"`
 	Mode                    string                     `json:"mode,omitempty"`
 	PrimaryKey              string                     `json:"primaryKey,omitempty"`
+	PrimaryKeys             []string                   `json:"primaryKeys,omitempty"`
 	Description             string                     `json:"description,omitempty"`
 	Folder                  string                     `json:"folder,omitempty"`
 	Entries                 []DuckLakePublicationEntry `json:"entries"`

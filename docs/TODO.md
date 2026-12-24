@@ -46,6 +46,8 @@
 - [ ] 用 OceanBase MySQL 模式、Kingbase PostgreSQL 兼容模式实库复核，覆盖元数据和水位增量；补企业证书配置验证。
 - [ ] 扩展 Oracle、达梦和 HTTP 分页同步，明确 Redis 适用的连接与工具能力。分别做一个真实样本。
 - [ ] 原生 Binlog / WAL 采集、位点衔接、模式演化、死信及背压。
+- [x] CDC 生产管道首批：MySQL Binlog 与 PostgreSQL 逻辑复制采集、通用变更事件、持久化 WAL、折叠发布 DuckLake、控制面位点确认（API + 数据集成页入口）。见[CDC 生产接入](CDC_PRODUCTION.md)。
+- [ ] CDC 后续：跨事务微批合并、在线 DDL/Schema 演化、超大事务分片与死信队列、DuckLake 并发流容量与快照增长验证、多实例 leader 与复制槽生命周期。
 - [ ] 已有 dbt 项目导入、SQL 格式化、执行计划、导出及重命名影响分析。
 - [ ] 工具模板、工具集变更对比、AI 上下文辅助生成 SQL 和 DAG。
 - [ ] Parquet、JSON 导入及 S3 定期扫描，分区替换、条件分支、通知与告警。

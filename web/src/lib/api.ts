@@ -87,6 +87,45 @@ export interface DuckLakeStatus {
   publications: Record<string, unknown>[];
 }
 
+export interface CDCJob {
+  id: string;
+  workspaceId: string;
+  connectionId: string;
+  name: string;
+  description?: string;
+  sourceSchema: string;
+  sourceTable: string;
+  targetSchema: string;
+  targetTable: string;
+  primaryKeys: string[];
+  columns?: { name: string; type: string; nullable?: boolean }[];
+  status: string;
+  slotName?: string;
+  publicationName?: string;
+  persistedPosition: string;
+  appliedPosition: string;
+  publishedPosition: string;
+  currentAssetId: string;
+  currentVersionId: string;
+  confirmedBatchKey: string;
+  lastError: string;
+  lastRunAt: string;
+}
+
+export interface CDCBatch {
+  id: string;
+  batchKey: string;
+  mode: string;
+  positionStart: string;
+  positionEnd: string;
+  rowCount: number;
+  deleteCount: number;
+  status: string;
+  snapshotId?: number;
+  error?: string;
+  createdAt?: string;
+}
+
 export const api = {
   health: () => request<{ status: string; mode: string; version: string; commit: string }>("/health"),
   listWorkspaces: () => request<{ workspaces: BackendWorkspaceSummary[] }>("/workspaces"),
@@ -428,6 +467,44 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ reason }),
     }),
+  listCDCJobs: (ws: string) =>
+    request<{ cdcJobs: CDCJob[] }>(`/workspaces/${encodeURIComponent(ws)}/cdc-jobs`),
+  createCDCJob: (
+    ws: string,
+    input: {
+      name?: string;
+      connectionId: string;
+      sourceSchema: string;
+      sourceTable: string;
+      targetTable?: string;
+      primaryKeys?: string[];
+      start?: boolean;
+    },
+  ) =>
+    request<CDCJob>(`/workspaces/${encodeURIComponent(ws)}/cdc-jobs`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  startCDCJob: (ws: string, jobId: string) =>
+    request<CDCJob>(`/workspaces/${encodeURIComponent(ws)}/cdc-jobs/${encodeURIComponent(jobId)}/start`, {
+      method: "POST",
+    }),
+  stopCDCJob: (ws: string, jobId: string) =>
+    request<CDCJob>(`/workspaces/${encodeURIComponent(ws)}/cdc-jobs/${encodeURIComponent(jobId)}/stop`, {
+      method: "POST",
+    }),
+  resetCDCJob: (ws: string, jobId: string) =>
+    request<CDCJob>(`/workspaces/${encodeURIComponent(ws)}/cdc-jobs/${encodeURIComponent(jobId)}/reset`, {
+      method: "POST",
+    }),
+  deleteCDCJob: (ws: string, jobId: string) =>
+    request<void>(`/workspaces/${encodeURIComponent(ws)}/cdc-jobs/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+    }),
+  listCDCBatches: (ws: string, jobId: string) =>
+    request<{ batches: CDCBatch[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/cdc-jobs/${encodeURIComponent(jobId)}/batches`,
+    ),
 };
 
 export function eventsUrl(ws: string, after?: number): string {

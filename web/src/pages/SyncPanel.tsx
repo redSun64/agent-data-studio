@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Check,
@@ -59,6 +60,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodeEditor } from "@/components/code-editor";
 import { ColumnMappingEditor } from "@/components/column-mapping-editor";
+import { CdcJobsDialog } from "@/components/cdc-dialog";
 import { DbIcon } from "@/components/db-icon";
 import { CopyButton, PageHeader, StatusDot, SyncModeBadge } from "@/components/studio-bits";
 import { api } from "@/lib/api";
@@ -406,6 +408,7 @@ export function SyncPanel() {
 
   // Create wizard state (aligned with prototype PipelineWizard)
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [cdcOpen, setCdcOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState(0);
   const [wizardSourceId, setWizardSourceId] = useState("");
   const [wizardTableQuery, setWizardTableQuery] = useState("");
@@ -854,12 +857,17 @@ export function SyncPanel() {
     <div className="space-y-4">
       <PageHeader
         title="数据集成"
-        description="基于 dlt 将外部关系库同步入仓 DuckLake；支持多表批量、字段映射/脱敏、实时阶段进度与不可变快照发布。"
+        description="批量同步基于 dlt 入仓 DuckLake；CDC 实时同步基于 MySQL Binlog / PostgreSQL 逻辑复制持续写入 DuckLake 并保留历史快照。"
         actions={
-          <Button size="sm" onClick={() => openWizard()}>
-            <Plus />
-            新建同步任务
-          </Button>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" onClick={() => setCdcOpen(true)}>
+              <Activity /> CDC 实时同步
+            </Button>
+            <Button size="sm" onClick={() => openWizard()}>
+              <Plus />
+              新建同步任务
+            </Button>
+          </div>
         }
       />
 
@@ -2181,6 +2189,12 @@ export function SyncPanel() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <CdcJobsDialog
+        open={cdcOpen}
+        onOpenChange={setCdcOpen}
+        workspaceId={workspace.id}
+        connections={workspace.connections}
+      />
     </div>
   );
 }

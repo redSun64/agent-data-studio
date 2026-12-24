@@ -7,6 +7,7 @@ workspace catalog and local Parquet data directory supplied by Go.
 
 Subcommands are selected in the JSON config file:
   publish_sync   write one raw table + ledger rows + commit id in one transaction
+  publish_cdc    apply one folded CDC micro-batch (upsert/delete) + ledger + commit id
   publish_models write model result tables + ledger rows + commit id in one transaction
   resolve        resolve a publication id to its unique DuckLake snapshot
   inspect        inspect table metadata at a fixed snapshot
@@ -341,6 +342,76 @@ def publish_entry(con, entry: dict, replace_mode: str, primary_key: str) -> None
     )
 
 
+def publish_cdc_entry(con, entry: dict) -> None:
+    """Apply one folded CDC micro-batch. The staged Parquet carries all source
+    columns plus a BOOLEAN __cdc_deleted marker; primary key columns identify
+    the rows to replace (`_cdc`) or the whole table to rebuild (`_cdc_replace`)."""
+    schema = entry.get("schema") or "main"
+    table = entry["table"]
+    files = entry.get("candidate_files") or []
+    if not files:
+        raise RuntimeError(f"CDC 发布表 {table} 缺少候选 Parquet 文件")
+    for f in files:
+        if not os.path.isfile(f):
+            raise RuntimeError(f"候选 Parquet 文件不存在: {f}")
+    pks = entry.get("primary_keys") or []
+    if not pks and entry.get("primary_key"):
+        pks = [entry["primary_key"]]
+    if not pks:
+        raise RuntimeError(f"CDC 发布表 {table} 缺少主键")
+    pq = parquet_expr(files)
+    parquet_cols = describe_query(con, f"SELECT * FROM {pq}")
+    pq_names = [c["name"] for c in parquet_cols]
+    if "__cdc_deleted" not in pq_names:
+        raise RuntimeError(f"CDC 候选文件缺少 __cdc_deleted 标记列: {table}")
+    data_cols = [c for c in parquet_cols if c["name"] != "__cdc_deleted"]
+    qt = f"{LAKE}.{sql_ident(schema)}.{sql_ident(table)}"
+    if not table_exists(con, schema, table):
+        defs = ", ".join(f"{sql_ident(c['name'])} {c['type']}" for c in data_cols)
+        con.execute(f"CREATE TABLE {qt} ({defs})")
+    else:
+        existing = describe_query(con, f"SELECT * FROM {qt} LIMIT 0")
+        existing_names = {c["name"] for c in existing}
+        for c in data_cols:
+            if c["name"] not in existing_names:
+                con.execute(f"ALTER TABLE {qt} ADD COLUMN {sql_ident(c['name'])} {c['type']}")
+    table_cols = describe_query(con, f"SELECT * FROM {qt} LIMIT 0")
+    existing_by_name = {c["name"]: c["type"] for c in table_cols}
+    for pk_name in pks:
+        if pk_name not in pq_names:
+            raise RuntimeError(f"CDC 候选表 {table} 缺少主键列 {pk_name}")
+    pk_sql = [sql_ident(p) for p in pks]
+    null_check = " OR ".join(f"{p} IS NULL" for p in [sql_ident(p) for p in pks])
+    dup_where = " AND ".join(f"{p} IS NOT NULL" for p in pk_sql)
+    if con.execute(
+        f"SELECT 1 FROM {pq} WHERE {null_check} LIMIT 1"
+    ).fetchone() is not None:
+        raise RuntimeError(f"CDC 候选表 {table} 的主键包含空值")
+    if con.execute(
+        f"SELECT 1 FROM {pq} WHERE {dup_where} GROUP BY {', '.join(pk_sql)} HAVING count(*) > 1 LIMIT 1"
+    ).fetchone() is not None:
+        raise RuntimeError(f"CDC 候选表 {table} 的主键包含重复值")
+    insert_names = [sql_ident(c["name"]) for c in data_cols]
+    select_parts = []
+    for c in data_cols:
+        typ = existing_by_name.get(c["name"], "VARCHAR")
+        select_parts.append(f"CAST({sql_ident(c['name'])} AS {typ})")
+    mode = entry.get("replace_mode") or "cdc"
+    if mode == "cdc_replace":
+        con.execute(f"DELETE FROM {qt}")
+    else:
+        if len(pks) == 1:
+            pk = pk_sql[0]
+            con.execute(f"DELETE FROM {qt} WHERE {pk} IN (SELECT {pk} FROM {pq})")
+        else:
+            cols_t = ", ".join(pk_sql)
+            con.execute(f"DELETE FROM {qt} WHERE ({cols_t}) IN (SELECT {cols_t} FROM {pq})")
+    con.execute(
+        f"INSERT INTO {qt} ({', '.join(insert_names)}) "
+        f"SELECT {', '.join(select_parts)} FROM {pq} WHERE NOT __cdc_deleted"
+    )
+
+
 def insert_ledger_row(con, entry: dict, entry_key: str, publication_id: str) -> None:
     values = []
     published_at = entry.get("published_at") or now_iso()
@@ -444,9 +515,12 @@ def do_publish(cfg: dict) -> dict:
             con.execute(LEDGER_DDL)
             for e in entries:
                 raw_mode = e.get("replace_mode") or "replace"
-                mode = raw_mode if raw_mode in ("incremental", "append") else "replace"
-                pk = e.get("primary_key") or cfg.get("primary_key") or ""
-                publish_entry(con, e, mode, pk)
+                if raw_mode in ("cdc", "cdc_replace"):
+                    publish_cdc_entry(con, e)
+                else:
+                    mode = raw_mode if raw_mode in ("incremental", "append") else "replace"
+                    pk = e.get("primary_key") or cfg.get("primary_key") or ""
+                    publish_entry(con, e, mode, pk)
                 insert_ledger_row(con, e, e["entry_key"], publication_id)
             set_commit_message(con, publication_id)
             if crash_point == "before_commit":
@@ -540,7 +614,7 @@ def main() -> int:
         cfg = json.load(fh)
     cmd = cfg.get("command")
     try:
-        if cmd in ("publish_sync", "publish_models"):
+        if cmd in ("publish_sync", "publish_cdc", "publish_models"):
             result = do_publish(cfg)
         elif cmd == "resolve":
             result = do_resolve(cfg)
