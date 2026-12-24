@@ -501,18 +501,11 @@ func schemaFilter(c model.Connection) string {
 
 func tableKey(schema, table string) string { return schema + "\x00" + table }
 
-func appendTableSample(ctx context.Context, q queryer, family string, tm *model.TableMeta) {
-	sampleCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	ref := quoteIdentFor(family, tm.Schema) + "." + quoteIdentFor(family, tm.Name)
-	sqlText := "SELECT * FROM " + ref + " LIMIT 20"
-	if family == model.FamilySQLServer {
-		sqlText = "SELECT TOP 20 * FROM " + ref
-	}
-	res, err := queryRows(sampleCtx, q, sqlText, nil, 20)
-	if err == nil {
-		tm.SampleRows = res.Rows
-	}
+// ensureTableSlices initializes empty metadata slices without running N+1
+// SELECT * LIMIT 20 sample queries against every table on the source database.
+// Keeping introspection strictly on system catalogs protects production source
+// databases and avoids persisting business sample rows in the control plane.
+func ensureTableSlices(tm *model.TableMeta) {
 	if tm.Columns == nil {
 		tm.Columns = []model.Column{}
 	}
@@ -568,7 +561,7 @@ func introspectPostgres(ctx context.Context, q queryer, c model.Connection) ([]m
 	out := make([]model.TableMeta, 0, len(order))
 	for _, key := range order {
 		tm := byTable[key]
-		appendTableSample(ctx, q, model.FamilyPostgreSQL, tm)
+		ensureTableSlices(tm)
 		out = append(out, *tm)
 	}
 	return out, nil
@@ -619,7 +612,7 @@ func introspectMySQL(ctx context.Context, q queryer, c model.Connection) ([]mode
 	out := make([]model.TableMeta, 0, len(order))
 	for _, key := range order {
 		tm := byTable[key]
-		appendTableSample(ctx, q, model.FamilyMySQL, tm)
+		ensureTableSlices(tm)
 		out = append(out, *tm)
 	}
 	return out, nil
@@ -672,7 +665,7 @@ func introspectMSSQL(ctx context.Context, q queryer, c model.Connection) ([]mode
 	out := make([]model.TableMeta, 0, len(order))
 	for _, key := range order {
 		tm := byTable[key]
-		appendTableSample(ctx, q, model.FamilySQLServer, tm)
+		ensureTableSlices(tm)
 		out = append(out, *tm)
 	}
 	return out, nil

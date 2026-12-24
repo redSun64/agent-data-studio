@@ -35,6 +35,7 @@ export function ConnectionsPage() {
   const [editor, edit] = useState<Connection | "new" | null>(state.focus === "new" ? "new" : null);
   const [selected, view] = useState(state.focus),
     [q, search] = useState(""),
+    [tableQuery, setTableQuery] = useState(""),
     [spec, inspect] = useState<Connection>();
   const conn = allSources.find((c) => c.id === selected);
   useEffect(() => {
@@ -336,7 +337,7 @@ export function ConnectionsPage() {
           onSaved={() => search("")}
         />
       )}
-      <Sheet open={!!conn} onOpenChange={(o) => !o && view(undefined)}>
+      <Sheet open={!!conn} onOpenChange={(o) => { if (!o) { view(undefined); setTableQuery(""); } }}>
         <SheetContent className="sm:max-w-xl overflow-auto">
           {conn && (
             <>
@@ -347,8 +348,28 @@ export function ConnectionsPage() {
                   <span className="font-mono tabular-nums">{conn.endpointLabel}</span> · {conn.lastCheckedAt}
                 </SheetDescription>
               </SheetHeader>
-              <div className="px-5 space-y-4">
-                {conn.tables.map((t) => (
+              <div className="px-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Input
+                    className="h-8 max-w-xs text-[12.5px]"
+                    placeholder="搜索表名或 Schema..."
+                    value={tableQuery}
+                    onChange={(e) => setTableQuery(e.target.value)}
+                  />
+                  <span className="text-[12px] text-muted-foreground tabular-nums">
+                    {conn.tables.filter((t) => {
+                      const kw = tableQuery.trim().toLowerCase();
+                      return !kw || `${t.schema}.${t.name}`.toLowerCase().includes(kw);
+                    }).length}{" "}
+                    / {conn.tables.length} 张表
+                  </span>
+                </div>
+                {conn.tables
+                  .filter((t) => {
+                    const kw = tableQuery.trim().toLowerCase();
+                    return !kw || `${t.schema}.${t.name}`.toLowerCase().includes(kw);
+                  })
+                  .map((t) => (
                   <section key={t.schema + t.name}>
                     <div className="line">
                       <strong className="mr-auto font-mono text-[13px]">

@@ -272,6 +272,7 @@ def main() -> int:
             stmt_text = f"SELECT {select_expr} FROM {q_schema}.{q_table}"
         with engine.connect() as conn:
             trans = conn.begin()
+            result = None
             try:
                 if family == "postgresql":
                     conn.execute(text("SET TRANSACTION READ ONLY"))
@@ -303,6 +304,11 @@ def main() -> int:
                         flush=True,
                     )
             finally:
+                if result is not None:
+                    try:
+                        result.close()
+                    except Exception:
+                        pass
                 trans.rollback()
 
     bucket_url = cfg["bucket_url"]

@@ -365,12 +365,24 @@ func (e *Engine) ExecutePrepared(ctx context.Context, pins []model.AssetPin, exe
 			}
 			readExpr = `read_parquet([` + strings.Join(quoted, ",") + `], union_by_name=true)`
 		}
+		// Materialize only the referenced immutable Parquet inputs before locking
+		// external file access off, so user SQL cannot escape the sandbox.
 		createSQL := `CREATE TABLE ` + quoteIdent(p.Schema) + `.` + quoteIdent(p.Name) + ` AS SELECT * FROM ` + readExpr
 		if _, err := db.ExecContext(queryCtx, createSQL); err != nil {
 			return QueryResult{}, fmt.Errorf("加载已发布数据版本失败: %w", err)
 		}
 	}
+	memLimit := strings.TrimSpace(os.Getenv("ADS_DUCKDB_MEMORY_LIMIT"))
+	if memLimit == "" {
+		memLimit = "512MB"
+	}
+	threads := strings.TrimSpace(os.Getenv("ADS_DUCKDB_THREADS"))
+	if threads == "" {
+		threads = "2"
+	}
 	for _, stmt := range []string{
+		`SET memory_limit = ` + quoteString(memLimit),
+		`SET threads = ` + threads,
 		`SET enable_external_access = false`,
 		`SET lock_configuration = true`,
 	} {

@@ -325,7 +325,25 @@ func (r *Runner) publishStagedDuckLake(ctx context.Context, ws model.Workspace, 
 			"rows": batch.RowCount, "durationMs": batch.DurationMs, "message": fmt.Sprintf("同步完成，共 %d 行", batch.RowCount),
 		})
 	}
+	// Clean up staged Parquet files after DuckLake commit + control-plane
+	// confirmation succeed (keep staging-manifest.json for audit/debug).
+	cleanupStagedParquet(filepath.Join(jobRoot, "staging", runKey))
 	return RunOutcome{Job: job, Batch: batch, Asset: &asset, Version: &version, Reused: reused}, nil
+}
+
+func cleanupStagedParquet(dir string) {
+	if dir == "" {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".parquet") {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
 }
 
 func listLocalStaged(jobRoot, runKey string) ([]string, error) {

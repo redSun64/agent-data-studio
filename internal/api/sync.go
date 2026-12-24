@@ -424,6 +424,13 @@ func (s *Server) handleRunSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "jobId": jobID, "runKey": runKey, "status": "running"})
 		return
 	}
+	select {
+	case s.syncSem <- struct{}{}:
+		defer func() { <-s.syncSem }()
+	case <-r.Context().Done():
+		writeError(w, http.StatusRequestTimeout, "canceled", "等待同步执行槽位超时或被取消")
+		return
+	}
 	outcome, err := runner.Run(r.Context(), ws.ID, jobID, req.RunKey)
 	if err != nil {
 		if outcome.Batch.ID != "" {
