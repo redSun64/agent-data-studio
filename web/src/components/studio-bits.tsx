@@ -54,13 +54,13 @@ export function StatusDot({
 }
 
 const CONNECTOR_LABEL: Record<ConnectorKind, string> = {
-  mysql: "MySQL",
+  mysql: "MySQL / MariaDB",
   postgres: "PostgreSQL",
   sqlserver: "SQL Server",
-  oracle: "Oracle",
-  dm: "达梦 DM8",
-  kingbase: "人大金仓",
-  oceanbase: "OceanBase",
+  oracle: "Oracle（原型·未接入）",
+  dm: "达梦 DM8（原型·未接入）",
+  kingbase: "Kingbase（PostgreSQL 兼容）",
+  oceanbase: "OceanBase（MySQL 模式）",
   redis: "Redis / Valkey",
   http: "HTTP API",
   csv: "CSV / Excel",

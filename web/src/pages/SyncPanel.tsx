@@ -41,6 +41,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ConnectionDialog } from "@/components/connection-dialog";
 import { Head } from "@/components/workbench";
 import { api } from "@/lib/api";
+import { defaultSchemaForConnection, isSupportedSyncConnection } from "@/lib/connections";
 import { useStudio } from "@/lib/store";
 import type { Connection, SyncBatchDef, SyncJobDef } from "@/types/studio";
 
@@ -51,7 +52,7 @@ const emptyJob = (connectionId = ""): SyncJobDef => ({
   connectionId,
   name: "",
   description: "",
-  sourceSchema: "public",
+  sourceSchema: "",
   sourceTable: "",
   targetTable: "",
   primaryKey: "",
@@ -180,10 +181,10 @@ function MetaField({
 export function SyncPanel() {
   const { state, workspace, refreshWorkspace } = useStudio();
   const syncConns = workspace.connections.filter(
-    (c) => c.role === "source" && c.allowSync === true && c.allowDirectQuery !== true && c.kind === "postgres",
+    (c) => c.role === "source" && isSupportedSyncConnection(c),
   );
   const otherSyncConns = workspace.connections.filter(
-    (c) => c.role === "source" && c.allowSync === true && c.allowDirectQuery !== true && c.kind !== "postgres",
+    (c) => c.role === "source" && c.allowSync === true && c.allowDirectQuery !== true && !isSupportedSyncConnection(c),
   );
   const jobs = workspace.syncJobs ?? [];
   const focusConn = state.focus?.startsWith("sync/") ? state.focus.slice(5) : "";
@@ -245,19 +246,27 @@ export function SyncPanel() {
     [workspace.assets, selected?.currentAssetId],
   );
   const draftConn = workspace.connections.find((c) => c.id === draft.connectionId);
+  const draftConnSchema = defaultSchemaForConnection(draftConn);
   const metadataTables = draftConn?.tables ?? [];
+  useEffect(() => {
+    if (!draftConn) return;
+    if (draft.sourceSchema && !(draftConn.dialect === "mysql" && draft.sourceSchema === "public")) return;
+    const firstSchema = metadataTables.find((t) => t.schema)?.schema;
+    if (firstSchema) setDraft((d) => ({ ...d, sourceSchema: firstSchema }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftConn?.id, metadataTables.length, draft.sourceSchema]);
   const schemaOptions = useMemo(() => {
     const set = new Set<string>(metadataTables.map((t) => t.schema).filter(Boolean));
-    if (draftConn?.schema) set.add(draftConn.schema);
+    if (draftConnSchema) set.add(draftConnSchema);
     if (draft.sourceSchema) set.add(draft.sourceSchema);
     return [...set];
-  }, [metadataTables, draftConn?.schema, draft.sourceSchema]);
+  }, [metadataTables, draftConnSchema, draft.sourceSchema]);
   const tablesInSchema = useMemo(
     () =>
       metadataTables.filter(
-        (t) => (t.schema || draftConn?.schema || "public") === (draft.sourceSchema || draftConn?.schema || "public"),
+        (t) => (t.schema || draftConnSchema || "public") === (draft.sourceSchema || draftConnSchema || "public"),
       ),
-    [metadataTables, draftConn?.schema, draft.sourceSchema],
+    [metadataTables, draftConnSchema, draft.sourceSchema],
   );
   const tableOptions = useMemo(() => {
     const set = new Set<string>(tablesInSchema.map((t) => t.name));
@@ -267,7 +276,7 @@ export function SyncPanel() {
   const currentTableMeta = metadataTables.find(
     (t) =>
       t.name === draft.sourceTable &&
-      (t.schema || draftConn?.schema || "public") === (draft.sourceSchema || draftConn?.schema || "public"),
+      (t.schema || draftConnSchema || "public") === (draft.sourceSchema || draftConnSchema || "public"),
   );
   const columnNames = useMemo(() => {
     const set = new Set<string>(currentTableMeta?.columns.map((c) => c.name) ?? []);
@@ -303,7 +312,10 @@ export function SyncPanel() {
     const preferred = connectionId || draft.connectionId || focusConn || syncConns[0]?.id || "";
     const conn = workspace.connections.find((c) => c.id === preferred);
     setWizardMode("create");
-    setDraft({ ...emptyJob(preferred), sourceSchema: conn?.schema || "public" });
+    setDraft({
+      ...emptyJob(preferred),
+      sourceSchema: defaultSchemaForConnection(conn) || conn?.tables?.[0]?.schema || "",
+    });
     setWizardStep(0);
     setWizardOpen(true);
   };
@@ -316,7 +328,7 @@ export function SyncPanel() {
       return;
     }
     const conn = workspace.connections.find((c) => c.id === target);
-    if (conn && conn.allowSync && !conn.allowDirectQuery && conn.kind === "postgres") {
+    if (conn && conn.allowSync && !conn.allowDirectQuery && isSupportedSyncConnection(conn)) {
       openCreateWizard(target);
     }
     // 入口 focus 变化时自动选中任务或按连接发起向导
@@ -335,7 +347,7 @@ export function SyncPanel() {
     const meta = metadataTables.find(
       (t) =>
         t.name === tableName &&
-        (t.schema || draftConn?.schema || "public") === (base.sourceSchema || draftConn?.schema || "public"),
+        (t.schema || draftConnSchema || "public") === (base.sourceSchema || draftConnSchema || "public"),
     );
     if (meta) {
       const pk = meta.columns.find((c) => c.primaryKey)?.name || (base.sourceTable === tableName ? next.primaryKey : "");
@@ -355,7 +367,7 @@ export function SyncPanel() {
 
   const chooseSchema = (schema: string) => {
     const firstTable = metadataTables.find(
-      (t) => (t.schema || draftConn?.schema || "public") === schema,
+      (t) => (t.schema || draftConnSchema || "public") === schema,
     );
     let next: SyncJobDef = { ...draft, sourceSchema: schema };
     if (firstTable) {
@@ -498,7 +510,7 @@ export function SyncPanel() {
     <>
       <Head
         title="数据集成"
-        description="使用同步入仓连接配置 PostgreSQL 表全量或水位增量同步；批次先暂存并校验，原始层资产发布成功后才确认水位。"
+        description="使用同步入仓连接配置 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server 表全量或水位增量同步；批次先暂存并校验，原始层资产发布成功后才确认水位。"
       >
         <Button size="sm" onClick={() => openCreateWizard()}>
           <Plus /> 新建同步任务
@@ -508,7 +520,7 @@ export function SyncPanel() {
       {otherSyncConns.length > 0 && (
         <Card className="mb-4 border-amber-500/30 bg-amber-500/5">
           <CardContent className="py-3 text-[13px] text-amber-800 dark:text-amber-300">
-            当前同步执行仅支持 PostgreSQL；已忽略 {otherSyncConns.length} 个其他类型的同步连接（
+            当前同步执行仅支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server；已忽略 {otherSyncConns.length} 个其他类型的同步连接（
             {otherSyncConns.map((c) => c.name).join("、")}）。
           </CardContent>
         </Card>
@@ -842,7 +854,10 @@ export function SyncPanel() {
               setWizardMode("create");
               setDraft({
                 ...emptyJob(c.id),
-                sourceSchema: c.schema || "public",
+                sourceSchema:
+                  defaultSchemaForConnection(c) ||
+                  c.tables?.[0]?.schema ||
+                  (c.dialect === "postgres" ? "public" : c.dialect === "sqlserver" ? "dbo" : ""),
               });
               setWizardStep(0);
               setWizardOpen(true);
@@ -850,7 +865,11 @@ export function SyncPanel() {
               setDraft((d) => ({
                 ...d,
                 connectionId: c.id,
-                sourceSchema: c.schema || d.sourceSchema || "public",
+                sourceSchema:
+                  defaultSchemaForConnection(c) ||
+                  c.tables?.[0]?.schema ||
+                  d.sourceSchema ||
+                  (c.dialect === "postgres" ? "public" : c.dialect === "sqlserver" ? "dbo" : ""),
               }));
             }
             toast.success(`已创建同步连接 ${c.name}，已自动选中`);
@@ -932,7 +951,7 @@ export function SyncPanel() {
                         setDraft((d) => ({
                           ...d,
                           connectionId: value,
-                          sourceSchema: conn?.schema || "public",
+                          sourceSchema: defaultSchemaForConnection(conn) || conn?.tables?.[0]?.schema || "",
                         }));
                       }}
                     >
@@ -949,7 +968,7 @@ export function SyncPanel() {
                     </Select>
                   ) : (
                     <div className="rounded-md border border-dashed bg-background px-3 py-3 text-[12.5px] text-muted-foreground">
-                      尚无同步入仓 PostgreSQL 连接，请点击「新建连接」当场创建；保存后会自动选中。
+                      尚无同步入仓数据库连接（PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server），请点击「新建连接」当场创建；保存后会自动选中。
                     </div>
                   )}
                   {draftConn && (
@@ -968,7 +987,7 @@ export function SyncPanel() {
                   )}
                   {otherSyncConns.length > 0 && (
                     <p className="mt-2 text-[11.5px] text-amber-700 dark:text-amber-300">
-                      当前同步仅支持 PostgreSQL，已隐藏 {otherSyncConns.length} 个其他类型连接。
+                      当前同步仅支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server，已隐藏 {otherSyncConns.length} 个其他类型连接。
                     </p>
                   )}
                 </div>
@@ -1009,7 +1028,7 @@ export function SyncPanel() {
                     required
                     value={draft.sourceSchema}
                     options={schemaOptions}
-                    placeholder="public"
+                    placeholder={draftConn?.dialect === "sqlserver" ? "dbo" : draftConn?.dialect === "postgres" ? "public" : "数据库名"}
                     onChange={chooseSchema}
                   />
                   <MetaField
@@ -1022,8 +1041,8 @@ export function SyncPanel() {
                       const meta = metadataTables.find(
                         (t) =>
                           t.name === value &&
-                          (t.schema || draftConn?.schema || "public") ===
-                            (draft.sourceSchema || draftConn?.schema || "public"),
+                          (t.schema || draftConnSchema || "public") ===
+                            (draft.sourceSchema || draftConnSchema || "public"),
                       );
                       if (meta) setDraft(applyTable(value));
                       else setDraft((d) => ({ ...d, sourceTable: value }));

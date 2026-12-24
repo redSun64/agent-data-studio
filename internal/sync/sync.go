@@ -175,8 +175,8 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	if conn.Purpose != "sync" || !conn.AllowSync || conn.AllowDirectQuery {
 		return RunOutcome{}, fmt.Errorf("连接 %s 不是同步入仓用途，禁止用于同步任务", conn.Name)
 	}
-	if conn.Kind != "postgres" {
-		return RunOutcome{}, fmt.Errorf("当前同步仅支持 PostgreSQL 源，收到 %s", conn.Kind)
+	if !model.IsSupportedKind(conn.Kind) {
+		return RunOutcome{}, fmt.Errorf("当前同步仅支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase 与 SQL Server 源，收到 %s", conn.Kind)
 	}
 	runKey, batch, reuse, err := chooseRunKey(r.Store, ctx, job, requestedRunKey)
 	if err != nil {
@@ -236,8 +236,18 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		r.failBatch(ctx, job, batch, "failed", err.Error(), "")
 		return RunOutcome{}, err
 	}
+	family := model.FamilyOfConnection(conn)
+	if family == model.FamilySQLServer && strings.EqualFold(conn.SSLMode, "verify-full") {
+		err := fmt.Errorf("SQL Server dlt 同步当前仅支持 disable/prefer/require TLS，暂不支持 verify-full 证书校验；请改用 TLS require 或使用直连验证")
+		r.failBatch(ctx, job, batch, "failed", err.Error(), "")
+		return RunOutcome{}, err
+	}
+	if _, preErr := direct.TestConnection(ctx, conn, "", r.secrets(), false); preErr != nil {
+		r.failBatch(ctx, job, batch, "failed", "源连接预检失败: "+preErr.Error(), "")
+		return RunOutcome{}, preErr
+	}
 	bucketURL := "file://" + filepath.ToSlash(localStagingDir)
-	env := map[string]string{"ADS_PG_PASSWORD": password, "PYTHONUNBUFFERED": "1"}
+	env := map[string]string{"ADS_SOURCE_PASSWORD": password, "PYTHONUNBUFFERED": "1"}
 	if job.StorageMode == "s3" {
 		if job.S3Bucket == "" {
 			err := fmt.Errorf("S3 存储需要填写桶名")
@@ -283,6 +293,7 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	}
 	cfg := map[string]any{
 		"host": conn.Host, "port": conn.Port, "database": conn.Database, "username": conn.Username,
+		"family": family, "dialect": conn.Dialect, "ssl_mode": conn.SSLMode, "query_timeout": conn.QueryTimeoutSec,
 		"source_schema": job.SourceSchema, "source_table": job.SourceTable,
 		"primary_key": job.PrimaryKey, "cursor_field": job.CursorField, "mode": job.Mode,
 		"watermark":     job.ConfirmedWatermark,

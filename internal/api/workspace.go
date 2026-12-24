@@ -23,6 +23,7 @@ type builtinConnection struct {
 	Name                 string `json:"name"`
 	Role                 string `json:"role"`
 	Kind                 string `json:"kind"`
+	Family               string `json:"family,omitempty"`
 	Dialect              string `json:"dialect"`
 	EndpointLabel        string `json:"endpointLabel"`
 	Host                 string `json:"host,omitempty"`
@@ -216,7 +217,7 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 			tables = append(tables, t)
 		}
 		connections = append(connections, builtinConnection{
-			ID: c.ID, Name: c.Name, Role: "source", Kind: c.Kind, Dialect: c.Dialect,
+			ID: c.ID, Name: c.Name, Role: "source", Kind: c.Kind, Family: c.Family, Dialect: c.Dialect,
 			EndpointLabel: c.EndpointLabel, Host: c.Host, Port: c.Port, Database: c.Database, Schema: c.Schema,
 			Username: c.Username, SecretRef: c.SecretRef, Purpose: c.Purpose, SSLMode: c.SSLMode,
 			QueryTimeoutSec: c.QueryTimeoutSec, PoolSize: c.PoolSize, Revision: c.Revision, StatusMessage: c.StatusMessage, Status: c.Status,

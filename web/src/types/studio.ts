@@ -70,6 +70,7 @@ export interface Connection {
   httpAuth?: string;
   isDefaultDestination?: boolean;
   tierLabel?: string;
+  family?: string;
   purpose?: "direct" | "sync";
   secretRef?: string;
   statusMessage?: string;

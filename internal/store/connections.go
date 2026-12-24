@@ -28,7 +28,9 @@ func scanConnection(row interface{ Scan(...any) error }) (model.Connection, erro
 	c.ReadOnly = true
 	c.AllowDirectQuery = c.Purpose == "direct"
 	c.AllowSync = c.Purpose == "sync"
-	c.CDCSupported = c.Kind == "postgres" || c.Kind == "mysql"
+	c.Family = model.FamilyOfConnection(c)
+	// CDC 尚未接入生产外部连接链路，避免 UI 误报能力。
+	c.CDCSupported = false
 	c.EndpointLabel = c.Host
 	if c.Port > 0 {
 		c.EndpointLabel = c.Host + ":" + itoaInt(c.Port)
@@ -87,11 +89,22 @@ func (s *Store) CreateConnection(ctx context.Context, c model.Connection) (model
 	if c.Status == "" {
 		c.Status = "standby"
 	}
+	if c.Family == "" {
+		c.Family = model.FamilyOfKind(c.Kind)
+	}
 	if c.Schema == "" {
-		c.Schema = "public"
+		c.Schema = model.DefaultSchemaFor(c)
 	}
 	if c.SSLMode == "" {
 		c.SSLMode = "prefer"
+		if c.Family == model.FamilySQLServer {
+			c.SSLMode = "require"
+		}
+	}
+	if c.Dialect == "" {
+		if spec, ok := model.LookupKind(c.Kind); ok {
+			c.Dialect = spec.Dialect
+		}
 	}
 	if c.QueryTimeoutSec <= 0 {
 		c.QueryTimeoutSec = 15
@@ -112,6 +125,12 @@ func (s *Store) CreateConnection(ctx context.Context, c model.Connection) (model
 	c.CreatedAt, c.UpdatedAt = now, now
 	c.Role, c.ReadOnly = "source", true
 	c.AllowDirectQuery, c.AllowSync = c.Purpose == "direct", c.Purpose == "sync"
+	c.Family = model.FamilyOfConnection(c)
+	c.CDCSupported = false
+	c.EndpointLabel = c.Host
+	if c.Port > 0 {
+		c.EndpointLabel = c.Host + ":" + itoaInt(c.Port)
+	}
 	return c, nil
 }
 

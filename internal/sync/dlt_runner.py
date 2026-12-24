@@ -2,18 +2,148 @@
 """dlt runner for Agent Data Studio (full + watermark incremental, Parquet).
 
 Configuration is passed as a JSON file; secrets are only read from environment.
+Source families reuse SQLAlchemy drivers:
+  - postgresql -> postgresql+psycopg2
+  - mysql      -> mysql+pymysql      (MySQL / MariaDB / OceanBase MySQL mode)
+  - sqlserver  -> mssql+pymssql      (SQL Server; read_only=True session)
 """
 import json
 import os
+import re
+import ssl as ssl_mod
 import sys
+from datetime import datetime, timezone
 
 import dlt
 import sqlalchemy
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
 
-def qi(name: str) -> str:
-    return '"' + str(name).replace('"', '""') + '"'
+def safe_ident(value: str, label: str) -> str:
+    value = str(value or "").strip()
+    if not value or not IDENT_RE.match(value):
+        raise ValueError(f"{label} 不是合法标识符: {value!r}")
+    return value
+
+
+def build_engine(cfg: dict, family: str, password: str):
+    ssl_mode = str(cfg.get("ssl_mode") or "").strip().lower()
+    timeout = int(cfg.get("query_timeout") or 15)
+    timeout = max(1, min(timeout, 120))
+    common = dict(
+        username=cfg["username"],
+        password=password,
+        host=cfg["host"],
+        port=int(cfg["port"]),
+        database=cfg.get("database") or None,
+    )
+    if family == "postgresql":
+        if not cfg.get("database"):
+            raise ValueError("PostgreSQL 同步需要数据库名")
+        ssl_mode = ssl_mode or "prefer"
+        url = sqlalchemy.engine.URL.create("postgresql+psycopg2", **common)
+        return create_engine(
+            url,
+            pool_pre_ping=True,
+            connect_args={
+                "connect_timeout": 5,
+                "sslmode": ssl_mode,
+                "options": f"-c statement_timeout={timeout * 1000}",
+            },
+        )
+    if family == "mysql":
+        url = sqlalchemy.engine.URL.create("mysql+pymysql", **common)
+        connect_args = {
+            "connect_timeout": 5,
+            "read_timeout": timeout,
+            "write_timeout": timeout,
+            "charset": "utf8mb4",
+        }
+        ssl_mode = ssl_mode or "prefer"
+        if ssl_mode == "disable":
+            connect_args["ssl_disabled"] = True
+        elif ssl_mode == "require":
+            connect_args["ssl"] = ssl_mod._create_unverified_context()
+        elif ssl_mode == "verify-full":
+            ctx = ssl_mod.create_default_context()
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl_mod.CERT_REQUIRED
+            connect_args["ssl"] = ctx
+        elif ssl_mode == "prefer":
+            # Try TLS without verification first; caller performs a plaintext
+            # fallback only if the TLS handshake/login cannot be established.
+            connect_args["ssl"] = ssl_mod._create_unverified_context()
+        else:
+            raise ValueError(f"不支持的 MySQL TLS 模式: {ssl_mode}")
+        return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+    if family == "sqlserver":
+        if not cfg.get("database"):
+            raise ValueError("SQL Server 同步需要数据库名")
+        ssl_mode = ssl_mode or "require"
+        mapping = {"disable": "off", "prefer": "request", "require": "require"}
+        if ssl_mode not in mapping:
+            raise ValueError(
+                f"SQL Server dlt 同步暂不支持 TLS 模式 {ssl_mode}（可选 disable/prefer/require）"
+            )
+        url = sqlalchemy.engine.URL.create("mssql+pymssql", **common)
+        return create_engine(
+            url,
+            pool_pre_ping=True,
+            connect_args={
+                "login_timeout": 5,
+                "timeout": timeout,
+                "encryption": mapping[ssl_mode],
+                "read_only": True,
+                "appname": "agent-data-studio",
+            },
+        )
+    raise ValueError(f"不支持的源家族: {family}")
+
+
+def open_engine(cfg: dict, family: str, password: str):
+    engine = build_engine(cfg, family, password)
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return engine
+    except (OperationalError, SQLAlchemyError):
+        ssl_mode = str(cfg.get("ssl_mode") or "").strip().lower()
+        if family == "mysql" and (ssl_mode in ("", "prefer")):
+            # MySQL/MariaDB "prefer": retry without TLS only if the first attempt
+            # failed before any data query ran.
+            plain_cfg = dict(cfg)
+            plain_cfg["ssl_mode"] = "disable"
+            plain = build_engine(plain_cfg, family, password)
+            with plain.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            engine.dispose()
+            return plain
+        raise
+
+
+def sqlserver_watermark(conn, schema: str, table: str, column: str, watermark: str) -> str:
+    # DuckDB serializes staged timestamps in UTC with a zone suffix. SQL
+    # Server datetime/datetime2 columns expect a zone-free ISO value.
+    storage_type = conn.execute(
+        text(
+            "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+            "WHERE TABLE_SCHEMA=:schema AND TABLE_NAME=:table AND COLUMN_NAME=:column"
+        ),
+        {"schema": schema, "table": table, "column": column},
+    ).scalar_one()
+    if storage_type not in {"date", "datetime", "datetime2", "smalldatetime", "datetimeoffset"}:
+        return watermark
+    parsed = datetime.fromisoformat(watermark)
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    if storage_type == "date":
+        return parsed.date().isoformat()
+    if storage_type == "datetimeoffset":
+        return parsed.isoformat()
+    return parsed.replace(tzinfo=None).isoformat()
 
 
 def main() -> int:
@@ -23,23 +153,29 @@ def main() -> int:
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
         cfg = json.load(fh)
 
-    password = os.environ.get("ADS_PG_PASSWORD", "")
-    url = sqlalchemy.engine.URL.create(
-        "postgresql+psycopg2",
-        username=cfg["username"],
-        password=password,
-        host=cfg["host"],
-        port=int(cfg["port"]),
-        database=cfg["database"],
-    )
-    engine = create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 5})
+    password = os.environ.get("ADS_SOURCE_PASSWORD") or os.environ.get("ADS_PG_PASSWORD", "")
+    family = (cfg.get("family") or "postgresql").strip().lower()
+    engine = open_engine(cfg, family, password)
 
-    schema = cfg.get("source_schema") or "public"
-    table = cfg["source_table"]
-    pk = cfg["primary_key"]
-    cursor = cfg.get("cursor_field") or ""
+    default_schema = {
+        "postgresql": "public",
+        "mysql": cfg.get("database") or "",
+        "sqlserver": "dbo",
+    }.get(family, "public")
+    schema = safe_ident(cfg.get("source_schema") or default_schema, "source_schema")
+    table = safe_ident(cfg.get("source_table"), "source_table")
+    pk = safe_ident(cfg.get("primary_key"), "primary_key")
+    cursor = str(cfg.get("cursor_field") or "").strip()
+    if cursor:
+        cursor = safe_ident(cursor, "cursor_field")
     mode = cfg.get("mode") or "incremental"
     watermark = cfg.get("watermark") or ""
+
+    preparer = engine.dialect.identifier_preparer
+    q_schema = preparer.quote(schema)
+    q_table = preparer.quote(table)
+    q_pk = preparer.quote(pk)
+    q_cursor = preparer.quote(cursor) if cursor else ""
 
     state = {"rows_yielded": 0}
 
@@ -48,22 +184,34 @@ def main() -> int:
         params = {}
         if mode == "incremental" and cursor and watermark:
             stmt_text = (
-                f"SELECT * FROM {qi(schema)}.{qi(table)} "
-                f"WHERE {qi(cursor)} >= :ads_watermark "
-                f"ORDER BY {qi(cursor)} ASC, {qi(pk)} ASC"
+                f"SELECT * FROM {q_schema}.{q_table} "
+                f"WHERE {q_cursor} >= :ads_watermark "
+                f"ORDER BY {q_cursor} ASC, {q_pk} ASC"
             )
             params["ads_watermark"] = watermark
         else:
-            stmt_text = f"SELECT * FROM {qi(schema)}.{qi(table)} ORDER BY {qi(pk)} ASC"
-        with engine.connect().execution_options(stream_results=True) as conn:
-            result = conn.execute(text(stmt_text), params)
-            while True:
-                chunk = result.fetchmany(1000)
-                if not chunk:
-                    break
-                for row in chunk:
-                    state["rows_yielded"] += 1
-                    yield dict(row._mapping)
+            stmt_text = f"SELECT * FROM {q_schema}.{q_table} ORDER BY {q_pk} ASC"
+        with engine.connect() as conn:
+            trans = conn.begin()
+            try:
+                if family == "postgresql":
+                    conn.execute(text("SET TRANSACTION READ ONLY"))
+                elif family == "mysql":
+                    conn.execute(text("START TRANSACTION READ ONLY"))
+                if family == "sqlserver" and "ads_watermark" in params:
+                    params["ads_watermark"] = sqlserver_watermark(conn, schema, table, cursor, watermark)
+                result = conn.execution_options(stream_results=True).execute(
+                    text(stmt_text), params
+                )
+                while True:
+                    chunk = result.fetchmany(1000)
+                    if not chunk:
+                        break
+                    for row in chunk:
+                        state["rows_yielded"] += 1
+                        yield dict(row._mapping)
+            finally:
+                trans.rollback()
 
     bucket_url = cfg["bucket_url"]
     dataset_name = cfg.get("dataset_name") or "data"

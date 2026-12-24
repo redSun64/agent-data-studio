@@ -18,6 +18,14 @@
 - **运维**：`/api/system/info` 返回版本/schema/配额/许可摘要；`/api/system/backup` 提供 SQLite 一致性快照；`scripts/backup.sh`/`restore.sh`；配额环境变量 `ADS_MAX_CONCURRENT_RUNS`、`ADS_RUN_HISTORY_LIMIT`、`ADS_MAX_UPLOAD_MB`；许可清单见 [docs/LICENSES.md](docs/LICENSES.md)。
 - **前端**：工作流、调度任务、运行实例、运行日志、YAML 配置、AI 协同与变更审核队列均已接入真实后端 API。
 
+## 多数据源（本轮新增：MySQL/MariaDB、SQL Server 与兼容家族）
+
+- 生产模式在保留 PostgreSQL 的基础上新增 **MySQL/MariaDB、SQL Server**；**Kingbase（PostgreSQL 兼容模式）** 与 **OceanBase（MySQL 模式）** 复用对应家族驱动，API 返回明确的 `family`（`postgresql`/`mysql`/`sqlserver`）并保留原始 `kind`。
+- 支持连接保存/编辑、连接测试与只读 schema/table/column/PK 元数据浏览；直连只读查询与直连工具使用 Go 原生驱动 + 方言占位符（`$n` / `?` / `@pN`）+ 只读事务/只读账号校验，绝不拼接用户参数。
+- dlt 复用 SQLAlchemy 驱动（`psycopg2` / `PyMySQL` / `pymssql`），支持 MySQL/MariaDB、SQL Server、Kingbase/OceanBase 兼容家族的全量与水位增量同步到既有 Parquet/DuckLake。
+- 真实 TLS 模式映射与验证边界、安全约束、已知限制见 [多数据源接入说明](docs/MULTIDATASOURCE.md)。
+- Oracle/达梦/Redis/HTTP 保持原型目录并明确标注“未接入”，生产模式隐藏，不返回假数据或模拟结果。
+
 ## 二期新增（外部连接到可验证模型）
 
 - **PostgreSQL 连接**：数据源页新建/编辑/测试连接，服务端强制 `direct`（分析直连）与 `sync`（同步入仓）用途互斥，连接只保存 `env:` / `secret://` 凭据引用，明文密码仅用于瞬时测试不落库；未保存配置测试不写库。

@@ -16,6 +16,7 @@ import { Pick } from "@/components/workbench";
 import { DbIcon } from "@/components/db-icon";
 import { useStudio } from "@/lib/store";
 import { api } from "@/lib/api";
+import { defaultTlsForKind, secretRefEnvName, tlsModesForKind } from "@/lib/connections";
 import { id } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import type { Connection, ConnectorKind, SqlDialect } from "@/types/studio";
@@ -36,8 +37,11 @@ type Driver = {
   label: string;
   port: number;
   dialect: SqlDialect;
+  family?: "postgresql" | "mysql" | "sqlserver";
+  production?: boolean;
+  compatibility?: boolean;
+  boundary?: string;
   bridge?: boolean;
-  cdc?: boolean;
   directOnly?: boolean;
   categories: Exclude<CategoryId, "all">[];
   aliases: string[];
@@ -47,91 +51,104 @@ type Driver = {
 const drivers: Driver[] = [
   {
     kind: "mysql",
-    label: "MySQL",
+    label: "MySQL / MariaDB",
     port: 3306,
     dialect: "mysql",
-    cdc: true,
-    categories: ["relational", "cdc"],
-    aliases: ["mariadb", "mysql", "binlog", "cdc"],
-    capability: "原生驱动 · 支持 CDC",
+    family: "mysql",
+    production: true,
+    categories: ["relational"],
+    aliases: ["mariadb", "mysql", "maria", "innodb"],
+    capability: "原生驱动 · 直连 / 同步",
+    boundary: "覆盖 MySQL 与 MariaDB 通用协议；驱动特有函数与专属 DDL 未做专门适配",
   },
   {
     kind: "postgres",
     label: "PostgreSQL",
     port: 5432,
     dialect: "postgres",
-    cdc: true,
-    categories: ["relational", "cdc"],
-    aliases: ["pg", "pgsql", "postgres", "postgresql", "wal", "cdc"],
-    capability: "原生驱动 · 支持 CDC",
-  },
-  {
-    kind: "dm",
-    label: "达梦 DM8",
-    port: 5236,
-    dialect: "oracle",
-    bridge: true,
-    categories: ["relational", "domestic"],
-    aliases: ["dm", "dm8", "dameng", "达梦", "国产", "jdbc"],
-    capability: "JDBC 桥接 · 增量",
+    family: "postgresql",
+    production: true,
+    categories: ["relational"],
+    aliases: ["pg", "pgsql", "postgres", "postgresql"],
+    capability: "原生驱动 · 直连 / 同步",
   },
   {
     kind: "kingbase",
-    label: "人大金仓",
+    label: "Kingbase / 人大金仓",
     port: 54321,
     dialect: "postgres",
-    bridge: true,
+    family: "postgresql",
+    production: true,
+    compatibility: true,
     categories: ["relational", "domestic"],
-    aliases: ["kingbase", "kes", "kb", "金仓", "人大金仓", "国产", "jdbc"],
-    capability: "JDBC 桥接 · 增量",
+    aliases: ["kingbase", "kes", "kb", "金仓", "人大金仓", "国产"],
+    capability: "PostgreSQL 兼容模式 · 直连 / 同步",
+    boundary: "仅支持 Kingbase PostgreSQL 兼容模式；Oracle 兼容语法未接入",
   },
   {
     kind: "oceanbase",
-    label: "OceanBase",
+    label: "OceanBase（MySQL 模式）",
     port: 2881,
     dialect: "mysql",
+    family: "mysql",
+    production: true,
+    compatibility: true,
     categories: ["relational", "domestic"],
-    aliases: ["ob", "oceanbase", "国产", "分布式"],
-    capability: "兼容 MySQL · 增量",
-  },
-  {
-    kind: "oracle",
-    label: "Oracle",
-    port: 1521,
-    dialect: "oracle",
-    bridge: true,
-    categories: ["relational"],
-    aliases: ["oracle", "ora", "jdbc"],
-    capability: "JDBC 桥接 · 增量",
+    aliases: ["ob", "oceanbase", "国产", "分布式", "mysql 模式"],
+    capability: "MySQL 兼容模式 · 直连 / 同步",
+    boundary: "仅支持 OceanBase MySQL 模式；Oracle 模式与专属系统视图未接入",
   },
   {
     kind: "sqlserver",
     label: "SQL Server",
     port: 1433,
     dialect: "sqlserver",
+    family: "sqlserver",
+    production: true,
     categories: ["relational"],
     aliases: ["mssql", "sqlserver", "sql server", "ms"],
-    capability: "原生驱动 · 增量同步",
+    capability: "原生驱动 · 直连 / 同步",
+    boundary: "直连/工具强制校验只读账号权限；dlt 同步暂不支持 verify-full 证书校验模式",
+  },
+  {
+    kind: "dm",
+    label: "达梦 DM8（原型·未接入）",
+    port: 5236,
+    dialect: "oracle",
+    bridge: true,
+    categories: ["relational", "domestic"],
+    aliases: ["dm", "dm8", "dameng", "达梦", "国产", "jdbc"],
+    capability: "原型目录 · 未接入真实执行",
+  },
+  {
+    kind: "oracle",
+    label: "Oracle（原型·未接入）",
+    port: 1521,
+    dialect: "oracle",
+    bridge: true,
+    categories: ["relational"],
+    aliases: ["oracle", "ora", "jdbc"],
+    capability: "原型目录 · 未接入真实执行",
   },
   {
     kind: "redis",
-    label: "Redis / Valkey",
+    label: "Redis / Valkey（原型·未接入）",
     port: 6379,
     dialect: "redis",
     directOnly: true,
     categories: ["nosql"],
     aliases: ["redis", "valkey", "kv", "cache", "缓存", "键值"],
-    capability: "仅直连查询 · 只读命令",
+    capability: "原型目录 · 未接入真实执行",
   },
   {
     kind: "http",
-    label: "HTTP API",
+    label: "HTTP API（原型·未接入）",
     port: 0,
     dialect: "none",
     directOnly: true,
     categories: ["api"],
     aliases: ["http", "https", "rest", "api", "接口", "openapi"],
-    capability: "仅直连查询 · REST API",
+    capability: "原型目录 · 未接入真实执行",
   },
 ];
 
@@ -158,13 +175,11 @@ export function ConnectionDialog(props: Props) {
 
   const availableDrivers = useMemo(() => {
     if (production) {
-      return drivers.filter((d) => d.kind === "postgres");
+      return drivers.filter((d) => d.production === true);
     }
     if (props.usage === "analytics") return drivers;
     if (props.usage === "sync") return drivers.filter((d) => !d.directOnly);
-    return drivers.filter(
-      (d) => !props.purpose || (props.purpose === "cdc_database" ? d.cdc : !d.directOnly),
-    );
+    return drivers.filter((d) => !props.purpose || !d.directOnly);
   }, [production, props.purpose, props.usage]);
 
   const visibleCategories = useMemo(
@@ -244,22 +259,22 @@ export function ConnectionDialog(props: Props) {
             {driver
               ? production
                 ? props.usage === "analytics"
-                  ? "分析直连数据源：当前版本仅支持 PostgreSQL，只读 SQL 与 MCP 工具，必须指定数据库。"
-                  : "同步数据源：当前版本仅支持 PostgreSQL，仅用于数据集成选表与入仓，不暴露为 MCP 工具。"
+                  ? "分析直连数据源：支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server，只读 SQL 与 MCP 工具，必须指定数据库。"
+                  : "同步数据源：支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server，仅用于数据集成选表与入仓，不暴露为 MCP 工具。"
                 : props.usage === "analytics"
                   ? "分析直连数据源：用于只读 SQL 查询与 MCP 工具，必须指定数据库。"
                   : props.usage === "sync" || props.purpose
                     ? "同步数据源：仅用于数据集成选表与入仓，不暴露为 MCP 工具。"
                     : "仅模拟连接，请勿输入真实凭据。"
               : production
-                ? "当前版本外部连接仅支持 PostgreSQL；CSV / Excel 文件请从「导入文件」上传。"
+                ? "生产模式仅开放已真实接入的数据源（PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase、SQL Server）；Oracle / 达梦 / Redis / HTTP 仍为原型目录未接入。CSV / Excel 请从「导入文件」上传。"
                 : props.usage === "analytics"
-                  ? "选择分析直连数据库或服务（只读 SQL / MCP 工具）；CSV / Excel 文件请从「导入文件」上传。"
+                  ? "原型目录：选择分析直连数据库或服务（只读 SQL / MCP 工具）；生产模式仅 PostgreSQL/MySQL/SQL Server 家族已接入。"
                   : props.usage === "sync"
-                    ? "选择用于数据同步入仓的数据库（MySQL / PostgreSQL / 达梦等），保存后归入同步数据源。"
+                    ? "原型目录：选择用于数据同步入仓的数据库；生产模式仅 PostgreSQL/MySQL/SQL Server 家族已接入。"
                     : props.purpose
-                      ? "按分类筛选支持同步的数据源，保存后将直接选中。"
-                      : "按分类选择外部数据库或服务；CSV / Excel 文件请从「导入文件」上传。"}
+                      ? "按分类筛选展示原型数据源，生产模式仅开放已接入家族。"
+                      : "原型目录：按分类选择外部数据库或服务；带「原型·未接入」标记的项仅用于原型演示。"}
           </DialogDescription>
         </DialogHeader>
         {driver ? (
@@ -379,7 +394,7 @@ export function ConnectionDialog(props: Props) {
                         <span
                           className={cn(
                             "h-1.5 w-1.5 shrink-0 rounded-full",
-                            d.cdc
+                            d.production
                               ? "bg-emerald-500"
                               : d.bridge
                                 ? "bg-amber-500"
@@ -483,10 +498,13 @@ function Form({
   const [db, setDb] = useState(
     c?.database ?? (d.kind === "redis" ? "0" : initialMode === "direct" && sql ? "erp_core" : ""),
   );
-  const [schema, setSchema] = useState(c?.schema ?? (d.dialect === "postgres" ? "public" : ""));
+  const [schema, setSchema] = useState(
+    c?.schema ??
+      (d.dialect === "postgres" ? "public" : d.dialect === "sqlserver" ? "dbo" : ""),
+  );
   const [user, setUser] = useState(c?.username ?? (c ? "" : "ads_readonly"));
   const mode = initialMode;
-  const [ssl, setSsl] = useState(c?.sslMode ?? "prefer"),
+  const [ssl, setSsl] = useState(c?.sslMode ?? defaultTlsForKind(d.kind)),
     [pool, setPool] = useState(String(c?.poolSize ?? 8)),
     [timeout, setTimeout] = useState(String(c?.queryTimeoutSec ?? 15));
   const [ssh, setSsh] = useState(c?.sshTunnel ?? false),
@@ -495,7 +513,7 @@ function Form({
     [jar, setJar] = useState(c?.jdbcDriver ?? "");
   const [auth, setAuth] = useState(c?.httpAuth ?? "bearer"),
     [tested, test] = useState(false);
-  const [secretRef, setSecretRef] = useState(c?.secretRef ?? (c ? "" : "env:ADS_PG_PASSWORD"));
+  const [secretRef, setSecretRef] = useState(c?.secretRef ?? (c ? "" : secretRefEnvName(d.kind)));
   const [password, setPassword] = useState("");
   const [testedTables, setTestedTables] = useState<Connection["tables"]>(c?.tables ?? []);
   const [testing, setTesting] = useState(false);
@@ -520,7 +538,7 @@ function Form({
         return "请填写不含凭据和参数的 HTTP 地址";
       }
     } else if (/[@/?#\s]/.test(host)) return "主机只填写域名或 IP";
-    if (sql && direct && !db.trim()) return "分析直连数据源必须填写数据库 / 服务名";
+    if (sql && (production || direct) && !db.trim()) return "请填写数据库 / 服务名";
     if (!Number.isInteger(+timeout) || +timeout < 1 || !Number.isInteger(+pool) || +pool < 1)
       return "请检查连接池与超时";
     if (ssh && !jump.trim()) return "请填写跳板机地址";
@@ -528,7 +546,9 @@ function Form({
   function submit() {
     const error = validate();
     if (error) return toast.error(error);
-    const tableSchema = schema.trim() || db.trim() || (direct ? "public" : "demo_db");
+    const tableSchema =
+      schema.trim() ||
+      (d.dialect === "postgres" ? "public" : d.dialect === "sqlserver" ? "dbo" : db.trim() || "demo_db");
     const next: Connection = {
       ...c,
       id: c?.id ?? id(),
@@ -545,7 +565,7 @@ function Form({
       readOnly: true,
       status: tested ? "connected" : (c?.status ?? "standby"),
       lastCheckedAt: tested ? "刚刚" : (c?.lastCheckedAt ?? "未测试"),
-      cdcSupported: !!d.cdc,
+      cdcSupported: false,
       viaBridge: d.bridge,
       bridgeUrl: d.bridge ? bridge : undefined,
       jdbcDriver: d.bridge ? jar : undefined,
@@ -620,7 +640,7 @@ function Form({
         next.database !== c.database ||
         next.schema !== c.schema ||
         next.username !== (c.username ?? "") ||
-        next.sslMode !== (c.sslMode ?? "prefer") ||
+        next.sslMode !== (c.sslMode ?? defaultTlsForKind(d.kind)) ||
         next.sshHost !== c.sshHost)
     ) {
       next.status = "standby";
@@ -638,6 +658,16 @@ function Form({
           连接名称
           <Input value={name} onChange={(e) => setName(e.target.value)} />
         </label>
+        {production && d.boundary && (
+          <p className="rounded-md border bg-muted/25 px-2.5 py-2 text-[11.5px] leading-[17px] text-muted-foreground">
+            能力边界：{d.boundary}
+          </p>
+        )}
+        {!production && !d.production && (
+          <p className="rounded-md border bg-amber-500/5 px-2.5 py-2 text-[11.5px] leading-[17px] text-amber-700 dark:text-amber-300">
+            该数据源仅存在于原型目录，未接入真实驱动与执行链路；生产模式会隐藏此类型。
+          </p>
+        )}
         {http ? (
           <>
             <label>
@@ -673,7 +703,7 @@ function Form({
             <label>
               {d.kind === "redis"
                 ? "数据库编号（默认 0）"
-                : mode === "direct"
+                : production || mode === "direct"
                   ? "数据库 / 服务名"
                   : "默认数据库（选填）"}
               <Input
@@ -681,8 +711,8 @@ function Form({
                 placeholder={
                   d.kind === "redis"
                     ? "0"
-                    : mode === "direct"
-                      ? "如 erp_core / ORCLPDB1"
+                    : production || mode === "direct"
+                      ? "如 erp_core"
                       : "留空则按账号权限浏览全部库"
                 }
                 onChange={(e) => setDb(e.target.value)}
@@ -692,7 +722,7 @@ function Form({
               <p className="text-[12px] leading-[18px] text-muted-foreground">
                 {mode === "direct"
                   ? "分析直连仅用于只读 SQL 与 MCP 工具，必须指定数据库，SQL 在连接绑定的库中执行。"
-                  : "同步数据源仅用于数据集成选表与入仓，不暴露为 MCP 工具；数据库可留空，同步选表按账号权限浏览实例下全部库。"}
+                  : "同步任务从指定数据库选表，使用该连接的只读账号。"}
               </p>
             )}
             <div className="grid grid-cols-2 gap-3">
@@ -728,7 +758,7 @@ function Form({
                   setSecretRef(e.target.value);
                   test(false);
                 }}
-                placeholder="env:ADS_PG_PASSWORD"
+                placeholder={secretRefEnvName(d.kind)}
               />
             </label>
           </>
@@ -777,7 +807,7 @@ function Form({
               <>
                 <Pick
                   label="SSL / TLS"
-                  options={["prefer", "require", "disable", "verify-full"].map((x) => [x, "SSL · " + x])}
+                  options={tlsModesForKind(d.kind).map((x) => [x, "SSL · " + x])}
                   value={ssl}
                   onChange={(v) => {
                     setSsl(v);
@@ -833,7 +863,9 @@ function Form({
               setTesting(true);
               void (async () => {
                 try {
-                  const tableSchema = schema.trim() || db.trim() || (direct ? "public" : "demo_db");
+                  const tableSchema =
+                    schema.trim() ||
+                    (d.dialect === "postgres" ? "public" : d.dialect === "sqlserver" ? "dbo" : db.trim() || "");
                   const res = await api.testConnection(w.id, {
                     id: c?.id,
                     name: name.trim(),

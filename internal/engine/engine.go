@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/marcboeker/go-duckdb/v2"
+	duckdb "github.com/marcboeker/go-duckdb/v2"
 
 	"github.com/redSun64/agent-data-studio/internal/model"
 )
@@ -450,6 +450,11 @@ func convertValue(v any, dbType string) any {
 		return nil
 	}
 	switch x := v.(type) {
+	case duckdb.Decimal:
+		if x.Value == nil {
+			return nil
+		}
+		return x.String()
 	case []byte:
 		return string(x)
 	case time.Time:
@@ -490,6 +495,9 @@ var tagRe = regexp.MustCompile(`\{\{[\s\S]*?\}\}`)
 // ValidateTemplateSQL checks literal pieces of a tool template for forbidden
 // statements before it is published. Rendered SQL is validated again at runtime.
 func ValidateTemplateSQL(text string) error {
+	if hasExecutableComment(text) {
+		return fmt.Errorf("只读查询禁止使用版本注释或可执行注释")
+	}
 	stripped := tagRe.ReplaceAllString(text, " ")
 	// Template conditionals may guard whole leading clauses; drop stray else/end
 	// artifacts by checking only for forbidden tokens plus SELECT/WITH presence.
@@ -514,7 +522,7 @@ func ValidateTemplateSQL(text string) error {
 			if _, bad := forbiddenWords[w]; bad {
 				return fmt.Errorf("只读查询禁止使用 %s", strings.ToUpper(t.text))
 			}
-			if strings.HasPrefix(w, "pragma_") || strings.HasPrefix(w, "read_") || strings.HasSuffix(w, "_scan") || strings.HasSuffix(w, "_attach") {
+			if strings.HasPrefix(w, "pragma_") || strings.HasPrefix(w, "read_") || strings.HasSuffix(w, "_scan") || strings.HasSuffix(w, "_attach") || strings.HasSuffix(w, "_file") {
 				return fmt.Errorf("只读查询禁止访问外部文件或系统函数 %s", t.text)
 			}
 		}

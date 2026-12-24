@@ -331,11 +331,11 @@ paths:
     parameters:
       - $ref: "#/components/parameters/ws"
     get:
-      summary: List external connections (direct and sync)
+      summary: List external connections (direct and sync; response includes dialect family)
       responses:
         "200": { description: Connections }
     post:
-      summary: Create external PostgreSQL connection (purpose direct or sync, secretRef only)
+      summary: Create external connection (PostgreSQL/Kingbase, MySQL/MariaDB/OceanBase, SQL Server; purpose direct or sync, secretRef only)
       responses:
         "201": { description: Created }
         "409": { description: Name conflict }
@@ -344,7 +344,7 @@ paths:
     parameters:
       - $ref: "#/components/parameters/ws"
     post:
-      summary: Test unsaved connection configuration without persisting anything
+      summary: Test unsaved connection configuration (real driver + TLS policy) without persisting anything
       responses:
         "200": { description: Test result and read-only table metadata }
         "422": { description: Connection failed }

@@ -46,6 +46,7 @@ import { DbIcon } from "@/components/db-icon";
 import { CopyButton, DialectBadge, StatusDot } from "@/components/studio-bits";
 import { toToolSpec } from "@/lib/spec";
 import { query, quote } from "@/lib/query";
+import { defaultSchemaForConnection, quoteIdent } from "@/lib/connections";
 import { APP_PALETTES, compileAppHtml } from "@/lib/app-template";
 import { useStudio } from "@/lib/store";
 import { api } from "@/lib/api";
@@ -230,8 +231,19 @@ export function ToolsPage() {
       targetConn.role === "destination"
         ? workspace.assets.find((a) => a.connectionId === targetConn.id)
         : targetConn.tables[0];
-    const tableRef = firstTable ? `${firstTable.schema}.${firstTable.name}` : "your_table";
-    const sqlTableRef = firstTable ? `${quote(firstTable.schema)}.${quote(firstTable.name)}` : "your_table";
+    const tableRef = firstTable
+      ? `${firstTable.schema || defaultSchemaForConnection(targetConn)}.${firstTable.name}`
+      : "your_table";
+    const sqlTableRef = firstTable
+      ? [firstTable.schema || defaultSchemaForConnection(targetConn), firstTable.name]
+          .filter(Boolean)
+          .map((part) => quoteIdent(targetConn.dialect, part))
+          .join(".")
+      : "your_table";
+    const sqlTemplate =
+      targetConn.dialect === "sqlserver"
+        ? `SELECT TOP (:limit) *\nFROM ${sqlTableRef};`
+        : `SELECT *\nFROM ${sqlTableRef}\nLIMIT :limit;`;
     const newTool: ToolDef = {
       id: `tool-${Date.now()}`,
       name: isRedis
@@ -255,7 +267,7 @@ export function ToolsPage() {
         ? `HGETALL promo:active:{{key}}`
         : isHttp
           ? `GET /items/{{id}}\nAccept: application/json`
-          : `SELECT *\nFROM ${sqlTableRef}\nLIMIT :limit;`,
+          : sqlTemplate,
       params: [
         isRedis
           ? { name: "key", type: "string", required: true, defaultValue: "SH-014", description: "键后缀" }

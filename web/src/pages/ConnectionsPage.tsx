@@ -17,6 +17,7 @@ import { Head, useDesk } from "@/components/workbench";
 import { SpecDrawer, StatusDot } from "@/components/studio-bits";
 import { toConnectionSpec } from "@/lib/spec";
 import { catalog, makeTool, quote } from "@/lib/query";
+import { defaultSchemaForConnection, quoteIdent } from "@/lib/connections";
 import { api } from "@/lib/api";
 import { useStudio } from "@/lib/store";
 import { cn } from "@/lib/utils";
@@ -54,12 +55,17 @@ export function ConnectionsPage() {
       dispatch({ type: "CREATE_TOOL_AND_OPEN", tool: makeTool(external) });
       return;
     }
-    const tblRef = tableName ? `${tableSchema || conn.schema || "public"}.${tableName}` : "your_table";
+    const schemaName = tableSchema || conn.schema || defaultSchemaForConnection(conn) || (conn.dialect === "postgres" ? "public" : conn.dialect === "sqlserver" ? "dbo" : "");
+    const tblRef = tableName ? `${schemaName ? schemaName + "." : ""}${tableName}` : "your_table";
     const sqlTblRef = tableName
-      ? `${quote(tableSchema || conn.schema || "public")}.${quote(tableName)}`
+      ? [schemaName, tableName].filter(Boolean).map((part) => quoteIdent(conn.dialect, part)).join(".")
       : "your_table";
     const isRedis = conn.kind === "redis";
     const isHttp = conn.kind === "http";
+    const sqlTemplate =
+      conn.dialect === "sqlserver"
+        ? `SELECT TOP (:limit) *\nFROM ${sqlTblRef};`
+        : `SELECT *\nFROM ${sqlTblRef}\nLIMIT :limit;`;
     dispatch({
       type: "CREATE_TOOL_AND_OPEN",
       tool: {
@@ -83,7 +89,7 @@ export function ConnectionsPage() {
           ? `HGETALL key:{{id}}`
           : isHttp
             ? `GET /resources/{{id}}\nAccept: application/json`
-            : `SELECT *\nFROM ${sqlTblRef}\nLIMIT :limit;`,
+            : sqlTemplate,
         params: [
           isRedis || isHttp
             ? { name: "id", type: "string", required: true, defaultValue: "1001", description: "标识 ID" }

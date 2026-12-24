@@ -2,23 +2,23 @@ package direct
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	_ "github.com/microsoft/go-mssqldb"
 
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
-	"github.com/redSun64/agent-data-studio/internal/runner"
 	"github.com/redSun64/agent-data-studio/internal/tools"
 )
 
@@ -42,15 +42,23 @@ func ResolveSecret(ref, dataDir, transient string) (string, error) {
 	}
 	if strings.HasPrefix(ref, "secret://") {
 		name := strings.TrimPrefix(ref, "secret://")
+		if name == "" || strings.ContainsAny(name, `/\\`) || name == "." || name == ".." {
+			return "", fmt.Errorf("密钥引用路径非法")
+		}
 		envName := "ADS_SECRET_" + regexp.MustCompile(`[^A-Za-z0-9]+`).ReplaceAllString(strings.ToUpper(name), "_")
 		if v := os.Getenv(envName); v != "" {
 			return v, nil
 		}
 		if dataDir != "" {
-			clean := filepath.Clean(filepath.Join(dataDir, "secrets", name))
-			if strings.HasPrefix(clean, filepath.Clean(filepath.Join(dataDir, "secrets"))) {
-				if b, err := os.ReadFile(clean); err == nil {
-					return strings.TrimRight(string(b), "\r\n"), nil
+			secretsDir := filepath.Clean(filepath.Join(dataDir, "secrets"))
+			clean := filepath.Clean(filepath.Join(secretsDir, name))
+			rel, err := filepath.Rel(secretsDir, clean)
+			if err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+				info, statErr := os.Lstat(clean)
+				if statErr == nil && info.Mode().IsRegular() {
+					if b, err := os.ReadFile(clean); err == nil {
+						return strings.TrimRight(string(b), "\r\n"), nil
+					}
 				}
 			}
 		}
@@ -59,82 +67,465 @@ func ResolveSecret(ref, dataDir, transient string) (string, error) {
 	return "", fmt.Errorf("不支持的凭据引用 %s（仅支持 env: 或 secret://）", ref)
 }
 
-func pgURL(c model.Connection, password string) string {
-	u := url.URL{Scheme: "postgres", Host: fmt.Sprintf("%s:%d", c.Host, c.Port), Path: "/" + c.Database}
-	u.User = url.UserPassword(c.Username, password)
-	q := u.Query()
-	ssl := c.SSLMode
-	if ssl == "" {
-		ssl = "prefer"
+func validateConnectionTarget(c model.Connection) error {
+	if strings.TrimSpace(c.Host) == "" || c.Port <= 0 || strings.TrimSpace(c.Username) == "" {
+		return fmt.Errorf("连接配置不完整：需要主机、端口与用户名")
 	}
-	if ssl == "verify-full" {
-		ssl = "verify-full"
+	family := connFamily(c)
+	if !model.IsSupportedFamily(family) {
+		return fmt.Errorf("不支持的外部数据源家族 %s", family)
 	}
-	q.Set("sslmode", ssl)
-	q.Set("connect_timeout", "5")
-	u.RawQuery = q.Encode()
-	return u.String()
+	if strings.TrimSpace(c.Database) == "" && family != model.FamilyMySQL {
+		return fmt.Errorf("连接配置不完整：需要数据库名")
+	}
+	return nil
 }
 
-func connectPG(ctx context.Context, c model.Connection, password string) (*pgx.Conn, error) {
-	if c.Host == "" || c.Port <= 0 || c.Database == "" || c.Username == "" {
-		return nil, fmt.Errorf("连接配置不完整：需要主机、端口、用户名与数据库")
+func openDB(ctx context.Context, c model.Connection, password string) (*sql.DB, string, error) {
+	if err := validateConnectionTarget(c); err != nil {
+		return nil, "", err
 	}
-	cfg, err := pgx.ParseConfig(pgURL(c, password))
+	family := connFamily(c)
+	if err := model.ValidateTLSMode(family, c.SSLMode); err != nil {
+		return nil, "", err
+	}
+	var driver, dsn string
+	var err error
+	switch family {
+	case model.FamilyPostgreSQL:
+		driver, dsn = "pgx", pgURL(c, password)
+	case model.FamilyMySQL:
+		driver = "mysql"
+		dsn, err = mysqlDSN(c, password)
+		if err != nil {
+			return nil, "", err
+		}
+	case model.FamilySQLServer:
+		driver = "sqlserver"
+		dsn, err = mssqlURL(c, password)
+		if err != nil {
+			return nil, "", err
+		}
+	default:
+		return nil, "", fmt.Errorf("不支持的外部数据源家族 %s", family)
+	}
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("连接参数无效: %w", err)
+		return nil, "", fmt.Errorf("打开 %s 连接失败: %w", family, err)
 	}
-	cfg.ConnectTimeout = 5 * time.Second
-	conn, err := pgx.ConnectConfig(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("连接 PostgreSQL 失败: %w", err)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	pingCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	if err := db.PingContext(pingCtx); err != nil {
+		db.Close()
+		return nil, "", fmt.Errorf("连接 %s 失败: %w", familyLabel(family), err)
 	}
-	return conn, nil
+	if family == model.FamilySQLServer {
+		if err := verifySQLServerReadOnly(pingCtx, db); err != nil {
+			db.Close()
+			return nil, "", err
+		}
+	}
+	return db, family, nil
 }
 
-func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+func familyLabel(family string) string {
+	switch family {
+	case model.FamilyPostgreSQL:
+		return "PostgreSQL"
+	case model.FamilyMySQL:
+		return "MySQL"
+	case model.FamilySQLServer:
+		return "SQL Server"
+	default:
+		return family
+	}
+}
 
-// ValidateConnection test a PostgreSQL connection without writing any state.
+// SQL Server has no session-level read-only transaction mode. Enforce a
+// read-only account permission check before allowing metadata/read queries.
+func verifySQLServerReadOnly(ctx context.Context, db *sql.DB) error {
+	const q = `SELECT CAST(CASE WHEN
+		IS_MEMBER('db_owner') = 1 OR IS_SRVROLEMEMBER('sysadmin') = 1
+		OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'INSERT') = 1
+		OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'UPDATE') = 1
+		OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'DELETE') = 1
+		OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER') = 1
+		OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL') = 1
+		THEN 1 ELSE 0 END AS INT)`
+	var writable sql.NullInt64
+	if err := db.QueryRowContext(ctx, q).Scan(&writable); err != nil {
+		return fmt.Errorf("无法验证 SQL Server 只读账号权限: %w", err)
+	}
+	if writable.Valid && writable.Int64 == 1 {
+		return fmt.Errorf("SQL Server 外部连接要求使用只读账号（检测到数据库写/管理权限）")
+	}
+	return nil
+}
+
+// TestConnection tests a supported external connection without writing state.
 func TestConnection(ctx context.Context, c model.Connection, transientPassword, dataDir string, introspect bool) ([]model.TableMeta, error) {
 	password, err := ResolveSecret(c.SecretRef, dataDir, transientPassword)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := connectPG(ctx, c, password)
+	db, _, err := openDB(ctx, c, password)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close(ctx)
+	defer db.Close()
 	var one int
-	if err := conn.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
 		return nil, fmt.Errorf("连接测试失败: %w", err)
 	}
 	if !introspect {
 		return []model.TableMeta{}, nil
 	}
-	return Introspect(ctx, conn, c.Schema)
+	return IntrospectDB(ctx, db, c)
 }
 
-func introspectConn(ctx context.Context, c model.Connection) (*pgx.Conn, error) {
-	password, err := ResolveSecret(c.SecretRef, "", "")
-	if err != nil {
-		return nil, err
-	}
-	conn, err := connectPG(ctx, c, password)
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func Introspect(ctx context.Context, conn *pgx.Conn, schema string) ([]model.TableMeta, error) {
-	if strings.TrimSpace(schema) == "" {
-		schema = "public"
+func queryRows(ctx context.Context, q queryer, sqlText string, args []any, maxRows int) (engine.QueryResult, error) {
+	rows, err := q.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return engine.QueryResult{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return engine.QueryResult{}, err
+	}
+	colTypes, _ := rows.ColumnTypes()
+	resultCols := make([]model.Column, len(cols))
+	for i, name := range cols {
+		typeName := "VARCHAR"
+		if colTypes != nil && i < len(colTypes) && colTypes[i] != nil {
+			if dt := colTypes[i].DatabaseTypeName(); dt != "" {
+				typeName = dt
+			}
+		}
+		resultCols[i] = model.Column{Name: name, Type: typeName, Nullable: true}
+	}
+	out := []model.Row{}
+	truncated := false
+	for rows.Next() {
+		if maxRows > 0 && len(out) >= maxRows {
+			truncated = true
+			break
+		}
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return engine.QueryResult{}, err
+		}
+		row := model.Row{}
+		for i, name := range cols {
+			row[name] = normalizeValue(vals[i])
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return engine.QueryResult{}, err
+	}
+	return engine.QueryResult{Columns: resultCols, Rows: out, RowCount: len(out), Truncated: truncated}, nil
+}
+
+func openReadOnlyTx(ctx context.Context, db *sql.DB, family string) (*sql.Tx, error) {
+	if family == model.FamilySQLServer {
+		// SQL Server has no read-only transaction mode; the account check in
+		// openDB plus the SQL guard protect this path.
+		return db.BeginTx(ctx, &sql.TxOptions{})
+	}
+	return db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+}
+
+func executeReadOnly(ctx context.Context, c model.Connection, password, sqlText string, args []any, maxRows int, timeout time.Duration) (engine.QueryResult, error) {
+	if maxRows <= 0 {
+		maxRows = 1000
+	}
+	start := time.Now()
+	db, family, err := openDB(ctx, c, password)
+	if err != nil {
+		return engine.QueryResult{}, err
+	}
+	defer db.Close()
+	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	_, _ = conn.Exec(ctx, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-	rows, err := conn.Query(ctx, `
+	tx, err := openReadOnlyTx(qctx, db, family)
+	if err != nil {
+		return engine.QueryResult{}, fmt.Errorf("开启只读事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	if family == model.FamilyPostgreSQL {
+		ms := timeout.Milliseconds()
+		if ms < 1000 {
+			ms = 1000
+		}
+		_, _ = tx.ExecContext(qctx, "SET LOCAL statement_timeout = '"+strconv.FormatInt(ms, 10)+"ms'")
+	}
+	res, err := queryRows(qctx, tx, sqlText, args, maxRows+1)
+	if err != nil {
+		if qctx.Err() != nil {
+			return engine.QueryResult{}, fmt.Errorf("查询超时或已取消，请简化查询")
+		}
+		return engine.QueryResult{}, err
+	}
+	if len(res.Rows) > maxRows {
+		res.Rows = res.Rows[:maxRows]
+		res.RowCount = len(res.Rows)
+		res.Truncated = true
+	}
+	res.DurationMs = time.Since(start).Milliseconds()
+	return res, nil
+}
+
+func lookupBinding(m map[string]any, name string) (any, bool) {
+	if v, ok := m[name]; ok {
+		return v, true
+	}
+	low := strings.ToLower(name)
+	for k, v := range m {
+		if strings.ToLower(k) == low {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+// QueryPreview executes a bounded read-only query on a direct connection.
+func QueryPreview(ctx context.Context, c model.Connection, password, sqlText string, bindings map[string]any, maxRows int) (engine.QueryResult, error) {
+	if err := engine.ValidateSQL(sqlText); err != nil {
+		return engine.QueryResult{}, err
+	}
+	family := connFamily(c)
+	compiled, _, args, err := compileNamed(sqlText, bindings, family)
+	if err != nil {
+		return engine.QueryResult{}, err
+	}
+	compiled = strings.TrimRight(strings.TrimSpace(compiled), ";")
+	if maxRows <= 0 || maxRows > 1000 {
+		maxRows = 1000
+	}
+	return executeReadOnly(ctx, c, password, compiled, args, maxRows, queryTimeout(c, 8*time.Second))
+}
+
+// DirectToolResult is the normalized output of a direct tool invocation.
+type DirectToolResult struct {
+	engine.QueryResult
+	RenderedSQL string         `json:"renderedSql"`
+	SQL         string         `json:"sql"`
+	Bindings    map[string]any `json:"bindings"`
+	Hits        int            `json:"hits"`
+	Total       int            `json:"total"`
+	LatencyMs   int64          `json:"latencyMs"`
+}
+
+// ExecuteToolbox executes a parameterized direct tool. The function name is
+// kept for API compatibility; execution uses Go native drivers inside a
+// read-only transaction (MySQL ? placeholders, PostgreSQL $n, SQL Server @pN),
+// matching the dialects supported by Toolbox while never spawning a subprocess
+// or writing secrets to temporary files.
+func ExecuteToolbox(ctx context.Context, c model.Connection, password, toolName, content string, params []model.ToolParam, input map[string]any, dataDir string) (DirectToolResult, error) {
+	start := time.Now()
+	rendered, err := tools.RenderSQL(content, params, input)
+	if err != nil {
+		return DirectToolResult{}, err
+	}
+	parsed, err := tools.ParseSQL(content, params)
+	if err != nil {
+		return DirectToolResult{}, err
+	}
+	defs := map[string]model.ToolParam{}
+	for _, p := range parsed.Defined {
+		defs[p.Name] = p
+	}
+	bindings := map[string]any{}
+	for k, v := range rendered.Bindings {
+		val := v
+		if p, ok := defs[k]; ok {
+			switch p.Type {
+			case "boolean":
+				if f, ok := v.(float64); ok {
+					val = f != 0
+				} else if i, ok := v.(int); ok {
+					val = i != 0
+				} else if n, ok := v.(json.Number); ok {
+					ii, _ := n.Int64()
+					val = ii != 0
+				} else if s, ok := v.(string); ok {
+					val = strings.EqualFold(s, "true") || s == "1"
+				}
+			case "number":
+				if f, ok := v.(float64); ok {
+					if f == math.Trunc(f) {
+						val = int64(f)
+					} else {
+						val = f
+					}
+				}
+			}
+		}
+		bindings[k] = val
+	}
+	family := connFamily(c)
+	sqlText, _, args, err := compileNamed(rendered.SQL, bindings, family)
+	if err != nil {
+		return DirectToolResult{}, err
+	}
+	sqlText = strings.TrimRight(strings.TrimSpace(sqlText), ";")
+	if err := engine.ValidateSQL(sqlText); err != nil {
+		return DirectToolResult{}, err
+	}
+	res, err := executeReadOnly(ctx, c, password, sqlText, args, 1000, queryTimeout(c, 15*time.Second))
+	if err != nil {
+		return DirectToolResult{}, err
+	}
+	return DirectToolResult{
+		QueryResult: res, RenderedSQL: rendered.RenderedSQL, SQL: rendered.SQL, Bindings: bindings,
+		Hits: rendered.Hits, Total: rendered.Total, LatencyMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func normalizeValue(v any) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case time.Time:
+		return x.UTC().Format("2006-01-02 15:04:05")
+	case []byte:
+		return string(x)
+	case bool, int64, int32, int16, int8, int, uint64, uint32, uint16, uint8, float64, float32, string:
+		return x
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func normalizePGType(t string) string {
+	u := strings.ToLower(t)
+	switch {
+	case strings.Contains(u, "int"), strings.Contains(u, "serial"):
+		return "BIGINT"
+	case strings.Contains(u, "numeric"), strings.Contains(u, "decimal"), strings.Contains(u, "float"), strings.Contains(u, "double"), strings.Contains(u, "real"):
+		return "DOUBLE"
+	case u == "bool":
+		return "BOOLEAN"
+	case u == "date":
+		return "DATE"
+	case strings.Contains(u, "timestamp"):
+		return "TIMESTAMP"
+	default:
+		return "VARCHAR"
+	}
+}
+
+func normalizeMySQLType(t string) string {
+	u := strings.ToLower(strings.TrimSpace(t))
+	switch {
+	case strings.Contains(u, "int"), u == "year":
+		return "BIGINT"
+	case strings.Contains(u, "decimal"), strings.Contains(u, "numeric"), strings.Contains(u, "float"), strings.Contains(u, "double"), strings.Contains(u, "real"):
+		return "DOUBLE"
+	case u == "date":
+		return "DATE"
+	case strings.Contains(u, "timestamp"), strings.Contains(u, "datetime"):
+		return "TIMESTAMP"
+	case u == "bool" || u == "boolean":
+		return "BOOLEAN"
+	default:
+		return "VARCHAR"
+	}
+}
+
+func normalizeMSSQLType(t string) string {
+	u := strings.ToLower(strings.TrimSpace(t))
+	switch {
+	case strings.Contains(u, "int"):
+		return "BIGINT"
+	case strings.Contains(u, "decimal"), strings.Contains(u, "numeric"), strings.Contains(u, "money"), strings.Contains(u, "float"), strings.Contains(u, "real"):
+		return "DOUBLE"
+	case u == "bit":
+		return "BOOLEAN"
+	case u == "date":
+		return "DATE"
+	case strings.Contains(u, "datetime"), u == "smalldatetime", u == "time":
+		return "TIMESTAMP"
+	default:
+		return "VARCHAR"
+	}
+}
+
+// IntrospectDB reads schema/table/column/PK metadata using the read-only path.
+func IntrospectDB(ctx context.Context, db *sql.DB, c model.Connection) ([]model.TableMeta, error) {
+	family := connFamily(c)
+	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var q queryer = db
+	if family != model.FamilySQLServer {
+		tx, err := openReadOnlyTx(qctx, db, family)
+		if err != nil {
+			return nil, fmt.Errorf("开启只读事务失败: %w", err)
+		}
+		defer tx.Rollback()
+		q = tx
+	}
+	switch family {
+	case model.FamilyPostgreSQL:
+		return introspectPostgres(qctx, q, c)
+	case model.FamilyMySQL:
+		return introspectMySQL(qctx, q, c)
+	case model.FamilySQLServer:
+		return introspectMSSQL(qctx, q, c)
+	default:
+		return nil, fmt.Errorf("不支持的外部数据源家族 %s", family)
+	}
+}
+
+func schemaFilter(c model.Connection) string {
+	if strings.TrimSpace(c.Schema) != "" {
+		return strings.TrimSpace(c.Schema)
+	}
+	if connFamily(c) == model.FamilyMySQL {
+		return strings.TrimSpace(c.Database)
+	}
+	if connFamily(c) == model.FamilySQLServer {
+		return "dbo"
+	}
+	return "public"
+}
+
+func tableKey(schema, table string) string { return schema + "\x00" + table }
+
+func appendTableSample(ctx context.Context, q queryer, family string, tm *model.TableMeta) {
+	sampleCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ref := quoteIdentFor(family, tm.Schema) + "." + quoteIdentFor(family, tm.Name)
+	sqlText := "SELECT * FROM " + ref + " LIMIT 20"
+	if family == model.FamilySQLServer {
+		sqlText = "SELECT TOP 20 * FROM " + ref
+	}
+	res, err := queryRows(sampleCtx, q, sqlText, nil, 20)
+	if err == nil {
+		tm.SampleRows = res.Rows
+	}
+	if tm.Columns == nil {
+		tm.Columns = []model.Column{}
+	}
+	if tm.SampleRows == nil {
+		tm.SampleRows = []model.Row{}
+	}
+}
+
+func introspectPostgres(ctx context.Context, q queryer, c model.Connection) ([]model.TableMeta, error) {
+	schema := schemaFilter(c)
+	rows, err := q.QueryContext(ctx, `
 		SELECT c.table_schema, c.table_name, c.column_name,
 		       COALESCE(c.udt_name, c.data_type, 'text'),
 		       (c.is_nullable = 'YES'),
@@ -164,7 +555,7 @@ func Introspect(ctx context.Context, conn *pgx.Conn, schema string) ([]model.Tab
 		if err := rows.Scan(&sch, &tbl, &col, &typ, &nullable, &pk); err != nil {
 			return nil, err
 		}
-		key := sch + "." + tbl
+		key := tableKey(sch, tbl)
 		tm := byTable[key]
 		if tm == nil {
 			tm = &model.TableMeta{Name: tbl, Schema: sch, Columns: []model.Column{}, SampleRows: []model.Row{}}
@@ -179,565 +570,114 @@ func Introspect(ctx context.Context, conn *pgx.Conn, schema string) ([]model.Tab
 	out := make([]model.TableMeta, 0, len(order))
 	for _, key := range order {
 		tm := byTable[key]
-		// Read-only sample for browser preview; failure is non-fatal.
-		sampleCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		srows, err := conn.Query(sampleCtx, `SELECT * FROM `+quoteIdent(tm.Schema)+`.`+quoteIdent(tm.Name)+` LIMIT 20`)
-		if err == nil {
-			cols := srows.FieldDescriptions()
-			for srows.Next() {
-				vals, err := srows.Values()
-				if err != nil {
-					break
-				}
-				row := model.Row{}
-				for i, fd := range cols {
-					if i < len(vals) {
-						row[fd.Name] = normalizeValue(vals[i])
-					}
-				}
-				tm.SampleRows = append(tm.SampleRows, row)
-			}
-			srows.Close()
-		}
-		cancel()
+		appendTableSample(ctx, q, model.FamilyPostgreSQL, tm)
 		out = append(out, *tm)
 	}
 	return out, nil
 }
 
-func normalizePGType(t string) string {
-	u := strings.ToLower(t)
-	switch {
-	case strings.Contains(u, "int"), strings.Contains(u, "serial"):
-		return "BIGINT"
-	case strings.Contains(u, "numeric"), strings.Contains(u, "decimal"), strings.Contains(u, "float"), strings.Contains(u, "double"), strings.Contains(u, "real"):
-		return "DOUBLE"
-	case u == "bool":
-		return "BOOLEAN"
-	case u == "date":
-		return "DATE"
-	case strings.Contains(u, "timestamp"):
-		return "TIMESTAMP"
-	default:
-		return "VARCHAR"
-	}
-}
-
-func normalizeValue(v any) any {
-	switch x := v.(type) {
-	case nil:
-		return nil
-	case time.Time:
-		return x.UTC().Format("2006-01-02 15:04:05")
-	case []byte:
-		return string(x)
-	case bool, int64, int32, int16, int8, int, float64, float32, string:
-		return x
-	default:
-		return fmt.Sprint(x)
-	}
-}
-
-// CompilePostgresNamed converts :name bindings to $n positional placeholders.
-// User values are never inserted into SQL text.
-func CompilePostgresNamed(sqlText string, bindings map[string]any) (string, []string, []any, error) {
-	var out strings.Builder
-	var names []string
-	var args []any
-	index := map[string]int{}
-	lowerIndex := map[string]int{}
-	i := 0
-	last := 0
-	for i < len(sqlText) {
-		c := sqlText[i]
-		switch {
-		case c == '-' && i+1 < len(sqlText) && sqlText[i+1] == '-':
-			i += 2
-			for i < len(sqlText) && sqlText[i] != '\n' {
-				i++
-			}
-		case c == '/' && i+1 < len(sqlText) && sqlText[i+1] == '*':
-			i += 2
-			for i+1 < len(sqlText) && !(sqlText[i] == '*' && sqlText[i+1] == '/') {
-				i++
-			}
-			if i+1 < len(sqlText) {
-				i += 2
-			} else {
-				i = len(sqlText)
-			}
-		case c == '\'':
-			i++
-			for i < len(sqlText) {
-				if sqlText[i] == '\'' {
-					if i+1 < len(sqlText) && sqlText[i+1] == '\'' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-		case c == '"' || c == '`':
-			q := c
-			i++
-			for i < len(sqlText) {
-				if sqlText[i] == q {
-					if i+1 < len(sqlText) && sqlText[i+1] == q {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
-		case c == ':' && i+1 < len(sqlText) && sqlText[i+1] == ':':
-			i += 2
-		case c == ':' && i+1 < len(sqlText) && (sqlText[i+1] == '_' || (sqlText[i+1] >= 'a' && sqlText[i+1] <= 'z') || (sqlText[i+1] >= 'A' && sqlText[i+1] <= 'Z')):
-			j := i + 1
-			for j < len(sqlText) {
-				ch := sqlText[j]
-				if ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
-					j++
-					continue
-				}
-				break
-			}
-			name := sqlText[i+1 : j]
-			n, ok := index[name]
-			if !ok {
-				if v, found := lookupBinding(bindings, name); found {
-					n = len(names) + 1
-					index[name] = n
-					lowerIndex[strings.ToLower(name)] = n
-					names = append(names, name)
-					args = append(args, v)
-				} else if nv, found := lowerIndex[strings.ToLower(name)]; found {
-					n = nv
-				} else {
-					return "", nil, nil, fmt.Errorf("缺少绑定参数 %s", name)
-				}
-			}
-			out.WriteString(sqlText[last:i])
-			out.WriteString("$" + strconv.Itoa(n))
-			last = j
-			i = j
-			continue
-		default:
-			i++
-		}
-	}
-	out.WriteString(sqlText[last:])
-	return out.String(), names, args, nil
-}
-
-func lookupBinding(m map[string]any, name string) (any, bool) {
-	if v, ok := m[name]; ok {
-		return v, true
-	}
-	low := strings.ToLower(name)
-	for k, v := range m {
-		if strings.ToLower(k) == low {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
-// QueryPreview executes a bounded read-only query on a direct connection.
-func QueryPreview(ctx context.Context, c model.Connection, password, sqlText string, bindings map[string]any, maxRows int) (engine.QueryResult, error) {
-	start := time.Now()
-	if err := engine.ValidateSQL(sqlText); err != nil {
-		return engine.QueryResult{}, err
-	}
-	compiled, _, args, err := CompilePostgresNamed(sqlText, bindings)
+func introspectMySQL(ctx context.Context, q queryer, c model.Connection) ([]model.TableMeta, error) {
+	schema := schemaFilter(c)
+	rows, err := q.QueryContext(ctx, `
+		SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE,
+		       (c.IS_NULLABLE = 'YES'), (c.COLUMN_KEY = 'PRI'),
+		       COALESCE(t.TABLE_ROWS, 0), COALESCE(t.DATA_LENGTH + t.INDEX_LENGTH, 0),
+		       COALESCE(t.TABLE_COMMENT, '')
+		FROM information_schema.COLUMNS c
+		JOIN information_schema.TABLES t
+		  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+		WHERE t.TABLE_TYPE IN ('BASE TABLE','VIEW')
+		  AND c.TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys','oceanbase')
+		  AND (? = '' OR c.TABLE_SCHEMA = ?)
+		ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION`, schema, schema)
 	if err != nil {
-		return engine.QueryResult{}, err
-	}
-	if maxRows <= 0 || maxRows > 1000 {
-		maxRows = 1000
-	}
-	conn, err := connectPG(ctx, c, password)
-	if err != nil {
-		return engine.QueryResult{}, err
-	}
-	defer conn.Close(ctx)
-	qctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	tx, err := conn.BeginTx(qctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return engine.QueryResult{}, err
-	}
-	defer tx.Rollback(qctx)
-	_, _ = tx.Exec(qctx, "SET LOCAL statement_timeout = '8000ms'")
-	wrapped := `SELECT * FROM (` + strings.TrimRight(strings.TrimSpace(compiled), ";") + `) AS ads_result LIMIT ` + strconv.Itoa(maxRows+1)
-	rows, err := tx.Query(qctx, wrapped, args...)
-	if err != nil {
-		if qctx.Err() != nil {
-			return engine.QueryResult{}, fmt.Errorf("查询超时或已取消，请简化查询")
-		}
-		return engine.QueryResult{}, err
+		return nil, err
 	}
 	defer rows.Close()
-	fds := rows.FieldDescriptions()
-	cols := make([]model.Column, len(fds))
-	for i, fd := range fds {
-		typeName := strconv.FormatUint(uint64(fd.DataTypeOID), 10)
-		if typ, ok := tx.Conn().TypeMap().TypeForOID(fd.DataTypeOID); ok {
-			typeName = typ.Name
-		}
-		cols[i] = model.Column{Name: fd.Name, Type: typeName, Nullable: true}
-	}
-	out := []model.Row{}
+	byTable := map[string]*model.TableMeta{}
+	order := []string{}
 	for rows.Next() {
-		vals, err := rows.Values()
-		if err != nil {
-			return engine.QueryResult{}, err
+		var sch, tbl, col, typ, comment string
+		var nullable, pk bool
+		var rowCount, sizeBytes int64
+		if err := rows.Scan(&sch, &tbl, &col, &typ, &nullable, &pk, &rowCount, &sizeBytes, &comment); err != nil {
+			return nil, err
 		}
-		row := model.Row{}
-		for i, fd := range fds {
-			if i < len(vals) {
-				row[fd.Name] = normalizeValue(vals[i])
+		key := tableKey(sch, tbl)
+		tm := byTable[key]
+		if tm == nil {
+			tm = &model.TableMeta{
+				Name: tbl, Schema: sch, Columns: []model.Column{}, SampleRows: []model.Row{},
+				RowCountEstimate: rowCount, SizeMb: float64(sizeBytes) / (1024 * 1024), Comment: comment,
 			}
+			byTable[key] = tm
+			order = append(order, key)
 		}
-		out = append(out, row)
+		tm.Columns = append(tm.Columns, model.Column{Name: col, Type: normalizeMySQLType(typ), Nullable: nullable, PrimaryKey: pk})
 	}
 	if err := rows.Err(); err != nil {
-		return engine.QueryResult{}, err
+		return nil, err
 	}
-	truncated := false
-	if len(out) > maxRows {
-		out = out[:maxRows]
-		truncated = true
+	out := make([]model.TableMeta, 0, len(order))
+	for _, key := range order {
+		tm := byTable[key]
+		appendTableSample(ctx, q, model.FamilyMySQL, tm)
+		out = append(out, *tm)
 	}
-	return engine.QueryResult{Columns: cols, Rows: out, RowCount: len(out), Truncated: truncated, DurationMs: time.Since(start).Milliseconds()}, nil
+	return out, nil
 }
 
-// DirectToolResult is the normalized output of a Toolbox tool invocation.
-type DirectToolResult struct {
-	engine.QueryResult
-	RenderedSQL string         `json:"renderedSql"`
-	SQL         string         `json:"sql"`
-	Bindings    map[string]any `json:"bindings"`
-	Hits        int            `json:"hits"`
-	Total       int            `json:"total"`
-	LatencyMs   int64          `json:"latencyMs"`
-}
-
-// ExecuteToolbox runs a parameterized direct tool through MCP Toolbox. The
-// generated config is ephemeral and only contains a credential reference in env.
-func ExecuteToolbox(ctx context.Context, c model.Connection, password, toolName, content string, params []model.ToolParam, input map[string]any, dataDir string) (DirectToolResult, error) {
-	start := time.Now()
-	rendered, err := tools.RenderSQL(content, params, input)
+func introspectMSSQL(ctx context.Context, q queryer, c model.Connection) ([]model.TableMeta, error) {
+	schema := schemaFilter(c)
+	rows, err := q.QueryContext(ctx, `
+		SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE,
+		       CASE WHEN c.IS_NULLABLE = 'YES' THEN 1 ELSE 0 END,
+		       CASE WHEN EXISTS (
+		         SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
+		         JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+		           ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA
+		         WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
+		           AND tc.TABLE_SCHEMA = c.TABLE_SCHEMA AND tc.TABLE_NAME = c.TABLE_NAME
+		           AND kcu.COLUMN_NAME = c.COLUMN_NAME
+		       ) THEN 1 ELSE 0 END
+		FROM INFORMATION_SCHEMA.COLUMNS c
+		JOIN INFORMATION_SCHEMA.TABLES t
+		  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+		WHERE t.TABLE_TYPE IN ('BASE TABLE','VIEW')
+		  AND c.TABLE_SCHEMA NOT IN ('sys','INFORMATION_SCHEMA')
+		  AND (@p1 = '' OR c.TABLE_SCHEMA = @p1)
+		ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION`, schema)
 	if err != nil {
-		return DirectToolResult{}, err
+		return nil, err
 	}
-	// Adjust resolved bindings to original parameter types.
-	parsed, err := tools.ParseSQL(content, params)
-	if err != nil {
-		return DirectToolResult{}, err
-	}
-	defs := map[string]model.ToolParam{}
-	for _, p := range parsed.Defined {
-		defs[p.Name] = p
-	}
-	bindings := map[string]any{}
-	for k, v := range rendered.Bindings {
-		val := v
-		if p, ok := defs[k]; ok {
-			switch p.Type {
-			case "boolean":
-				if f, ok := v.(float64); ok {
-					val = f != 0
-				} else if i, ok := v.(int); ok {
-					val = i != 0
-				} else if n, ok := v.(json.Number); ok {
-					ii, _ := n.Int64()
-					val = ii != 0
-				} else if s, ok := v.(string); ok {
-					val = strings.EqualFold(s, "true") || s == "1"
-				}
-			case "number":
-				if f, ok := v.(float64); ok {
-					val = f
-				}
-			}
+	defer rows.Close()
+	byTable := map[string]*model.TableMeta{}
+	order := []string{}
+	for rows.Next() {
+		var sch, tbl, col, typ string
+		var nullable, pk int
+		if err := rows.Scan(&sch, &tbl, &col, &typ, &nullable, &pk); err != nil {
+			return nil, err
 		}
-		bindings[k] = val
-	}
-	sqlText, ordered, args, err := CompilePostgresNamed(rendered.SQL, bindings)
-	if err != nil {
-		return DirectToolResult{}, err
-	}
-	sqlText = strings.TrimRight(strings.TrimSpace(sqlText), ";")
-	if err := engine.ValidateSQL(sqlText); err != nil {
-		return DirectToolResult{}, err
-	}
-	_ = args
-	// Build Toolbox parameters in SQL placeholder order. Every active bind is
-	// referenced by at least one $n; optional unused params are omitted.
-	paramDefs := make([]model.ToolParam, 0, len(ordered))
-	invokeArgs := map[string]any{}
-	paramNames := make([]string, 0, len(ordered))
-	for _, name := range ordered {
-		p := defs[name]
-		if p.Name == "" {
-			p = model.ToolParam{Name: name, Type: "string"}
+		key := tableKey(sch, tbl)
+		tm := byTable[key]
+		if tm == nil {
+			tm = &model.TableMeta{Name: tbl, Schema: sch, Columns: []model.Column{}, SampleRows: []model.Row{}}
+			byTable[key] = tm
+			order = append(order, key)
 		}
-		if p.Type == "number" {
-			if f, ok := bindings[name].(float64); ok && f == math.Trunc(f) {
-				p.Type = "integer"
-				bindings[name] = int64(f)
-			} else {
-				p.Type = "float"
-			}
-		}
-		paramDefs = append(paramDefs, p)
-		paramNames = append(paramNames, name)
-		invokeArgs[name] = bindings[name]
+		tm.Columns = append(tm.Columns, model.Column{Name: col, Type: normalizeMSSQLType(typ), Nullable: nullable != 0, PrimaryKey: pk != 0})
 	}
-	_ = paramNames
-	configYAML := buildToolboxConfig(c, toolName, content, sqlText, paramDefs, ordered)
-	dir, err := os.MkdirTemp("", "ads-toolbox-*")
-	if err != nil {
-		return DirectToolResult{}, err
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	defer os.RemoveAll(dir)
-	cfgPath := filepath.Join(dir, "tools.yaml")
-	if err := os.WriteFile(cfgPath, []byte(configYAML), 0o600); err != nil {
-		return DirectToolResult{}, err
+	out := make([]model.TableMeta, 0, len(order))
+	for _, key := range order {
+		tm := byTable[key]
+		appendTableSample(ctx, q, model.FamilySQLServer, tm)
+		out = append(out, *tm)
 	}
-	bin := os.Getenv("ADS_TOOLBOX_BIN")
-	if bin == "" {
-		bin = "toolbox"
-	}
-	argsJSON, _ := json.Marshal(invokeArgs)
-	env := runner.SafeEnv(map[string]string{"ADS_TB_PASSWORD": password})
-	res := runner.Run(ctx, 15*time.Second, dir, env, bin, "--config", cfgPath, "invoke", toolName, string(argsJSON))
-	if res.ExitCode != 0 {
-		msg := strings.TrimSpace(res.Stderr + "\n" + res.Stdout)
-		msg = runner.Redact(msg, []string{password})
-		if res.Err != nil && res.ExitCode < 0 {
-			return DirectToolResult{}, fmt.Errorf("Toolbox 执行失败: %v %s", res.Err, msg)
-		}
-		return DirectToolResult{}, fmt.Errorf("Toolbox 返回退出码 %d: %s", res.ExitCode, msg)
-	}
-	rows, columns, err := parseToolboxRows(res.Stdout)
-	if err != nil {
-		return DirectToolResult{}, fmt.Errorf("解析 Toolbox 输出失败: %w", err)
-	}
-	return DirectToolResult{
-		QueryResult: engine.QueryResult{Columns: columns, Rows: rows, RowCount: len(rows), DurationMs: time.Since(start).Milliseconds()},
-		RenderedSQL: rendered.RenderedSQL, SQL: rendered.SQL, Bindings: bindings,
-		Hits: rendered.Hits, Total: rendered.Total, LatencyMs: time.Since(start).Milliseconds(),
-	}, nil
-}
-
-func yamlStr(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-func buildToolboxConfig(c model.Connection, toolName, originalSQL, sqlText string, defs []model.ToolParam, ordered []string) string {
-	var b strings.Builder
-	b.WriteString("kind: source\nname: ads_direct\n")
-	if c.Kind == "postgres" {
-		b.WriteString("type: postgres\n")
-	} else {
-		b.WriteString("type: postgres\n")
-	}
-	b.WriteString("host: " + yamlStr(c.Host) + "\n")
-	b.WriteString("port: " + strconv.Itoa(c.Port) + "\n")
-	b.WriteString("database: " + yamlStr(c.Database) + "\n")
-	b.WriteString("user: " + yamlStr(c.Username) + "\n")
-	b.WriteString("password: ${ADS_TB_PASSWORD}\n")
-	b.WriteString("---\n")
-	b.WriteString("kind: tool\nname: " + yamlStr(toolName) + "\n")
-	b.WriteString("type: postgres-sql\nsource: ads_direct\n")
-	b.WriteString("description: " + yamlStr("Agent Data Studio read-only tool") + "\n")
-	b.WriteString("parameters:\n")
-	for _, d := range defs {
-		pt := "string"
-		if d.Type == "integer" {
-			pt = "integer"
-		} else if d.Type == "number" || d.Type == "float" {
-			pt = "float"
-		} else if d.Type == "boolean" {
-			pt = "boolean"
-		}
-		b.WriteString("  - name: " + yamlStr(d.Name) + "\n")
-		b.WriteString("    type: " + pt + "\n")
-		b.WriteString("    description: " + yamlStr(d.Description) + "\n")
-	}
-	// Toolbox declares parameters positionally for PostgreSQL ($1..$n). Our
-	// compiled SQL uses $n in first-occurrence order and ordered matches it.
-	b.WriteString("statement: " + yamlStr(sqlText) + "\n")
-	b.WriteString("---\n")
-	b.WriteString("kind: toolset\nname: ads\n")
-	b.WriteString("tools:\n  - " + yamlStr(toolName) + "\n")
-	_ = originalSQL
-	return b.String()
-}
-
-// parseToolboxRows parses the JSON array printed by `toolbox invoke`, keeping
-// deterministic column order from the first row object.
-func parseToolboxRows(stdout string) ([]model.Row, []model.Column, error) {
-	trimmed := strings.TrimSpace(stdout)
-	var raw json.RawMessage
-	found := false
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] != '[' && trimmed[i] != '{' {
-			continue
-		}
-		dec := json.NewDecoder(strings.NewReader(trimmed[i:]))
-		dec.UseNumber()
-		if err := dec.Decode(&raw); err == nil {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, nil, fmt.Errorf("输出中没有可解析的 JSON 数据")
-	}
-	text := strings.TrimSpace(string(raw))
-	var rows []map[string]any
-	if strings.HasPrefix(text, "{") {
-		var obj map[string]any
-		d := json.NewDecoder(strings.NewReader(text))
-		d.UseNumber()
-		if err := d.Decode(&obj); err != nil {
-			return nil, nil, err
-		}
-		if list, ok := obj["rows"].([]any); ok {
-			for _, item := range list {
-				if m, ok := item.(map[string]any); ok {
-					rows = append(rows, normalizeJSONMap(m))
-				}
-			}
-		} else if list, ok := obj["data"].([]any); ok {
-			for _, item := range list {
-				if m, ok := item.(map[string]any); ok {
-					rows = append(rows, normalizeJSONMap(m))
-				}
-			}
-		} else {
-			rows = []map[string]any{normalizeJSONMap(obj)}
-		}
-	} else {
-		d := json.NewDecoder(strings.NewReader(text))
-		d.UseNumber()
-		if err := d.Decode(&rows); err != nil {
-			return nil, nil, err
-		}
-		for i := range rows {
-			rows[i] = normalizeJSONMap(rows[i])
-		}
-	}
-	// Determine column order from the first row keys; for deterministic output
-	// across map iteration, prefer sorted columns if no order info exists.
-	colSet := map[string]string{}
-	for _, r := range rows {
-		for k, v := range r {
-			if _, ok := colSet[k]; !ok {
-				colSet[k] = jsonTypeName(v)
-			}
-		}
-	}
-	keys := make([]string, 0, len(colSet))
-	if len(rows) > 0 {
-		// Try to preserve original JSON key order of first row.
-		keys = orderedKeys(raw)
-	}
-	if len(keys) == 0 {
-		for k := range colSet {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-	}
-	cols := make([]model.Column, 0, len(keys))
-	for _, k := range keys {
-		cols = append(cols, model.Column{Name: k, Type: colSet[k], Nullable: true})
-	}
-	out := make([]model.Row, len(rows))
-	for i, r := range rows {
-		out[i] = model.Row(r)
-	}
-	return out, cols, nil
-}
-
-func normalizeJSONMap(m map[string]any) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		switch n := v.(type) {
-		case json.Number:
-			if i, err := n.Int64(); err == nil {
-				out[k] = i
-			} else if f, err := n.Float64(); err == nil {
-				out[k] = f
-			} else {
-				out[k] = n.String()
-			}
-		case map[string]any:
-			out[k] = normalizeJSONMap(n)
-		default:
-			out[k] = v
-		}
-	}
-	return out
-}
-
-func jsonTypeName(v any) string {
-	switch v.(type) {
-	case int64, int:
-		return "BIGINT"
-	case float64:
-		return "DOUBLE"
-	case bool:
-		return "BOOLEAN"
-	case nil:
-		return "NULL"
-	default:
-		return "VARCHAR"
-	}
-}
-
-func orderedKeys(raw json.RawMessage) []string {
-	text := strings.TrimSpace(string(raw))
-	if strings.HasPrefix(text, "[") {
-		var arr []json.RawMessage
-		if json.Unmarshal([]byte(text), &arr) == nil && len(arr) > 0 {
-			return objectKeys(arr[0])
-		}
-	}
-	if strings.HasPrefix(text, "{") {
-		return objectKeys(raw)
-	}
-	return nil
-}
-
-func objectKeys(raw json.RawMessage) []string {
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
-		return nil
-	}
-	keys := []string{}
-	for dec.More() {
-		kt, err := dec.Token()
-		if err != nil {
-			break
-		}
-		if key, ok := kt.(string); ok {
-			keys = append(keys, key)
-		}
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
-			break
-		}
-	}
-	return keys
+	return out, nil
 }
 
 // QuerySaved runs a read-only ad-hoc query using the stored connection ref.

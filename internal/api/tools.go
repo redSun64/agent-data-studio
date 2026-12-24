@@ -112,11 +112,14 @@ func (s *Server) validateTool(ctx context.Context, wsID string, t model.Tool) er
 		if conn.Purpose != "direct" || !conn.AllowDirectQuery || conn.AllowSync {
 			return fmt.Errorf("连接 %s 不是分析直连用途（同步连接禁止创建直连工具）", conn.Name)
 		}
-		if conn.Kind != "postgres" {
-			return fmt.Errorf("当前直连工具仅支持 PostgreSQL 外部连接")
+		if !model.IsSupportedKind(conn.Kind) {
+			return fmt.Errorf("当前直连工具仅支持 PostgreSQL/Kingbase、MySQL/OceanBase 与 SQL Server 外部连接")
 		}
-		if t.Dialect == "" || t.Dialect == "duckdb" {
-			t.Dialect = conn.Dialect
+		t.Dialect = conn.Dialect
+		if t.Dialect == "" {
+			if spec, ok := model.LookupKind(conn.Kind); ok {
+				t.Dialect = spec.Dialect
+			}
 		}
 	} else {
 		if t.ConnectionID != model.LocalConnectionID {

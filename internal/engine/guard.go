@@ -117,6 +117,14 @@ var forbiddenWords = map[string]struct{}{
 	"postgres_attach": {}, "mysql_scan": {}, "iceberg_scan": {}, "delta_scan": {}, "st_read": {}, "http_get": {},
 	"httpfs": {}, "getenv": {}, "query": {}, "query_table": {}, "current_setting": {}, "system": {},
 	"shell": {}, "write_file": {}, "read_file": {}, "sniff_csv": {}, "parquet_file_metadata": {},
+	// Cross-dialect filesystem / OS / dangerous procedural escapes.
+	"outfile": {}, "dumpfile": {}, "load_file": {}, "sleep": {}, "benchmark": {},
+	"get_lock": {}, "release_lock": {}, "openrowset": {}, "openquery": {}, "opendatasource": {},
+	"openxml": {}, "waitfor": {}, "xp_cmdshell": {}, "sp_executesql": {}, "exec": {},
+	"bulk": {}, "pg_read_file": {}, "pg_read_binary_file": {}, "pg_ls_dir": {}, "pg_stat_file": {},
+	"lo_import": {}, "lo_export": {}, "lo_get": {}, "lo_put": {}, "lo_unlink": {}, "dblink": {},
+	"begin": {}, "start": {}, "commit": {}, "rollback": {}, "savepoint": {}, "lock": {}, "unlock": {},
+	"rename": {}, "show": {}, "handler": {}, "load_file_local": {},
 }
 
 // ValidateSQL is the read-only guard applied before every user SQL statement.
@@ -127,6 +135,11 @@ func ValidateSQL(sql string) error {
 	}
 	if strings.HasSuffix(trimmed, ";") {
 		trimmed = strings.TrimSpace(trimmed[:len(trimmed)-1])
+	}
+	// MySQL executable comments can hide statements/functions from simple
+	// tokenizers while still running on the server; reject them outright.
+	if hasExecutableComment(trimmed) {
+		return fmt.Errorf("只读查询禁止使用版本注释或可执行注释")
 	}
 	toks := tokenizeSQL(trimmed)
 	if len(toks) == 0 {
@@ -148,7 +161,7 @@ func ValidateSQL(sql string) error {
 			if _, bad := forbiddenWords[w]; bad {
 				return fmt.Errorf("只读查询禁止使用 %s", strings.ToUpper(t.text))
 			}
-			if strings.HasPrefix(w, "pragma_") || strings.HasPrefix(w, "read_") || strings.HasSuffix(w, "_scan") || strings.HasSuffix(w, "_attach") {
+			if strings.HasPrefix(w, "pragma_") || strings.HasPrefix(w, "read_") || strings.HasSuffix(w, "_scan") || strings.HasSuffix(w, "_attach") || strings.HasSuffix(w, "_file") {
 				return fmt.Errorf("只读查询禁止访问外部文件或系统函数 %s", t.text)
 			}
 		}
@@ -291,4 +304,9 @@ func DetectInputs(sql string, assets []model.Asset) []string {
 		}
 	}
 	return out
+}
+
+// MySQL and MariaDB both support executable block comments.
+func hasExecutableComment(s string) bool {
+	return strings.Contains(s, "/*!") || strings.Contains(strings.ToUpper(s), "/*M!")
 }

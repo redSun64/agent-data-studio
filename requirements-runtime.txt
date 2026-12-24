@@ -3,3 +3,5 @@ dbt-duckdb==1.12.0
 dlt[parquet,s3]==1.34.0
 sqlalchemy==2.0.44
 psycopg2-binary==2.9.11
+PyMySQL==1.1.2
+pymssql==2.4.8

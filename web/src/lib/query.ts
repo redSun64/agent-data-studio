@@ -42,9 +42,6 @@ export async function query(
   bindings: Record<string, string | number> = {},
 ): Promise<Result> {
   if (isProduction()) {
-    if (connectionId && connectionId !== "local-duckdb") {
-      throw Error("外部连接分析直连将在二期开放，当前仅支持内置 DuckDB");
-    }
     const r = await api.query(w.id, sql, bindings, connectionId);
     return {
       columns: r.columns.map((c) => ({ ...c, nullable: c.nullable ?? true })),

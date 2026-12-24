@@ -13,7 +13,7 @@ import (
 )
 
 func validSQLIdent(s string) bool {
-	if s == "" || len(s) > 63 {
+	if s == "" || len(s) > 128 {
 		return false
 	}
 	for i, r := range s {
@@ -28,17 +28,34 @@ func validSQLIdent(s string) bool {
 	return true
 }
 
-func validateSyncJob(j model.SyncJob) error {
+func applySyncSchemaDefault(j *model.SyncJob, conn model.Connection) {
+	family := model.FamilyOfConnection(conn)
+	def := model.DefaultSchemaFor(conn)
+	s := strings.TrimSpace(j.SourceSchema)
+	if family == model.FamilyMySQL && (s == "" || strings.EqualFold(s, "public")) {
+		if def != "" {
+			s = def
+		} else if strings.TrimSpace(conn.Schema) != "" {
+			s = strings.TrimSpace(conn.Schema)
+		}
+	}
+	if s == "" {
+		s = def
+	}
+	j.SourceSchema = s
+}
+
+func validateSyncJob(j model.SyncJob, conn model.Connection) error {
 	if strings.TrimSpace(j.Name) == "" || len(j.Name) > 96 {
 		return errors.New("请填写同步任务名称（不超过 96 个字符）")
 	}
 	if !validSQLIdent(j.SourceTable) {
 		return errors.New("源表名必须是合法标识符")
 	}
-	if j.SourceSchema == "" {
-		j.SourceSchema = "public"
-	}
 	if !validSQLIdent(j.SourceSchema) {
+		if model.FamilyOfConnection(conn) == model.FamilyMySQL {
+			return errors.New("MySQL 同步任务的源 Schema 即源数据库名，必须填写合法标识符")
+		}
 		return errors.New("源 Schema 必须是合法标识符")
 	}
 	if !validSQLIdent(j.TargetTable) {
@@ -114,9 +131,6 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 	}
 	j.WorkspaceID = ws.ID
 	j.ID = ""
-	if j.SourceSchema == "" {
-		j.SourceSchema = "public"
-	}
 	if j.Mode == "" {
 		j.Mode = "incremental"
 	}
@@ -125,14 +139,6 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if j.Name == "" {
 		j.Name = j.TargetTable + "_sync"
-	}
-	if err := validateSyncJob(j); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
-		return
-	}
-	if ws.DuckLakeEnabled && j.StorageMode != "local" {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，S3 同步未覆盖")
-		return
 	}
 	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
 	if err != nil {
@@ -143,8 +149,21 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务只能使用同步入仓用途的连接（分析直连连接禁止同步）")
 		return
 	}
-	if conn.Kind != "postgres" {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "当前同步仅支持 PostgreSQL")
+	if !model.IsSupportedKind(conn.Kind) {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "当前同步仅支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase 与 SQL Server 源")
+		return
+	}
+	if model.FamilyOfConnection(conn) == model.FamilySQLServer && strings.EqualFold(conn.SSLMode, "verify-full") {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "SQL Server dlt 同步当前仅支持 disable/prefer/require TLS，verify-full 暂未打通；请改用 require 或使用直连验证")
+		return
+	}
+	applySyncSchemaDefault(&j, conn)
+	if err := validateSyncJob(j, conn); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	if ws.DuckLakeEnabled && j.StorageMode != "local" {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，S3 同步未覆盖")
 		return
 	}
 	saved, err := s.store.CreateSyncJob(r.Context(), j)
@@ -230,17 +249,26 @@ func (s *Server) handleUpdateSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "revision_conflict", "同步任务已被更新，请刷新后重试")
 		return
 	}
-	if err := validateSyncJob(j); err != nil {
+	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
+	if err != nil || conn.Purpose != "sync" || !conn.AllowSync || conn.AllowDirectQuery {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务只能使用同步入仓用途的连接")
+		return
+	}
+	if !model.IsSupportedKind(conn.Kind) {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "当前同步仅支持 PostgreSQL/Kingbase、MySQL/MariaDB/OceanBase 与 SQL Server 源")
+		return
+	}
+	if model.FamilyOfConnection(conn) == model.FamilySQLServer && strings.EqualFold(conn.SSLMode, "verify-full") {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "SQL Server dlt 同步当前仅支持 disable/prefer/require TLS，verify-full 暂未打通；请改用 require 或使用直连验证")
+		return
+	}
+	applySyncSchemaDefault(&j, conn)
+	if err := validateSyncJob(j, conn); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
 	if ws.DuckLakeEnabled && j.StorageMode != "local" {
 		writeError(w, http.StatusUnprocessableEntity, "unsupported", "启用 DuckLake 的工作空间首批仅支持本地 Parquet 暂存，S3 同步未覆盖")
-		return
-	}
-	conn, err := s.store.GetConnection(r.Context(), ws.ID, j.ConnectionID)
-	if err != nil || conn.Purpose != "sync" || !conn.AllowSync || conn.AllowDirectQuery {
-		writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务只能使用同步入仓用途的连接")
 		return
 	}
 	j.Status, j.LastRunAt, j.LastError = existing.Status, existing.LastRunAt, existing.LastError

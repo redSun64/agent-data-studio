@@ -54,14 +54,15 @@ func parsePort(v any, fallback int) int {
 
 func (p *connectionPayload) toModel(wsID string, existing *model.Connection) model.Connection {
 	name := strings.TrimSpace(p.Name)
-	kind := strings.ToLower(strings.TrimSpace(p.Kind))
+	kind := model.NormalizeKind(p.Kind)
 	if kind == "" {
-		kind = "postgres"
+		if existing != nil {
+			kind = existing.Kind
+		} else {
+			kind = "postgres"
+		}
 	}
-	dialect := strings.TrimSpace(p.Dialect)
-	if dialect == "" {
-		dialect = "postgres"
-	}
+	spec, _ := model.LookupKind(kind)
 	host := strings.TrimSpace(p.Host)
 	port := parsePort(p.Port, 0)
 	endpoint := strings.TrimSpace(p.EndpointLabel)
@@ -75,8 +76,44 @@ func (p *connectionPayload) toModel(wsID string, existing *model.Connection) mod
 		}
 		host = h
 	}
-	if port == 0 && kind == "postgres" {
-		port = 5432
+	if port == 0 {
+		if existing != nil && existing.Port > 0 && host == existing.Host {
+			port = existing.Port
+		} else if spec.DefaultPort > 0 {
+			port = spec.DefaultPort
+		}
+	}
+	database := strings.TrimSpace(p.Database)
+	schema := strings.TrimSpace(p.Schema)
+	username := strings.TrimSpace(p.Username)
+	secretRef := strings.TrimSpace(p.SecretRef)
+	sslMode := strings.ToLower(strings.TrimSpace(p.SSLMode))
+	timeoutSec, poolSize := p.QueryTimeoutSec, p.PoolSize
+	if existing != nil {
+		if p.Database == "" {
+			database = existing.Database
+		}
+		if p.Username == "" {
+			username = existing.Username
+		}
+		if p.SecretRef == "" {
+			secretRef = existing.SecretRef
+		}
+		if strings.TrimSpace(p.SSLMode) == "" {
+			sslMode = existing.SSLMode
+		}
+		if timeoutSec <= 0 {
+			timeoutSec = existing.QueryTimeoutSec
+		}
+		if poolSize <= 0 {
+			poolSize = existing.PoolSize
+		}
+		if schema == "" && spec.Family != model.FamilyMySQL {
+			schema = existing.Schema
+		}
+	}
+	if schema == "" && spec.Family == model.FamilyMySQL {
+		schema = database
 	}
 	purpose := strings.ToLower(strings.TrimSpace(p.Purpose))
 	if purpose == "" {
@@ -89,17 +126,11 @@ func (p *connectionPayload) toModel(wsID string, existing *model.Connection) mod
 		}
 	}
 	c := model.Connection{
-		ID: p.ID, WorkspaceID: wsID, Name: name, Role: "source", Kind: kind, Dialect: dialect,
-		Host: host, Port: port, Database: strings.TrimSpace(p.Database), Schema: strings.TrimSpace(p.Schema),
-		Username: strings.TrimSpace(p.Username), SecretRef: strings.TrimSpace(p.SecretRef), Purpose: purpose,
-		SSLMode: strings.TrimSpace(p.SSLMode), QueryTimeoutSec: p.QueryTimeoutSec, PoolSize: p.PoolSize,
+		ID: p.ID, WorkspaceID: wsID, Name: name, Role: "source", Kind: kind, Family: model.FamilyOfKind(kind), Dialect: spec.Dialect,
+		Host: host, Port: port, Database: database, Schema: schema,
+		Username: username, SecretRef: secretRef, Purpose: purpose,
+		SSLMode: sslMode, QueryTimeoutSec: timeoutSec, PoolSize: poolSize,
 		Revision: p.Revision, Status: strings.TrimSpace(p.Status),
-	}
-	if c.SSLMode == "" {
-		c.SSLMode = "prefer"
-	}
-	if c.Schema == "" {
-		c.Schema = "public"
 	}
 	if p.Tables != nil {
 		c.Tables = p.Tables
@@ -124,15 +155,12 @@ func (p *connectionPayload) toModel(wsID string, existing *model.Connection) mod
 	return c
 }
 
-func validateConnection(c model.Connection) error {
+func validateConnection(c *model.Connection) error {
 	if c.Name == "" || len(c.Name) > 96 {
 		return fmt.Errorf("请填写连接名称（不超过 96 个字符）")
 	}
-	if c.Kind != "postgres" {
-		return fmt.Errorf("当前版本外部连接仅支持 PostgreSQL")
-	}
-	if c.Dialect != "postgres" {
-		c.Dialect = "postgres"
+	if err := model.NormalizeConnection(c); err != nil {
+		return err
 	}
 	if c.Host == "" || c.Host == "0.0.0.0" || strings.ContainsAny(c.Host, " /?#@") {
 		return fmt.Errorf("请填写有效的主机地址")
@@ -146,14 +174,25 @@ func validateConnection(c model.Connection) error {
 	if c.Purpose != "direct" && c.Purpose != "sync" {
 		return fmt.Errorf("连接用途必须是 direct 或 sync，二者互斥")
 	}
-	if c.Purpose == "direct" && strings.TrimSpace(c.Database) == "" {
-		return fmt.Errorf("分析直连数据源必须填写数据库名")
+	if strings.TrimSpace(c.Database) == "" {
+		return fmt.Errorf("请填写数据库名")
 	}
-	if c.SecretRef != "" && !strings.HasPrefix(c.SecretRef, "env:") && !strings.HasPrefix(c.SecretRef, "secret://") {
-		return fmt.Errorf("凭据只保存 env: 或 secret:// 引用，禁止保存明文密码")
+	if c.SecretRef != "" {
+		if !strings.HasPrefix(c.SecretRef, "env:") && !strings.HasPrefix(c.SecretRef, "secret://") {
+			return fmt.Errorf("凭据只保存 env: 或 secret:// 引用，禁止保存明文密码")
+		}
+		if strings.HasPrefix(c.SecretRef, "secret://") {
+			name := strings.TrimPrefix(c.SecretRef, "secret://")
+			if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+				return fmt.Errorf("secret:// 引用路径非法")
+			}
+		}
 	}
 	if c.QueryTimeoutSec <= 0 {
 		c.QueryTimeoutSec = 15
+	}
+	if c.QueryTimeoutSec > 120 {
+		c.QueryTimeoutSec = 120
 	}
 	if c.PoolSize <= 0 {
 		c.PoolSize = 8
@@ -194,7 +233,7 @@ func (s *Server) handleCreateConnection(w http.ResponseWriter, r *http.Request) 
 	}
 	p.ID = ""
 	c := p.toModel(ws.ID, nil)
-	if err := validateConnection(c); err != nil {
+	if err := validateConnection(&c); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
@@ -263,7 +302,7 @@ func (s *Server) handleUpdateConnection(w http.ResponseWriter, r *http.Request) 
 	if p.Revision <= 0 {
 		c.Revision = existing.Revision
 	}
-	if err := validateConnection(c); err != nil {
+	if err := validateConnection(&c); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
@@ -343,7 +382,7 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 	if existing != nil && p.SecretRef == "" {
 		c.SecretRef = existing.SecretRef
 	}
-	if err := validateConnection(c); err != nil {
+	if err := validateConnection(&c); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}

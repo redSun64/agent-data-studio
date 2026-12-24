@@ -296,6 +296,7 @@ type Connection struct {
 	Name             string      `json:"name"`
 	Role             string      `json:"role"`
 	Kind             string      `json:"kind"`
+	Family           string      `json:"family,omitempty"`
 	Dialect          string      `json:"dialect"`
 	EndpointLabel    string      `json:"endpointLabel"`
 	Host             string      `json:"host,omitempty"`
