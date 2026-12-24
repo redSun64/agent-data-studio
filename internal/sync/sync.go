@@ -231,7 +231,7 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		}
 	}
 
-	password, err := direct.ResolveSecret(conn.SecretRef, r.secrets(), "")
+	password, err := direct.ResolveConnectionPassword(conn, r.secrets(), "")
 	if err != nil {
 		r.failBatch(ctx, job, batch, "failed", err.Error(), "")
 		return RunOutcome{}, err

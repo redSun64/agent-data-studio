@@ -303,9 +303,11 @@ type Connection struct {
 	Port             int         `json:"port,omitempty"`
 	Database         string      `json:"database,omitempty"`
 	Schema           string      `json:"schema,omitempty"`
-	Username         string      `json:"username,omitempty"`
-	SecretRef        string      `json:"secretRef,omitempty"`
-	Purpose          string      `json:"purpose,omitempty"`
+	Username          string      `json:"username,omitempty"`
+	SecretRef         string      `json:"secretRef,omitempty"`
+	EncryptedPassword string      `json:"-"`
+	HasPassword       bool        `json:"hasPassword,omitempty"`
+	Purpose           string      `json:"purpose,omitempty"`
 	SSLMode          string      `json:"sslMode,omitempty"`
 	QueryTimeoutSec  int         `json:"queryTimeoutSec,omitempty"`
 	PoolSize         int         `json:"poolSize,omitempty"`

@@ -336,7 +336,7 @@ paths:
       responses:
         "200": { description: Connections }
     post:
-      summary: Create external connection (PostgreSQL/Kingbase, MySQL/MariaDB/OceanBase, SQL Server; purpose direct or sync, secretRef only)
+      summary: Create external connection (PostgreSQL/Kingbase, MySQL/MariaDB/OceanBase, SQL Server; purpose direct or sync, passwords encrypted at rest with AES-256-GCM)
       responses:
         "201": { description: Created }
         "409": { description: Name conflict }

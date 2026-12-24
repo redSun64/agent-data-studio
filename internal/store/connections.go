@@ -10,16 +10,17 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 )
 
-const connectionCols = `id, workspace_id, name, kind, dialect, purpose, host, port, database, schema_name, username, secret_ref, ssl_mode, query_timeout_sec, pool_size, status, status_message, last_checked_at, tables_json, revision, created_at, updated_at`
+const connectionCols = `id, workspace_id, name, kind, dialect, purpose, host, port, database, schema_name, username, secret_ref, encrypted_password, ssl_mode, query_timeout_sec, pool_size, status, status_message, last_checked_at, tables_json, revision, created_at, updated_at`
 
 func scanConnection(row interface{ Scan(...any) error }) (model.Connection, error) {
 	var c model.Connection
 	var tables string
 	err := row.Scan(&c.ID, &c.WorkspaceID, &c.Name, &c.Kind, &c.Dialect, &c.Purpose, &c.Host, &c.Port, &c.Database, &c.Schema,
-		&c.Username, &c.SecretRef, &c.SSLMode, &c.QueryTimeoutSec, &c.PoolSize, &c.Status, &c.StatusMessage, &c.LastCheckedAt, &tables, &c.Revision, &c.CreatedAt, &c.UpdatedAt)
+		&c.Username, &c.SecretRef, &c.EncryptedPassword, &c.SSLMode, &c.QueryTimeoutSec, &c.PoolSize, &c.Status, &c.StatusMessage, &c.LastCheckedAt, &tables, &c.Revision, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return c, err
 	}
+	c.HasPassword = c.EncryptedPassword != ""
 	_ = json.Unmarshal([]byte(tables), &c.Tables)
 	if c.Tables == nil {
 		c.Tables = []model.TableMeta{}
@@ -113,15 +114,16 @@ func (s *Store) CreateConnection(ctx context.Context, c model.Connection) (model
 		c.PoolSize = 8
 	}
 	tables, _ := json.Marshal(c.Tables)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO connections (id, workspace_id, name, kind, dialect, purpose, host, port, database, schema_name, username, secret_ref, ssl_mode, query_timeout_sec, pool_size, status, status_message, last_checked_at, tables_json, revision, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.WorkspaceID, c.Name, c.Kind, c.Dialect, c.Purpose, c.Host, c.Port, c.Database, c.Schema, c.Username, c.SecretRef, c.SSLMode, c.QueryTimeoutSec, c.PoolSize, c.Status, c.StatusMessage, c.LastCheckedAt, string(tables), c.Revision, now, now)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO connections (id, workspace_id, name, kind, dialect, purpose, host, port, database, schema_name, username, secret_ref, encrypted_password, ssl_mode, query_timeout_sec, pool_size, status, status_message, last_checked_at, tables_json, revision, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.WorkspaceID, c.Name, c.Kind, c.Dialect, c.Purpose, c.Host, c.Port, c.Database, c.Schema, c.Username, c.SecretRef, c.EncryptedPassword, c.SSLMode, c.QueryTimeoutSec, c.PoolSize, c.Status, c.StatusMessage, c.LastCheckedAt, string(tables), c.Revision, now, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.Connection{}, ErrConflict
 		}
 		return model.Connection{}, err
 	}
+	c.HasPassword = c.EncryptedPassword != ""
 	c.CreatedAt, c.UpdatedAt = now, now
 	c.Role, c.ReadOnly = "source", true
 	c.AllowDirectQuery, c.AllowSync = c.Purpose == "direct", c.Purpose == "sync"
@@ -158,8 +160,8 @@ func (s *Store) UpdateConnection(ctx context.Context, c model.Connection) (model
 	}
 	now := model.NowISO()
 	tables, _ := json.Marshal(c.Tables)
-	res, err := s.db.ExecContext(ctx, `UPDATE connections SET name=?, kind=?, dialect=?, purpose=?, host=?, port=?, database=?, schema_name=?, username=?, secret_ref=?, ssl_mode=?, query_timeout_sec=?, pool_size=?, status=?, status_message=?, last_checked_at=?, tables_json=?, revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
-		c.Name, c.Kind, c.Dialect, c.Purpose, c.Host, c.Port, c.Database, c.Schema, c.Username, c.SecretRef, c.SSLMode, c.QueryTimeoutSec, c.PoolSize, c.Status, c.StatusMessage, c.LastCheckedAt, string(tables), c.Revision, now, c.WorkspaceID, c.ID)
+	res, err := s.db.ExecContext(ctx, `UPDATE connections SET name=?, kind=?, dialect=?, purpose=?, host=?, port=?, database=?, schema_name=?, username=?, secret_ref=?, encrypted_password=?, ssl_mode=?, query_timeout_sec=?, pool_size=?, status=?, status_message=?, last_checked_at=?, tables_json=?, revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
+		c.Name, c.Kind, c.Dialect, c.Purpose, c.Host, c.Port, c.Database, c.Schema, c.Username, c.SecretRef, c.EncryptedPassword, c.SSLMode, c.QueryTimeoutSec, c.PoolSize, c.Status, c.StatusMessage, c.LastCheckedAt, string(tables), c.Revision, now, c.WorkspaceID, c.ID)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.Connection{}, ErrConflict
@@ -169,6 +171,7 @@ func (s *Store) UpdateConnection(ctx context.Context, c model.Connection) (model
 	if n, _ := res.RowsAffected(); n == 0 {
 		return c, ErrNotFound
 	}
+	c.HasPassword = c.EncryptedPassword != ""
 	c.CreatedAt, c.UpdatedAt = existing.CreatedAt, now
 	return c, nil
 }

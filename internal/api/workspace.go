@@ -32,6 +32,7 @@ type builtinConnection struct {
 	Schema               string `json:"schema"`
 	Username             string `json:"username,omitempty"`
 	SecretRef            string `json:"secretRef,omitempty"`
+	HasPassword          bool   `json:"hasPassword,omitempty"`
 	Purpose              string `json:"purpose,omitempty"`
 	SSLMode              string `json:"sslMode,omitempty"`
 	QueryTimeoutSec      int    `json:"queryTimeoutSec,omitempty"`
@@ -223,7 +224,7 @@ func (s *Server) buildWorkspaceState(r *http.Request, ws model.Workspace) (works
 		connections = append(connections, builtinConnection{
 			ID: c.ID, Name: c.Name, Role: "source", Kind: c.Kind, Family: c.Family, Dialect: c.Dialect,
 			EndpointLabel: c.EndpointLabel, Host: c.Host, Port: c.Port, Database: c.Database, Schema: c.Schema,
-			Username: c.Username, SecretRef: c.SecretRef, Purpose: c.Purpose, SSLMode: c.SSLMode,
+			Username: c.Username, SecretRef: c.SecretRef, HasPassword: c.HasPassword, Purpose: c.Purpose, SSLMode: c.SSLMode,
 			QueryTimeoutSec: c.QueryTimeoutSec, PoolSize: c.PoolSize, Revision: c.Revision, StatusMessage: c.StatusMessage, Status: c.Status,
 			CDCSupported: c.CDCSupported, ReadOnly: true, AllowDirectQuery: c.AllowDirectQuery, AllowSync: c.AllowSync,
 			LastCheckedAt: c.LastCheckedAt, Tables: tables,

@@ -16,7 +16,7 @@ import { Pick } from "@/components/workbench";
 import { DbIcon } from "@/components/db-icon";
 import { useStudio } from "@/lib/store";
 import { api } from "@/lib/api";
-import { defaultTlsForKind, secretRefEnvName, tlsModesForKind } from "@/lib/connections";
+import { defaultTlsForKind, tlsModesForKind } from "@/lib/connections";
 import { id } from "@/lib/query";
 import { cn } from "@/lib/utils";
 import type { Connection, ConnectorKind, SqlDialect } from "@/types/studio";
@@ -513,7 +513,6 @@ function Form({
     [jar, setJar] = useState(c?.jdbcDriver ?? "");
   const [auth, setAuth] = useState(c?.httpAuth ?? "bearer"),
     [tested, test] = useState(false);
-  const [secretRef, setSecretRef] = useState(c?.secretRef ?? (c ? "" : secretRefEnvName(d.kind)));
   const [password, setPassword] = useState("");
   const [testedTables, setTestedTables] = useState<Connection["tables"]>(c?.tables ?? []);
   const [testing, setTesting] = useState(false);
@@ -575,7 +574,7 @@ function Form({
       sslMode: ssl,
       poolSize: +pool,
       queryTimeoutSec: +timeout,
-      secretRef: secretRef.trim() || undefined,
+      secretRef: password ? "" : c?.secretRef,
       purpose: direct ? "direct" : "sync",
       tables:
         production
@@ -602,15 +601,12 @@ function Form({
     if (production) {
       void (async () => {
         try {
-          if (!secretRef.trim()) {
-            toast.error("请填写凭据引用（env: 或 secret://）");
-            return;
-          }
           const payload = {
             ...next,
             host: host.trim(),
             port: +port,
             password,
+            secretRef: password ? "" : undefined,
           };
           const saved = c
             ? await api.updateConnection(w.id, c.id, payload)
@@ -736,7 +732,7 @@ function Form({
                 />
               </label>
               <label>
-                密码（仅测试，不保存）
+                密码
                 <Input
                   type="password"
                   autoComplete="new-password"
@@ -745,22 +741,10 @@ function Form({
                     setPassword(e.target.value);
                     test(false);
                   }}
-                  placeholder="仅测试，不保存"
+                  placeholder={c?.hasPassword ? "留空保持原密码" : "数据库密码（服务端加密保存）"}
                 />
               </label>
             </div>
-            <label>
-              凭据引用（env: 变量名 或 secret://路径，服务端仅保存引用）
-              <Input
-                className="font-mono text-[12px]"
-                value={secretRef}
-                onChange={(e) => {
-                  setSecretRef(e.target.value);
-                  test(false);
-                }}
-                placeholder={secretRefEnvName(d.kind)}
-              />
-            </label>
           </>
         )}
         {http && auth !== "none" && (
@@ -877,8 +861,8 @@ function Form({
                     database: db.trim(),
                     schema: tableSchema,
                     username: user.trim(),
-                    secretRef: secretRef.trim(),
                     password,
+                    secretRef: password ? "" : undefined,
                     purpose: direct ? "direct" : "sync",
                     allowDirectQuery: direct,
                     allowSync: sync,

@@ -25,7 +25,7 @@ type connectionPayload struct {
 	Database        string            `json:"database"`
 	Schema          string            `json:"schema"`
 	Username        string            `json:"username"`
-	SecretRef       string            `json:"secretRef"`
+	SecretRef       *string           `json:"secretRef"`
 	Password        string            `json:"password"`
 	Purpose         string            `json:"purpose"`
 	AllowDirect     *bool             `json:"allowDirectQuery"`
@@ -86,7 +86,10 @@ func (p *connectionPayload) toModel(wsID string, existing *model.Connection) mod
 	database := strings.TrimSpace(p.Database)
 	schema := strings.TrimSpace(p.Schema)
 	username := strings.TrimSpace(p.Username)
-	secretRef := strings.TrimSpace(p.SecretRef)
+	secretRef := ""
+	if p.SecretRef != nil {
+		secretRef = strings.TrimSpace(*p.SecretRef)
+	}
 	sslMode := strings.ToLower(strings.TrimSpace(p.SSLMode))
 	timeoutSec, poolSize := p.QueryTimeoutSec, p.PoolSize
 	if existing != nil {
@@ -96,7 +99,7 @@ func (p *connectionPayload) toModel(wsID string, existing *model.Connection) mod
 		if p.Username == "" {
 			username = existing.Username
 		}
-		if p.SecretRef == "" {
+		if p.SecretRef == nil {
 			secretRef = existing.SecretRef
 		}
 		if strings.TrimSpace(p.SSLMode) == "" {
@@ -179,7 +182,7 @@ func validateConnection(c *model.Connection) error {
 	}
 	if c.SecretRef != "" {
 		if !strings.HasPrefix(c.SecretRef, "env:") && !strings.HasPrefix(c.SecretRef, "secret://") {
-			return fmt.Errorf("凭据只保存 env: 或 secret:// 引用，禁止保存明文密码")
+			return fmt.Errorf("高级凭据引用仅支持 env: 或 secret:// 格式（直接填密码请留空此项）")
 		}
 		if strings.HasPrefix(c.SecretRef, "secret://") {
 			name := strings.TrimPrefix(c.SecretRef, "secret://")
@@ -237,8 +240,13 @@ func (s *Server) handleCreateConnection(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
-	// Transient password (test-only, never persisted) can validate inline.
 	if p.Password != "" {
+		enc, err := direct.EncryptPassword(p.Password, s.cfg.DataDir)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "secret_error", "加密保存连接密码失败: "+err.Error())
+			return
+		}
+		c.EncryptedPassword = enc
 		if _, err := direct.TestConnection(r.Context(), c, p.Password, s.cfg.DataDir, false); err == nil {
 			c.Status = "connected"
 			c.LastCheckedAt = model.NowISO()
@@ -296,8 +304,20 @@ func (s *Server) handleUpdateConnection(w http.ResponseWriter, r *http.Request) 
 	if c.Username == "" {
 		c.Username = existing.Username
 	}
-	if p.SecretRef == "" {
+	if p.SecretRef == nil {
 		c.SecretRef = existing.SecretRef
+	}
+	c.EncryptedPassword = existing.EncryptedPassword
+	if p.Password != "" {
+		enc, err := direct.EncryptPassword(p.Password, s.cfg.DataDir)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "secret_error", "加密保存连接密码失败: "+err.Error())
+			return
+		}
+		c.EncryptedPassword = enc
+		if p.SecretRef == nil {
+			c.SecretRef = ""
+		}
 	}
 	if p.Revision <= 0 {
 		c.Revision = existing.Revision
@@ -375,12 +395,12 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 			existing = &c
 		}
 	}
-	if existing != nil && p.SecretRef == "" && p.Password == "" {
-		// Test uses stored reference; no writes to storage occur here.
-	}
 	c := p.toModel(ws.ID, existing)
-	if existing != nil && p.SecretRef == "" {
-		c.SecretRef = existing.SecretRef
+	if existing != nil {
+		if p.SecretRef == nil {
+			c.SecretRef = existing.SecretRef
+		}
+		c.EncryptedPassword = existing.EncryptedPassword
 	}
 	if err := validateConnection(&c); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())

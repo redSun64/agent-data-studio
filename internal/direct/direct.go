@@ -166,7 +166,7 @@ func verifySQLServerReadOnly(ctx context.Context, db *sql.DB) error {
 
 // TestConnection tests a supported external connection without writing state.
 func TestConnection(ctx context.Context, c model.Connection, transientPassword, dataDir string, introspect bool) ([]model.TableMeta, error) {
-	password, err := ResolveSecret(c.SecretRef, dataDir, transientPassword)
+	password, err := ResolveConnectionPassword(c, dataDir, transientPassword)
 	if err != nil {
 		return nil, err
 	}
@@ -678,9 +678,9 @@ func introspectMSSQL(ctx context.Context, q queryer, c model.Connection) ([]mode
 	return out, nil
 }
 
-// QuerySaved runs a read-only ad-hoc query using the stored connection ref.
+// QuerySaved runs a read-only ad-hoc query using the stored connection password or ref.
 func QuerySaved(ctx context.Context, c model.Connection, dataDir, sqlText string, bindings map[string]any, maxRows int) (engine.QueryResult, error) {
-	password, err := ResolveSecret(c.SecretRef, dataDir, "")
+	password, err := ResolveConnectionPassword(c, dataDir, "")
 	if err != nil {
 		return engine.QueryResult{}, err
 	}

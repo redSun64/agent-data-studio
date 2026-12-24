@@ -193,7 +193,7 @@ func (s *Server) executeToolConfig(ctx context.Context, wsID string, pins []mode
 		if conn.Purpose != "direct" || !conn.AllowDirectQuery || conn.AllowSync {
 			return toolExecResult{}, fmt.Errorf("连接 %s 不是分析直连用途", conn.Name)
 		}
-		password, err := direct.ResolveSecret(conn.SecretRef, s.cfg.DataDir, "")
+		password, err := direct.ResolveConnectionPassword(conn, s.cfg.DataDir, "")
 		if err != nil {
 			return toolExecResult{}, err
 		}

@@ -73,6 +73,7 @@ export interface Connection {
   family?: string;
   purpose?: "direct" | "sync";
   secretRef?: string;
+  hasPassword?: boolean;
   statusMessage?: string;
   revision?: number;
   compressionRatio?: string;
