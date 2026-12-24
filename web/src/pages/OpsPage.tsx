@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Head, useDesk, Pick } from "@/components/workbench";
 import { Graph, statuses } from "@/components/flow-graph";
+import { TimePicker } from "@/components/time-picker";
 import { execute, suggest } from "@/lib/flows";
 import { today, demoDate } from "@/lib/query";
 import {
@@ -275,14 +276,11 @@ export function OpsPage() {
                       {expr}
                     </Badge>
                   ) : (
-                    <Input
+                    <TimePicker
                       className="w-32"
-                      type="time"
                       disabled={isSaving}
                       value={dailyTimeFromCron(expr) || f.time || "03:00"}
-                      onChange={(e) => {
-                        if (!e.target.value) return;
-                        const t = e.target.value;
+                      onChange={(t) => {
                         const nextCron = cronFromTime(t);
                         if (production) void updateFlowProd(f, { time: t, cron: nextCron });
                         else
@@ -365,11 +363,10 @@ export function OpsPage() {
                     </Button>
                     <span>{cdc ? "持续 CDC" : pipe ? "数据同步" : "SQL 模型"}</span>
                     {!cdc && (
-                      <Input
+                      <TimePicker
                         className="w-32"
-                        type="time"
                         value={plan.time}
-                        onChange={(e) => e.target.value && update({ time: e.target.value })}
+                        onChange={(t) => update({ time: t })}
                       />
                     )}
                     <Switch

@@ -25,6 +25,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Graph, NODE_META } from "@/components/flow-graph";
+import { TimePicker } from "@/components/time-picker";
 import { StatusDot } from "@/components/studio-bits";
 import { Head, useDesk } from "@/components/workbench";
 import {
@@ -872,14 +873,9 @@ export function FlowPage() {
                       </div>
                     </div>
                   ) : (
-                    <Input
-                      type="time"
+                    <TimePicker
                       value={dailyTimeFromCron(cronExpr) || f.time || "03:00"}
-                      onChange={(e) => {
-                        const t = e.target.value;
-                        if (!t) return;
-                        update({ time: t, cron: cronFromTime(t) });
-                      }}
+                      onChange={(t) => update({ time: t, cron: cronFromTime(t) })}
                     />
                   )}
                   <div className="rounded-md border bg-muted/30 px-2.5 py-1.5 font-mono text-[12px] text-muted-foreground">
