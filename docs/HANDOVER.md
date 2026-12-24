@@ -9,7 +9,7 @@
 
 ## 1. 项目定位与核心背景
 
-**Agent Data Studio** 是面向 **FDE（驻场部署工程师）与内部数据开发** 的 **Agent-First 一体化数据底座（All-in-One Data-for-Agent Workbench）**，用于向 Agent 平台提供数据服务。
+**Agent Data Studio** 是面向 **数据开发团队** 的 **Agent-First 一体化数据底座（All-in-One Data-for-Agent Workbench）**，用于向 Agent 平台提供数据服务。
 
 它**不是**纯 ETL 中间搬运工，也**不是**重型自研数据库；而是：
 - **自带开箱即用的轻量分析存储**（默认内置 `DuckDB + Parquet`），**不**让普通用户随意新建任意目标端；

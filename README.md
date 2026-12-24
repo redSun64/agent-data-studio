@@ -1,6 +1,6 @@
 # Agent Data Studio
 
-面向 **FDE（驻场部署工程师）与数据开发团队** 的轻量级、可扩展、Agent-First 一体化数据工作台。
+面向 **数据开发团队** 的轻量级、可扩展、Agent-First 一体化数据工作台。
 
 单容器开箱即用：集成 **数据源连接 → 离线/增量入仓（DuckLake） → dbt-duckdb 建模 → 可恢复工作流 DAG → 参数化 SQL 工具 → 双面隔离 MCP 服务**，内置 SQLite 控制面与 DuckDB 分析沙箱，默认零外部依赖。
 

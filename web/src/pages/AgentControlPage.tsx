@@ -109,7 +109,7 @@ export function AgentControlPage() {
       { label: "discover_catalog(local_duckdb)", detail: "发现 4 张表：raw_orders, raw_customers, dim_stores, mart_daily_sales" },
       { label: "preview_sql", detail: "生成按大区统计高等级会员复购 SQL 并验证 28 ms 通过" },
       { label: "upsert_tool_draft(query_vip_repurchase_summary)", detail: "已写入声明式 YAML 草稿（0 语法/方言冲突）" },
-      { label: "submit_change_request", detail: "已提交至变更审核队列，等待 FDE 确认！" },
+      { label: "submit_change_request", detail: "已提交至变更审核队列，等待管理员确认！" },
     ];
     script.forEach((step, idx) => {
       setTimeout(() => {
