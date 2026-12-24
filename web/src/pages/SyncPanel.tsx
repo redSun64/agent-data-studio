@@ -268,6 +268,96 @@ function StageProgressBar({
   );
 }
 
+function shortColumnType(type?: string): string {
+  const t = (type || "").toUpperCase();
+  if (t.includes("TIMESTAMP WITH TIME ZONE")) return "TIMESTAMPTZ";
+  if (t.includes("TIMESTAMP")) return "TIMESTAMP";
+  if (t.includes("DATETIME")) return "DATETIME";
+  if (t.includes("CHARACTER VARYING")) return "VARCHAR";
+  return t.replace(/\(.+\)/, "").trim() || "COL";
+}
+
+function ColumnFieldSelect({
+  value,
+  columns,
+  onChange,
+  placeholder,
+  className,
+  prioritize,
+}: {
+  value: string;
+  columns?: TableSchema["columns"];
+  onChange: (next: string) => void;
+  placeholder: string;
+  className?: string;
+  prioritize?: "pk" | "time";
+}) {
+  const cols = columns || [];
+  if (cols.length === 0) {
+    return (
+      <Input
+        className={className}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    );
+  }
+  const ordered =
+    prioritize === "pk"
+      ? [...cols].sort((a, b) => {
+          const score = (c: TableSchema["columns"][number]) =>
+            c.primaryKey ? 2 : c.name.toLowerCase() === "id" ? 1 : 0;
+          return score(b) - score(a);
+        })
+      : prioritize === "time"
+        ? [...cols].sort((a, b) => {
+            const score = (c: TableSchema["columns"][number]) => {
+              const isTime = /timestamp|datetime|date/i.test(c.type || "");
+              if (isTime && /update|modif/i.test(c.name)) return 3;
+              if (isTime) return 2;
+              if (/update|modif|create/i.test(c.name)) return 1;
+              return 0;
+            };
+            return score(b) - score(a);
+          })
+        : cols;
+  const hasCurrent = !value || cols.some((c) => c.name === value);
+  return (
+    <Select value={value || undefined} onValueChange={onChange}>
+      <SelectTrigger className={className}>
+        <SelectValue placeholder={placeholder}>
+          <span className="truncate font-mono">{value || placeholder}</span>
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent className="max-h-64 min-w-[220px]">
+        {!hasCurrent && (
+          <SelectItem value={value} className="font-mono text-[11.5px]">
+            <span className="flex w-full items-center justify-between gap-3">
+              <span className="truncate">{value}</span>
+              <span className="shrink-0 text-[10px] text-amber-600">当前值</span>
+            </span>
+          </SelectItem>
+        )}
+        {ordered.map((c) => {
+          const isTime = /timestamp|datetime|date/i.test(c.type || "");
+          return (
+            <SelectItem key={c.name} value={c.name} className="font-mono text-[11.5px]">
+              <span className="flex w-full items-center justify-between gap-3">
+                <span className="truncate">{c.name}</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">
+                  {c.primaryKey ? "PK · " : isTime ? "时间 · " : ""}
+                  {shortColumnType(c.type)}
+                </span>
+              </span>
+            </SelectItem>
+          );
+        })}
+      </SelectContent>
+    </Select>
+  );
+}
+
 interface WizardStreamDraft {
   table: TableSchema;
   enabled: boolean;
@@ -530,6 +620,9 @@ export function SyncPanel() {
 
   const saveEditConfig = async () => {
     if (!editDraft) return;
+    if (editDraft.mode === "incremental" && !editDraft.cursorField.trim()) {
+      return toast.error("增量模式请选择水位游标字段，或切换为全量模式");
+    }
     setSavingEdit(true);
     try {
       const payload = {
@@ -672,6 +765,14 @@ export function SyncPanel() {
     const useManual = targets.length === 0 && manualTable.table.trim();
     if (!targets.length && !useManual) {
       return toast.error("请至少选择一张源表，或手动填写表名");
+    }
+    if (!useManual) {
+      const missingCursor = targets.find((s) => s.mode === "incremental" && !s.cursorField.trim());
+      if (missingCursor) {
+        return toast.error(`请为 ${missingCursor.table.name} 选择水位字段，或将模式改为全量`);
+      }
+    } else if (manualTable.mode === "incremental" && !manualTable.cursorField.trim()) {
+      return toast.error("增量模式请填写水位字段，或切换为全量模式");
     }
     if (wizardStorage === "s3" && (!wizardS3.bucket.trim() || !wizardS3.accessRef.trim() || !wizardS3.secretRef.trim())) {
       return toast.error("S3 存储需要填写桶名与凭据引用");
@@ -1378,19 +1479,25 @@ export function SyncPanel() {
                           </div>
                           <div className="space-y-1">
                             <Label className="text-[12px]">主键字段</Label>
-                            <Input
+                            <ColumnFieldSelect
                               value={editDraft.primaryKey}
-                              onChange={(e) => setEditDraft({ ...editDraft, primaryKey: e.target.value })}
-                              className="h-8 font-mono text-[12px]"
+                              columns={activeConnTable?.columns}
+                              onChange={(v) => setEditDraft({ ...editDraft, primaryKey: v })}
+                              placeholder="选择主键字段"
+                              prioritize="pk"
+                              className="h-8 w-full font-mono text-[12px]"
                             />
                           </div>
                           {editDraft.mode === "incremental" && (
                             <div className="space-y-1">
                               <Label className="text-[12px]">水位游标字段</Label>
-                              <Input
+                              <ColumnFieldSelect
                                 value={editDraft.cursorField}
-                                onChange={(e) => setEditDraft({ ...editDraft, cursorField: e.target.value })}
-                                className="h-8 font-mono text-[12px]"
+                                columns={activeConnTable?.columns}
+                                onChange={(v) => setEditDraft({ ...editDraft, cursorField: v })}
+                                placeholder="选择水位字段"
+                                prioritize="time"
+                                className="h-8 w-full font-mono text-[12px]"
                               />
                             </div>
                           )}
@@ -1706,8 +1813,8 @@ export function SyncPanel() {
                             <th className="min-w-[230px] p-2.5">源表</th>
                             <th className="min-w-[200px] p-2.5">目标表（main.）</th>
                             <th className="w-[100px] p-2.5">模式</th>
-                            <th className="min-w-[130px] p-2.5">主键</th>
-                            <th className="min-w-[150px] p-2.5">水位字段</th>
+                            <th className="min-w-[155px] p-2.5">主键</th>
+                            <th className="min-w-[180px] p-2.5">水位字段</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y">
@@ -1792,13 +1899,16 @@ export function SyncPanel() {
                               </td>
                               <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
                                 {s.enabled ? (
-                                  <Input
-                                    className="h-7 w-32 font-mono text-[11.5px]"
+                                  <ColumnFieldSelect
+                                    className="h-7 w-36 font-mono text-[11.5px]"
                                     value={s.primaryKey}
-                                    onChange={(e) =>
+                                    columns={s.table.columns}
+                                    placeholder="选择主键"
+                                    prioritize="pk"
+                                    onChange={(v) =>
                                       setWizardStreams((prev) => ({
                                         ...prev,
-                                        [k]: { ...prev[k], primaryKey: e.target.value },
+                                        [k]: { ...prev[k], primaryKey: v },
                                       }))
                                     }
                                   />
@@ -1811,13 +1921,16 @@ export function SyncPanel() {
                               <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
                                 {s.mode === "incremental" ? (
                                   s.enabled ? (
-                                    <Input
-                                      className="h-7 w-36 font-mono text-[11.5px]"
+                                    <ColumnFieldSelect
+                                      className="h-7 w-44 font-mono text-[11.5px]"
                                       value={s.cursorField}
-                                      onChange={(e) =>
+                                      columns={s.table.columns}
+                                      placeholder="选择水位字段"
+                                      prioritize="time"
+                                      onChange={(v) =>
                                         setWizardStreams((prev) => ({
                                           ...prev,
-                                          [k]: { ...prev[k], cursorField: e.target.value },
+                                          [k]: { ...prev[k], cursorField: v },
                                         }))
                                       }
                                     />
@@ -2025,8 +2138,19 @@ export function SyncPanel() {
                   if (wizardStep === 0 && !wizardConn) {
                     return toast.error("请先选择或新建同步连接");
                   }
-                  if (wizardStep === 1 && !selectedWizardStreams.length && !manualTable.table.trim()) {
-                    return toast.error("请至少选择一张源表或手动填写表名");
+                  if (wizardStep === 1) {
+                    if (!selectedWizardStreams.length && !manualTable.table.trim()) {
+                      return toast.error("请至少选择一张源表或手动填写表名");
+                    }
+                    const missingCursor = selectedWizardStreams.find(
+                      (s) => s.mode === "incremental" && !s.cursorField.trim(),
+                    );
+                    if (missingCursor) {
+                      return toast.error(`请为 ${missingCursor.table.name} 选择水位字段，或将模式改为全量`);
+                    }
+                    if (!selectedWizardStreams.length && manualTable.mode === "incremental" && !manualTable.cursorField.trim()) {
+                      return toast.error("增量模式请填写水位字段，或切换为全量模式");
+                    }
                   }
                   setWizardStep((s) => s + 1);
                 }}
