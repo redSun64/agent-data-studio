@@ -260,9 +260,6 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
   const groupedModels = useMemo(() => {
     const keyword = q.trim().toLowerCase();
     const map = new Map<string, SqlModel[]>();
-    for (const f of folders) {
-      if (!keyword) map.set(f, []);
-    }
     for (const m of w.models) {
       if (keyword && ![m.name, m.folder, m.description].join(" ").toLowerCase().includes(keyword)) {
         continue;
