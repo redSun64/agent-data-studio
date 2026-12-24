@@ -1,0 +1,7 @@
+name: 'ads_ducklake'
+version: '1.0.0'
+config-version: 2
+profile: 'ads_ducklake'
+
+model-paths: ['models']
+test-paths: ['tests']

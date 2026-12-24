@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ads
+      POSTGRES_PASSWORD: ads_fixture_pw
+      POSTGRES_DB: ads_ducklake
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ads -d ads_ducklake"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  ducklake:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ads_ducklake
+      PGUSER: ads
+      PGPASSWORD: ads_fixture_pw
+      DUCKLAKE_WORKDIR: /work/work
+    volumes:
+      - ducklake-work:/work/work
+
+volumes:
+  ducklake-work:
