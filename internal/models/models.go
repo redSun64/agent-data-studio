@@ -26,15 +26,60 @@ import (
 )
 
 type Runner struct {
-	InputVersions  map[string]string
-	BizDate        string
+	InputVersions    map[string]string
+	BizDate          string
 	LogicalPeriod    string
+	Timezone         string
+	PeriodStart      string
+	PeriodEnd        string
 	BeforeCommitHook func(stage string)
-	Store          *store.Store
-	Engine         *engine.Engine
-	DataDir        string
-	DuckLake       *ducklake.Manager
-	TestCrashPoint string
+	Store            *store.Store
+	Engine           *engine.Engine
+	DataDir          string
+	DuckLake         *ducklake.Manager
+	TestCrashPoint   string
+}
+
+// dbtVars returns the immutable scheduling variables passed to the real dbt
+// child process. logical_period/period_start/period_end make hourly partitions
+// executable, not merely a label added to an API response.
+func (r *Runner) dbtVars() string {
+	vars := map[string]string{}
+	if r.BizDate != "" {
+		vars["bizdate"] = r.BizDate
+	}
+	if r.LogicalPeriod != "" {
+		vars["logical_period"] = r.LogicalPeriod
+	}
+	if r.PeriodStart != "" {
+		vars["period_start"] = r.PeriodStart
+	}
+	if r.PeriodEnd != "" {
+		vars["period_end"] = r.PeriodEnd
+	}
+	if len(vars) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(vars)
+	return string(b)
+}
+
+var dbtNodeStartRE = regexp.MustCompile(`(?i)\b\d+\s+of\s+\d+\s+START\b`)
+
+// runDBT streams dbt's real stdout. The test-only dbt_executing hold fires on
+// the NodeStart event while the dbt child is actually running, never after the
+// candidate artifacts have already been built.
+func (r *Runner) runDBT(ctx context.Context, runDir, dbtBin string, args []string) runner.Result {
+	var once sync.Once
+	var onLine func(string)
+	if r.BeforeCommitHook != nil {
+		onLine = func(line string) {
+			if dbtNodeStartRE.MatchString(line) {
+				once.Do(func() { r.BeforeCommitHook("dbt_executing") })
+			}
+		}
+	}
+	return runner.RunStream(ctx, 5*time.Minute, runDir, runner.SafeEnv(map[string]string{"DBT_PROFILES_DIR": runDir, "DBT_NO_PARTIAL_PARSE": "1"}), onLine, dbtBin, args...)
 }
 
 var activeBuilds sync.Map
@@ -768,11 +813,10 @@ func (r *Runner) buildTarget(ctx context.Context, wsID string, target model.SqlM
 	}
 	selection := "+" + target.Name
 	args := []string{"build", "--project-dir", runDir, "--profiles-dir", runDir, "--select", selection}
-	if r.BizDate != "" {
-		v, _ := json.Marshal(map[string]string{"bizdate": r.BizDate})
-		args = append(args, "--vars", string(v))
+	if vars := r.dbtVars(); vars != "" {
+		args = append(args, "--vars", vars)
 	}
-	res := runner.Run(ctx, 5*time.Minute, runDir, runner.SafeEnv(map[string]string{"DBT_PROFILES_DIR": runDir, "DBT_NO_PARTIAL_PARSE": "1"}), dbtBin, args...)
+	res := r.runDBT(ctx, runDir, dbtBin, args)
 	logText := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
 	manifestPath := filepath.Join(runDir, "target", "manifest.json")
 	resultsPath := filepath.Join(runDir, "target", "run_results.json")

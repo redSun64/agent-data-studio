@@ -150,14 +150,27 @@ def run():
     api("dagster/reconcile",{})
     def ledger():
         return [(x.get("dagsterRunId"),x["status"],x.get("outputVersionId")) for x in records(t)]
-    print("ledger before",ledger())
+    original=wait(lambda: next((x for x in records(t) if x.get("dagsterRunId")==h["runId"] and x["status"]=="success"),None),120)
+    check("dispatch_original_run_success",bool(original and original.get("outputVersionId")),
+          dict(runId=h["runId"],outputVersionId=(original or {}).get("outputVersionId")))
+    before=ledger()
+    print("ledger before",before)
+    replies=[]
     for i in range(2):
         code,obj=call(path(t)+"/run",payload,allowed=(200,201,409,422,500,503))
+        replies.append((code,obj))
         print("same key replay",code,obj)
-        print("ledger after",ledger())
-        if code in (200,201) and obj.get("dagsterRunId")==h["runId"]:return 0
         api("dagster/reconcile",{})
-    return 1
+    check("dispatch_same_key_reuses_original_run",
+          all(c in (200,201) and o.get("dagsterRunId")==h["runId"] for c,o in replies),
+          [(c,o.get("dagsterRunId"),o.get("error")) for c,o in replies])
+    after=ledger()
+    check("dispatch_no_duplicate_run_or_ledger",
+          len(after)==1 and len({x[0] for x in after})==1 and after==before and
+          len([x for x in after if x[1]=="success"])==1,
+          dict(before=before,after=after))
+    print("FAILED:",sorted(failures),flush=True)
+    return int(bool(failures))
 if __name__ == "__main__":
     if not (root / "docker-compose.yml").is_file() or not (root / "dagster/factory.py").exists():
         sys.exit("Run in the Agent Data Studio repository root")

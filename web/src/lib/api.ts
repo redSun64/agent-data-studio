@@ -620,7 +620,7 @@ export const api = {
     ),
   trialTask: (
     ws: string,
-    payload: { taskId?: string; taskIds?: string[]; bizDate?: string; mode?: "single" | "with_upstream" | "flow" },
+    payload: { taskId?: string; taskIds?: string[]; bizDate?: string; logicalPeriod?: string; mode?: "single" | "with_upstream" | "flow" },
   ) =>
     request<{
       trialId: string;
@@ -634,9 +634,11 @@ export const api = {
         status: string;
         durationMs: number;
         bizDate?: string;
+        logicalPeriod?: string;
         plannedAtUtc?: string;
         outputAssetId?: string;
         outputVersionId?: string;
+        rowCount?: number;
         blockedBy?: string;
         error?: string;
         logText?: string;
@@ -644,6 +646,7 @@ export const api = {
       status: string;
       durationMs: number;
       bizDate: string;
+      logicalPeriod?: string;
       plannedAtUtc: string;
       outputAssetId?: string;
       outputVersionId?: string;

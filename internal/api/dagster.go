@@ -180,6 +180,29 @@ func (s *Server) handleDagsterListExecutions(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"executions": list})
 }
 
+// handleDagsterListAttempts exposes the real Dagster run/attempt chain for one
+// business execution key. This is distinct from the unique business ledger row.
+func (s *Server) handleDagsterListAttempts(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	execKey := strings.TrimSpace(r.URL.Query().Get("execKey"))
+	if execKey == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "execKey 必填")
+		return
+	}
+	attempts, err := s.store.ListDagsterExecutionAttempts(r.Context(), execKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	filtered := make([]store.DagsterExecutionAttempt, 0, len(attempts))
+	for _, a := range attempts {
+		if a.WorkspaceID == ws.ID {
+			filtered = append(filtered, a)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"execKey": execKey, "attempts": filtered})
+}
+
 func (s *Server) handleDagsterRunLogs(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runId")
 	if !s.dg.Enabled() {

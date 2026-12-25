@@ -3,13 +3,20 @@ package model
 // RunContext captures the immutable scheduling/parameter snapshot shared across
 // manual runs, trial runs, scheduled runs, retries, and backfills.
 type RunContext struct {
-	PlannedAt      string            `json:"plannedAt"`
-	Timezone       string            `json:"timezone"`
-	BizDate        string            `json:"bizDate"`        // YYYY-MM-DD
-	BizDateCompact string            `json:"bizDateCompact"` // YYYYMMDD
-	BizStart       string            `json:"bizStart"`       // local 00:00:00 RFC3339 with offset
-	BizEnd         string            `json:"bizEnd"`         // next day local 00:00:00 RFC3339 with offset
-	Params         map[string]string `json:"params,omitempty"`
+	PlannedAt      string `json:"plannedAt"`
+	Timezone       string `json:"timezone"`
+	BizDate        string `json:"bizDate"`        // YYYY-MM-DD
+	BizDateCompact string `json:"bizDateCompact"` // YYYYMMDD
+	BizStart       string `json:"bizStart"`       // local 00:00:00 RFC3339 with offset
+	BizEnd         string `json:"bizEnd"`         // next day local 00:00:00 RFC3339 with offset
+	// LogicalPeriod is the canonical hour/day partition key (e.g.
+	// 2026-12-25-08:00). PeriodStart/End are the actual data window used by
+	// sync filters and dbt models; they are distinct from the business-day
+	// window above so T-1 business dates can still consume an hourly partition.
+	LogicalPeriod string            `json:"logicalPeriod,omitempty"`
+	PeriodStart   string            `json:"periodStart,omitempty"`
+	PeriodEnd     string            `json:"periodEnd,omitempty"`
+	Params        map[string]string `json:"params,omitempty"`
 }
 
 // SyncFilterNode is either a logical group ("AND" / "OR") or a leaf predicate.

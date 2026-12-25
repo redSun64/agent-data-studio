@@ -837,7 +837,11 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                         pk, biz = logical_period_for_firing(task_obj, firing_utc)
                         # D2: Re-check real-time enabled state in Studio (fail closed!)
                         live_map = fetch_live_state()
-                        if not is_task_live_enabled(live_map, ws_id_val, task_obj["taskId"]):
+                        # P1-04: native Schedule and dependency Sensor share the
+                        # exact same pause-window rule. This matters when a
+                        # pause/resume straddles a firing boundary before the
+                        # schedule tick is evaluated.
+                        if is_task_paused_at(live_map, ws_id_val, task_obj["taskId"], firing_utc):
                             return SkipReason(f"任务「{task_obj.get('name')}」已暂停（实时状态）")
                         exec_key = f"sched:{ws_id_val}:{task_obj['taskId']}:{pk}"
                         if upstream_info:

@@ -187,6 +187,10 @@ export function DagsterPlanCard({ wsId, bizDate }: { wsId: string; bizDate?: str
   if (!status?.enabled) {
     return null;
   }
+  const syncPending = Boolean(
+    status.state?.activeReleaseId &&
+      (status.state.loadedReleaseId !== status.state.activeReleaseId || status.state.lastSyncError),
+  );
 
   return (
     <div className="rounded-xl border bg-card">
@@ -202,14 +206,14 @@ export function DagsterPlanCard({ wsId, bizDate }: { wsId: string; bizDate?: str
               生效版本 {status.state.activeReleaseId}
             </span>
           )}
-          {status.state?.loadedReleaseId && status.state.loadedReleaseId !== status.state.activeReleaseId && (
+          {syncPending && (
             <Badge variant="outline" className="border-amber-500/50 text-[10.5px] text-amber-700 dark:text-amber-300">
               待同步
             </Badge>
           )}
         </div>
         <div className="flex items-center gap-1.5">
-          {status.state?.loadedReleaseId !== status.state?.activeReleaseId && status.state?.activeReleaseId && (
+          {syncPending && (
             <Button size="xs" variant="outline" disabled={reconciling} onClick={() => void reconcileNow()}>
               <RefreshCw className="h-3 w-3" /> {reconciling ? "对账中…" : "对账同步"}
             </Button>
@@ -222,6 +226,11 @@ export function DagsterPlanCard({ wsId, bizDate }: { wsId: string; bizDate?: str
       {status.healthError && (
         <div className="border-b bg-destructive/5 px-4 py-1.5 text-[11.5px] text-destructive">
           {status.healthError}
+        </div>
+      )}
+      {status.state?.lastSyncError && (
+        <div className="border-b bg-amber-500/5 px-4 py-1.5 text-[11.5px] text-amber-700 dark:text-amber-300">
+          尚未完全生效：{status.state.lastSyncError}
         </div>
       )}
       {plans.length === 0 ? (

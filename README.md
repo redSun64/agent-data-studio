@@ -30,6 +30,8 @@
   - 声明式 Python 工厂按不可变发布快照生成资产（稳定 `outputId`）、分区（hourly/daily）、调度与依赖就绪传感器；
   - 两阶段候选加载校验、CAS 修订提交、幂等执行账本（`dagster_executions`）、只读未来计划叠加真实 Run 与资产血缘闭环；
   - 已移除 `internal/workflow` 与 `go-workflows` 依赖；旧工作流历史记录表保持只读可查。
+  - 重启恢复：手动请求先持久化分组启动计划；Studio 在 Dagster 已创建 Run 后中断时，对账按真实 Run tags 找回原 Run 并恢复链接/响应，同键复用、异参 409，不重复派发；执行账本与真实 Run attempt 分表保存。
+  - 试跑使用真实逻辑周期窗口：小时任务必须传 `logicalPeriod`，周期进入 dlt 过滤、RunContext 与 dbt vars；隔离试跑不污染正式资产与水位。
 - **双面隔离 MCP 与声明式治理**：
   - **业务 MCP**（`/mcp/{wsSlug}/{endpointSlug}`）：官方 MCP Go SDK（Streamable HTTP），Endpoint Token 鉴权，发布快照固定工具与数据资产版本，支持一键回滚与令牌立即吊销；
   - **Control MCP**（`/control-mcp/{wsSlug}`）：独立工作空间 API Key（`ads_ctl_`），供 AI Agent 发现元数据、校验/dry-run、提交草稿至人工审核队列（Agent 不能直接发布或审批）；

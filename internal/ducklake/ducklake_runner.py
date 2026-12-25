@@ -22,6 +22,7 @@ import json
 import os
 import sqlite3
 import sys
+import time as time_module
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -523,6 +524,37 @@ def do_publish(cfg: dict) -> dict:
                     publish_entry(con, e, mode, pk)
                 insert_ledger_row(con, e, e["entry_key"], publication_id)
             set_commit_message(con, publication_id)
+            hold_stage = cfg.get("hold_stage") or ""
+            if hold_stage:
+                if not cfg.get("test_fault_enabled") or not os.environ.get("ADS_DUCKLAKE_ENABLE_FAULT_INJECT") == "1":
+                    raise RuntimeError("故障等待仅在显式测试开关下可用")
+                if hold_stage != "sync_writing":
+                    raise RuntimeError(f"未知写入故障等待阶段: {hold_stage}")
+                hold_dir = Path(cfg.get("hold_dir") or "")
+                if not str(hold_dir):
+                    raise RuntimeError("故障等待缺少 hold_dir")
+                hold_dir.mkdir(parents=True, exist_ok=True)
+                marker = {
+                    "stage": hold_stage,
+                    "publicationId": publication_id,
+                    "pid": os.getpid(),
+                    "at": datetime.utcnow().isoformat() + "Z",
+                    "entries": [
+                        {
+                            "table": e.get("table"),
+                            "entryKey": e.get("entry_key"),
+                            "candidateHash": e.get("candidate_hash"),
+                        }
+                        for e in entries
+                    ],
+                }
+                tmp_marker = hold_dir / "hold.json.tmp"
+                tmp_marker.write_text(json.dumps(marker, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_marker, hold_dir / "hold.json")
+                # Hold while the real DuckLake transaction is uncommitted and
+                # the data/ledger writes are already present in this process.
+                while True:
+                    time_module.sleep(1)
             if crash_point == "before_commit":
                 # Abrupt exit while the DuckLake transaction is uncommitted.
                 os._exit(EXIT_BEFORE_COMMIT)

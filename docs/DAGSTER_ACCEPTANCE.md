@@ -2,6 +2,11 @@
 
 最新结果见 [当前交接](CURRENT_HANDOFF.md) 和 [待办](TODO.md)。下表用于下一轮回填。历史结果不能代替修复后的复测。
 
+## 2026-12-25 收尾轮实测摘要（最终构建）
+
+- **通过**：P0-01 `dispatch.py`；P0-02 `faults.py` 八项 + `check_06.py`；P1 小时试跑 `trial.py`；D1–D8 两轮独立空卷；R01–R04 两轮独立空卷；`daily.py` T-1/T+0；`verify_dagster_e2e.py` failures=0；Go 全量测试 + vet；前端构建 + 4 项测试；浏览器工作流/试跑/资产/调度实操。
+- **未完成**：严格场景 03 双周期本轮未重跑（用户明确不做两小时自然等待）；N01 `cold_start.py`；R05–R11、N02–N07 的全量实机矩阵；场景 01/02/04/05/07/08 的完整浏览器逐项与 MCP 固定版本实际调用。不能把本摘要当作八项全部通过。
+
 ## 复现
 
 使用专用本地 Docker 主机、Compose v2 和 Python 3.11+。先按 [启动说明](DAGSTER_ARCHITECTURE.md) 设置内部 Token 并构建 studio 和 dagster-code，准备 postgres:18-alpine 镜像。在仓库根目录逐条运行，记录命令、退出码、构建版本、镜像摘要和原始日志。

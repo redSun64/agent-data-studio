@@ -15,7 +15,6 @@ import (
 
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/policy"
-	"github.com/redSun64/agent-data-studio/internal/runner"
 	"github.com/redSun64/agent-data-studio/internal/store"
 )
 
@@ -133,9 +132,6 @@ func (r *Runner) resumeLakeBuild(ctx context.Context, ws model.Workspace, target
 			_ = r.DuckLake.RecordConflict(ctx, ws.ID, pub, cerr)
 			return model.ModelBuild{}, cerr
 		}
-	}
-	if r.BeforeCommitHook != nil {
-		r.BeforeCommitHook("dbt_executing")
 	}
 	confirmed, err := r.DuckLake.PublishModelPublication(ctx, ws, pub, r.TestCrashPoint)
 	build, berr := r.Store.GetModelBuild(ctx, ws.ID, pub.BuildID)
@@ -355,11 +351,10 @@ func (r *Runner) buildTargetDuckLake(ctx context.Context, ws model.Workspace, ta
 	}
 	selection := "+" + target.Name
 	args := []string{"build", "--project-dir", runDir, "--profiles-dir", runDir, "--select", selection}
-	if r.BizDate != "" {
-		v, _ := json.Marshal(map[string]string{"bizdate": r.BizDate})
-		args = append(args, "--vars", string(v))
+	if vars := r.dbtVars(); vars != "" {
+		args = append(args, "--vars", vars)
 	}
-	res := runner.Run(ctx, 5*time.Minute, runDir, runner.SafeEnv(map[string]string{"DBT_PROFILES_DIR": runDir, "DBT_NO_PARTIAL_PARSE": "1"}), dbtBin, args...)
+	res := r.runDBT(ctx, runDir, dbtBin, args)
 	logText := strings.TrimSpace(res.Stdout + "\n" + res.Stderr)
 	manifestPath := filepath.Join(runDir, "target", "manifest.json")
 	resultsPath := filepath.Join(runDir, "target", "run_results.json")
@@ -569,9 +564,6 @@ func (r *Runner) buildTargetDuckLake(ctx context.Context, ws model.Workspace, ta
 	build.DurationMs = time.Since(start).Milliseconds()
 	if err := r.Store.UpdateModelBuild(ctx, build); err != nil {
 		return finishFailure("failed", "持久化构建产物失败: "+err.Error(), logText, runDir)
-	}
-	if r.BeforeCommitHook != nil {
-		r.BeforeCommitHook("dbt_executing")
 	}
 	confirmed, err := r.DuckLake.PublishModelPublication(ctx, ws, pub, r.TestCrashPoint)
 	if err != nil {

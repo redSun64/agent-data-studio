@@ -166,6 +166,8 @@ export function FlowPage() {
   const runIdemKeyRef = useRef("");
   const [trialOpen, setTrialOpen] = useState(false);
   const [trialScope, setTrialScope] = useState<"single" | "with_upstream" | "flow">("flow");
+  const [trialBizDate, setTrialBizDate] = useState("");
+  const [trialHour, setTrialHour] = useState("00");
   const [trialResult, setTrialResult] = useState<TrialResponse | null>(null);
   const [trialError, setTrialError] = useState("");
   const [pauseOpen, setPauseOpen] = useState(false);
@@ -995,6 +997,18 @@ export function FlowPage() {
       return;
     }
     setTrialScope(active && stepTaskById[active] ? "with_upstream" : "flow");
+    const primary =
+      active && stepTaskById[active]
+        ? stepTaskById[active]
+        : (f.steps.map((s) => stepTaskById[s.id]).find(Boolean) ?? null);
+    const def = defaultPeriodForTask({
+      scheduleMode: primary?.scheduleMode,
+      cron: primary?.cron,
+      timezone: primary?.timezone,
+      bizDateOffsetDays: primary?.bizDateOffsetDays,
+    });
+    setTrialBizDate(def.bizDate);
+    setTrialHour(def.hour);
     setTrialResult(null);
     setTrialError("");
     setTrialOpen(true);
@@ -1015,7 +1029,18 @@ export function FlowPage() {
     setTrialError("");
     setTrialResult(null);
     try {
-      const res = await api.trialTask(w.id, { taskIds: targetIds, bizDate: date, mode: trialScope });
+      const primary =
+        trialScope !== "flow" && active && stepTaskById[active]
+          ? stepTaskById[active]
+          : (f.steps.map((s) => stepTaskById[s.id]).find(Boolean) ?? null);
+      const frequency = inferPeriodFrequency(primary?.scheduleMode, primary?.cron);
+      const logicalPeriod = buildLogicalPeriod(frequency, trialBizDate, trialHour);
+      const res = await api.trialTask(w.id, {
+        taskIds: targetIds,
+        bizDate: trialBizDate,
+        logicalPeriod: logicalPeriod || undefined,
+        mode: trialScope,
+      });
       setTrialResult(res);
       const itemList = res.items || [];
       const summary =
@@ -2449,29 +2474,41 @@ export function FlowPage() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-[12.5px]">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <Label className="text-[12px]">试跑范围</Label>
-                <Select value={trialScope} onValueChange={(v) => setTrialScope(v as "single" | "with_upstream" | "flow")}>
-                  <SelectTrigger className="h-8 text-[12px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="single" disabled={!active || !stepTaskById[active]}>
-                      当前节点{active && stepTaskById[active] ? `（${stepTaskById[active].name}）` : ""}
-                    </SelectItem>
-                    <SelectItem value="with_upstream" disabled={!active || !stepTaskById[active]}>
-                      当前节点连同上游
-                    </SelectItem>
-                    <SelectItem value="flow">完整流程（全部节点）</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1">
-                <Label className="text-[12px]">业务日</Label>
-                <Input type="date" className="h-8 font-mono text-[12px]" value={date} onChange={(e) => pick(e.target.value)} />
-              </div>
+            <div className="space-y-1">
+              <Label className="text-[12px]">试跑范围</Label>
+              <Select value={trialScope} onValueChange={(v) => setTrialScope(v as "single" | "with_upstream" | "flow")}>
+                <SelectTrigger className="h-8 text-[12px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="single" disabled={!active || !stepTaskById[active]}>
+                    当前节点{active && stepTaskById[active] ? `（${stepTaskById[active].name}）` : ""}
+                  </SelectItem>
+                  <SelectItem value="with_upstream" disabled={!active || !stepTaskById[active]}>
+                    当前节点连同上游
+                  </SelectItem>
+                  <SelectItem value="flow">完整流程（全部节点）</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
+            {(() => {
+              const primary =
+                trialScope !== "flow" && active && stepTaskById[active]
+                  ? stepTaskById[active]
+                  : (f.steps.map((s) => stepTaskById[s.id]).find(Boolean) ?? null);
+              return (
+                <PeriodPicker
+                  frequency={inferPeriodFrequency(primary?.scheduleMode, primary?.cron)}
+                  timezone={primary?.timezone || "Asia/Shanghai"}
+                  bizDate={trialBizDate}
+                  hour={trialHour}
+                  onChange={(next) => {
+                    setTrialBizDate(next.bizDate);
+                    setTrialHour(next.hour);
+                  }}
+                />
+              );
+            })()}
 
             {trialError && (
               <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-[12px] text-destructive">
@@ -2521,7 +2558,7 @@ export function FlowPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => setTrialOpen(false)}>关闭</Button>
-            <Button size="sm" disabled={busy || !date} onClick={() => void executeUnifiedTrial()}>
+            <Button size="sm" disabled={busy || !trialBizDate} onClick={() => void executeUnifiedTrial()}>
               <Play className="h-3.5 w-3.5" /> {busy ? "试跑中…" : "开始隔离试跑"}
             </Button>
           </DialogFooter>

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -95,12 +97,13 @@ type Orchestrator struct {
 	Notify        func(wsID, typ string, data any)
 	Audit         func(wsID, category, level, actor, action, target string, durationMs int64, detail string)
 
-	mu        sync.Mutex
-	wsWriteMu map[string]*sync.Mutex
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	started   bool
+	mu              sync.Mutex
+	wsWriteMu       map[string]*sync.Mutex
+	manualReqMu     map[string]*sync.Mutex
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	started         bool
 	AllowTestFaults bool
 	// PublishProbeHook is called right after Phase 2 candidate probe returns (for deterministic D4 race testing).
 	PublishProbeHook func(wsID, candidateID string)
@@ -118,6 +121,48 @@ type TestHookSpec struct {
 	TaskID        string `json:"taskId"`        // optional task filter
 	LogicalPeriod string `json:"logicalPeriod"` // optional logicalPeriod filter
 	ReleaseAfter  int    `json:"releaseAfter"`  // optional auto-release timeout seconds (default 300)
+}
+
+// manualGroupPlan is one immutable Dagster job group inside a manual request.
+// A multi-task request may span hourly/daily jobs, so recovery must be per
+// group rather than assuming one Run per request.
+type manualGroupPlan struct {
+	LaunchKey     string     `json:"launchKey"`
+	JobName       string     `json:"jobName"`
+	TaskIDs       []string   `json:"taskIds"`
+	AssetKeys     [][]string `json:"assetKeys"`
+	LogicalPeriod string     `json:"logicalPeriod"`
+	BizDate       string     `json:"bizDate"`
+	Frequency     string     `json:"frequency"`
+}
+
+// manualRequestPlan is persisted before the first Dagster launch. It contains
+// no secrets and lets a restarted Studio determine exactly which groups were
+// intended and which real Runs already exist.
+type manualRequestPlan struct {
+	ReleaseID string            `json:"releaseId"`
+	RequestID string            `json:"requestId"`
+	ExecKey   string            `json:"execKey"`
+	Mode      string            `json:"mode"`
+	TestFault string            `json:"testFault,omitempty"`
+	TaskIDs   []string          `json:"taskIds"`
+	Warnings  []string          `json:"warnings"`
+	Groups    []manualGroupPlan `json:"groups"`
+}
+
+func (o *Orchestrator) manualRequestLock(wsID, reqID string) *sync.Mutex {
+	key := wsID + "\x00" + reqID
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.manualReqMu == nil {
+		o.manualReqMu = map[string]*sync.Mutex{}
+	}
+	m, ok := o.manualReqMu[key]
+	if !ok {
+		m = &sync.Mutex{}
+		o.manualReqMu[key] = m
+	}
+	return m
 }
 
 func (o *Orchestrator) ArmTestHook(spec TestHookSpec) string {
@@ -471,6 +516,11 @@ func (o *Orchestrator) ReconcileAll(ctx context.Context) {
 	if !o.Enabled() {
 		return
 	}
+	// P0-01: finish manual requests whose Dagster Run was persisted before
+	// Studio could save the link/response. This must happen even if the
+	// subsequent release/schedule metadata query is temporarily unavailable.
+	o.recoverLaunchingManualRequests(ctx)
+
 	workspaces, err := o.Store.ListWorkspaces(ctx)
 	if err != nil {
 		return
@@ -510,7 +560,6 @@ func (o *Orchestrator) ReconcileAll(ctx context.Context) {
 		}
 		meta = reloaded
 	}
-	schedStates, _ := o.Client.ListSchedules(ctx)
 	for _, ws := range workspaces {
 		st, gerr := o.Store.GetDagsterState(ctx, ws.ID)
 		if gerr != nil || st.ActiveReleaseID == "" {
@@ -520,41 +569,44 @@ func (o *Orchestrator) ReconcileAll(ctx context.Context) {
 		if loadedID == "" && len(workspaces) == 1 {
 			loadedID = meta.ReleaseID
 		}
-		if loadedID == st.ActiveReleaseID {
-			_ = o.Store.SetDagsterLoaded(ctx, ws.ID, loadedID, "")
-			_ = o.Store.UpdateDagsterReleaseStatus(ctx, loadedID, "active", true, "")
+		if loadedID != st.ActiveReleaseID {
+			msg := fmt.Sprintf("Dagster 尚未加载目标版本（target=%s loaded=%s）", st.ActiveReleaseID, loadedID)
+			_ = o.Store.SetDagsterLoaded(ctx, ws.ID, loadedID, msg)
+			_ = o.Store.UpdateDagsterReleaseStatus(ctx, st.ActiveReleaseID, "sync_pending", false, msg)
+			continue
 		}
-		// Reconcile per-task schedule running/stopped states against Studio's enabled flag.
-		tasks, _ := o.Store.ListScheduledTasks(ctx, ws.ID)
-		for _, t := range tasks {
-			if t.PublishedRevision <= 0 || t.ScheduleMode != "cron" {
-				continue
-			}
-			sname := o.ScheduleNameFor(ws.Slug, t.ID)
-			curStatus, ok := schedStates[sname]
-			if !ok {
-				continue
-			}
-			want := "STOPPED"
-			if t.Enabled {
-				want = "RUNNING"
-			}
-			if curStatus != want {
-				var serr error
-				if want == "RUNNING" {
-					serr = o.Client.StartSchedule(ctx, sname)
-				} else {
-					serr = o.Client.StopSchedule(ctx, sname)
-				}
-				if serr != nil {
-					slog.Warn("dagster schedule reconcile failed", "schedule", sname, "want", want, "err", serr)
-				}
-			}
+
+		// P1-03: A Release is effective ONLY when the target snapshot is loaded,
+		// every expected Schedule exists, and every RUNNING/STOPPED state has
+		// been verified after any corrective toggle. Missing schedules, query
+		// failures, start failures and stop failures all keep sync_pending.
+		tasks, terr := o.Store.ListScheduledTasks(ctx, ws.ID)
+		if terr != nil {
+			msg := fmt.Sprintf("读取任务调度状态失败: %v", terr)
+			_ = o.Store.SetDagsterLoaded(ctx, ws.ID, loadedID, msg)
+			_ = o.Store.UpdateDagsterReleaseStatus(ctx, st.ActiveReleaseID, "sync_pending", false, msg)
+			continue
+		}
+		issues, changed := o.reconcileSchedules(ctx, ws, tasks)
+		if changed {
+			// Re-query after toggles; a successful mutation response alone is
+			// not proof that Dagster persisted the desired instigation state.
+			issues = append(issues, o.verifySchedules(ctx, ws, tasks)...)
+		}
+		if len(issues) > 0 {
+			msg := "Dagster 调度状态尚未完全生效: " + strings.Join(issues, "; ")
+			_ = o.Store.SetDagsterLoaded(ctx, ws.ID, loadedID, msg)
+			_ = o.Store.UpdateDagsterReleaseStatus(ctx, st.ActiveReleaseID, "sync_pending", false, msg)
+		} else {
+			_ = o.Store.SetDagsterLoaded(ctx, ws.ID, loadedID, "")
+			_ = o.Store.UpdateDagsterReleaseStatus(ctx, st.ActiveReleaseID, "active", true, "")
 		}
 	}
 	// R10/06: Reconcile stale in-flight 'running' executions against Dagster's real terminal status
 	// (marks failed/canceled if Studio crashed or restarted mid-flight; never overwrites committed success).
-	cutoff := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	// Query all recently-running rows too: an explicit restart/reconcile must
+	// converge a killed Studio-side execution promptly, not wait two minutes.
+	cutoff := time.Now().UTC().Add(-5 * time.Second).Format(time.RFC3339)
 	if stale, serr := o.Store.ListStaleRunningDagsterExecutions(ctx, cutoff, 50); serr == nil {
 		for _, ex := range stale {
 			if ex.DagsterRunID == "" {
@@ -580,6 +632,76 @@ func (o *Orchestrator) ReconcileAll(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// reconcileSchedules applies only schedule state mutations. It returns all
+// unresolved problems (including missing Schedule definitions) and whether a
+// mutation was attempted, so the caller can re-query and verify.
+func (o *Orchestrator) reconcileSchedules(ctx context.Context, ws model.Workspace, tasks []model.ScheduledTask) ([]string, bool) {
+	schedStates, err := o.Client.ListSchedules(ctx)
+	if err != nil {
+		return []string{"Schedule 状态查询失败: " + err.Error()}, false
+	}
+	issues := []string{}
+	changed := false
+	for _, t := range tasks {
+		if t.PublishedRevision <= 0 || t.ScheduleMode != "cron" {
+			continue
+		}
+		sname := o.ScheduleNameFor(ws.Slug, t.ID)
+		curStatus, ok := schedStates[sname]
+		if !ok {
+			issues = append(issues, fmt.Sprintf("Schedule %s 不存在", sname))
+			continue
+		}
+		want := "STOPPED"
+		if t.Enabled {
+			want = "RUNNING"
+		}
+		if curStatus == want {
+			continue
+		}
+		changed = true
+		var serr error
+		if want == "RUNNING" {
+			serr = o.Client.StartSchedule(ctx, sname)
+		} else {
+			serr = o.Client.StopSchedule(ctx, sname)
+		}
+		if serr != nil {
+			issues = append(issues, fmt.Sprintf("Schedule %s 设置 %s 失败: %v", sname, want, serr))
+		}
+	}
+	return issues, changed
+}
+
+// verifySchedules re-reads Dagster's authoritative Schedule states after a
+// toggle. Missing/query errors are reported, never ignored.
+func (o *Orchestrator) verifySchedules(ctx context.Context, ws model.Workspace, tasks []model.ScheduledTask) []string {
+	schedStates, err := o.Client.ListSchedules(ctx)
+	if err != nil {
+		return []string{"Schedule 状态复核失败: " + err.Error()}
+	}
+	issues := []string{}
+	for _, t := range tasks {
+		if t.PublishedRevision <= 0 || t.ScheduleMode != "cron" {
+			continue
+		}
+		sname := o.ScheduleNameFor(ws.Slug, t.ID)
+		want := "STOPPED"
+		if t.Enabled {
+			want = "RUNNING"
+		}
+		cur, ok := schedStates[sname]
+		if !ok {
+			issues = append(issues, fmt.Sprintf("Schedule %s 复核时不存在", sname))
+			continue
+		}
+		if cur != want {
+			issues = append(issues, fmt.Sprintf("Schedule %s 复核状态为 %s（期望 %s）", sname, cur, want))
+		}
+	}
+	return issues
 }
 
 func (o *Orchestrator) freezeTaskSnapshotTx(ctx context.Context, tx *sql.Tx, wsID string, t model.ScheduledTask) (ReleaseTask, error) {
@@ -1291,6 +1413,18 @@ func (o *Orchestrator) ExecuteNode(ctx context.Context, req ExecuteRequest) Exec
 	// Rule 5: Check committed ledger FIRST before touching source or DuckLake!
 	existing, gerr := o.Store.GetDagsterExecution(ctx, execKey)
 	if gerr == nil && existing.Status == "success" {
+		// A real Dagster reexecution can reuse a committed business result (for
+		// example after a lost HTTP response). Keep that run in the attempt
+		// ledger even though no data is written again.
+		if req.DagsterRunID != "" && req.DagsterRunID != existing.DagsterRunID {
+			if attempt, aerr := o.Store.StartDagsterExecutionAttempt(ctx, store.DagsterExecutionAttempt{
+				ExecKey: execKey, DagsterRunID: req.DagsterRunID, WorkspaceID: req.WorkspaceID,
+				TaskID: existing.TaskID, StartedAt: enteredAt,
+			}, req.Attempt); aerr == nil && attempt > 0 {
+				_ = o.Store.FinishDagsterExecutionAttempt(ctx, execKey, req.DagsterRunID,
+					"success", "", existing.OutputVersionID, existing.RowCount)
+			}
+		}
 		return ExecuteResponse{
 			OK:              true,
 			Reused:          true,
@@ -1508,6 +1642,16 @@ func (o *Orchestrator) ExecuteNode(ctx context.Context, req ExecuteRequest) Exec
 		Status: "running", HasStartState: hasStart, StartWatermark: startWM, StartAssetID: startAsset,
 		BoundInputs: boundJSON, StartedAt: enteredAt,
 	}
+	// P1-05: preserve every real Dagster run attempt separately. The business
+	// execution row (exec_key) stays unique; a reexecution/new run increments
+	// the attempt chain and never masquerades as a second business execution.
+	if attempt, aerr := o.Store.StartDagsterExecutionAttempt(ctx, store.DagsterExecutionAttempt{
+		ExecKey: execKey, DagsterRunID: req.DagsterRunID, WorkspaceID: req.WorkspaceID,
+		TaskID: frozenTask.TaskID, StartedAt: enteredAt,
+	}, req.Attempt); aerr == nil && attempt > 0 {
+		rec.Attempt = attempt
+		req.Attempt = attempt
+	}
 	_ = o.Store.UpsertDagsterExecution(ctx, rec)
 
 	// Build RunContext strictly from logicalPeriod/bizDate/timezone (never wall clock!).
@@ -1527,12 +1671,16 @@ func (o *Orchestrator) ExecuteNode(ctx context.Context, req ExecuteRequest) Exec
 			plannedUTC = t.UTC()
 		}
 	}
-	rc, _ := syncfilter.BuildRunContext(plannedUTC, frozenTask.Timezone, req.BizDate, frozenTask.BizDateOffsetDays)
+	rc, _ := syncfilter.BuildRunContextWithPeriod(plannedUTC, frozenTask.Timezone, req.BizDate, frozenTask.BizDateOffsetDays, req.LogicalPeriod)
 
-	runKey := fmt.Sprintf("dg-%s-a%d", SanitizeIdent(execKey), req.Attempt)
+	// One business execution keeps one stable staging/publication run key across
+	// all real Dagster attempts. Attempts are recorded separately in
+	// dagster_execution_attempts; changing runKey here would create a second
+	// pending publication instead of resuming the interrupted one.
+	runKey := fmt.Sprintf("dg-%s", SanitizeIdent(execKey))
 	if len(runKey) > 90 {
 		sum := sha256.Sum256([]byte(execKey))
-		runKey = fmt.Sprintf("dg-%s-a%d", hex.EncodeToString(sum[:12]), req.Attempt)
+		runKey = fmt.Sprintf("dg-%s", hex.EncodeToString(sum[:12]))
 	}
 
 	var outAssetID, outVerID, batchID, logText string
@@ -1569,7 +1717,18 @@ func (o *Orchestrator) ExecuteNode(ctx context.Context, req ExecuteRequest) Exec
 				})
 			}
 		}
-		outcome, err := r.Run(ctx, req.WorkspaceID, frozenTask.RefID, runKey)
+		runCtx := ctx
+		// Fault injection is a one-time first-attempt action. A Dagster
+		// reexecution inherits the original run tags, but must not be held
+		// again; otherwise recovery would never be able to resume the pending
+		// DuckLake publication.
+		if o.AllowTestFaults && req.TestFault == "hold_sync_writing" && gerr != nil {
+			holdDir := filepath.Join(o.DataDir, "test-faults", SanitizeIdent(execKey))
+			if mkerr := os.MkdirAll(holdDir, 0o700); mkerr == nil {
+				runCtx = ducklake.WithTestHold(runCtx, "sync_writing", holdDir)
+			}
+		}
+		outcome, err := r.Run(runCtx, req.WorkspaceID, frozenTask.RefID, runKey)
 		batchID = outcome.Batch.ID
 		logText = outcome.Batch.LogText
 		if err != nil {
@@ -1597,6 +1756,7 @@ func (o *Orchestrator) ExecuteNode(ctx context.Context, req ExecuteRequest) Exec
 		r := &models.Runner{
 			Store: o.Store, Engine: o.SQLEngine, DataDir: o.DataDir, DuckLake: o.DuckLake,
 			InputVersions: boundInputs, BizDate: rc.BizDate, LogicalPeriod: req.LogicalPeriod,
+			Timezone: rc.Timezone, PeriodStart: rc.PeriodStart, PeriodEnd: rc.PeriodEnd,
 		}
 		if o.AllowTestFaults {
 			r.BeforeCommitHook = func(stage string) {
@@ -1648,6 +1808,7 @@ func (o *Orchestrator) ExecuteNode(ctx context.Context, req ExecuteRequest) Exec
 	if execErr != nil {
 		rec.Status = "failed"
 		rec.Error = execErr.Error()
+		_ = o.Store.FinishDagsterExecutionAttempt(context.Background(), execKey, req.DagsterRunID, "failed", rec.Error, outVerID, rowCount)
 		_ = o.Store.UpsertDagsterExecution(context.Background(), rec)
 		if o.Notify != nil {
 			o.Notify(req.WorkspaceID, "dagster_execution", rec)
@@ -1672,6 +1833,7 @@ func (o *Orchestrator) ExecuteNode(ctx context.Context, req ExecuteRequest) Exec
 	rec.Outputs = outs
 	rec.Status = "success"
 	rec.Error = ""
+	_ = o.Store.FinishDagsterExecutionAttempt(context.Background(), execKey, req.DagsterRunID, "success", "", outVerID, rowCount)
 	_ = o.Store.UpsertDagsterExecution(context.Background(), rec)
 	if o.Notify != nil {
 		o.Notify(req.WorkspaceID, "dagster_execution", rec)
@@ -2072,10 +2234,10 @@ func (o *Orchestrator) PreviewPublish(ctx context.Context, req scheduler.Publish
 		})
 	}
 	return map[string]any{
-		"engine":    "dagster",
-		"taskIds":   taskIDs,
-		"items":     items,
-		"conflicts": conflicts,
+		"engine":     "dagster",
+		"taskIds":    taskIDs,
+		"items":      items,
+		"conflicts":  conflicts,
 		"canPublish": len(conflicts) == 0,
 	}, nil
 }
@@ -2162,6 +2324,21 @@ func (o *Orchestrator) LaunchManualRun(ctx context.Context, wsID string, taskIDs
 	hashSum := sha256.Sum256(hashBytes)
 	reqHash := hex.EncodeToString(hashSum[:])
 
+	// Build and validate the complete immutable plan BEFORE reserving or
+	// launching anything. This preserves N06's zero-half-batch rule and gives
+	// restart recovery an exact per-group launch plan.
+	plan, perr := o.buildManualRequestPlan(ctx, ws, st, byID, inSet, bizDate, logicalPeriod, mode, reqID, execKey, testFault)
+	if perr != nil {
+		return nil, perr
+	}
+
+	// Serialize every request with the same workspace/key. A losing concurrent
+	// caller waits for the winner (or for recovery) instead of spinning 15s and
+	// then returning a permanent 422.
+	reqLock := o.manualRequestLock(wsID, reqID)
+	reqLock.Lock()
+	defer reqLock.Unlock()
+
 	reserved, won, rerr := o.Store.ReserveDagsterManualRequest(ctx, wsID, reqID, reqHash)
 	if rerr != nil {
 		return nil, rerr
@@ -2174,15 +2351,6 @@ func (o *Orchestrator) LaunchManualRun(ctx context.Context, wsID string, taskIDs
 				Message:    fmt.Sprintf("幂等键 %q 已被不同参数的手动运行请求占用，请使用新的请求键", reqID),
 			}
 		}
-		// Wait briefly if the winning request is currently calling Dagster LaunchRun.
-		for i := 0; i < 60 && reserved.Status == "launching"; i++ {
-			time.Sleep(250 * time.Millisecond)
-			cur, gerr := o.Store.GetDagsterManualRequest(ctx, wsID, reqID)
-			if gerr != nil {
-				break
-			}
-			reserved = cur
-		}
 		if reserved.Status == "launched" && reserved.ResponseJSON != "" {
 			var obj map[string]any
 			if json.Unmarshal([]byte(reserved.ResponseJSON), &obj) == nil {
@@ -2193,144 +2361,357 @@ func (o *Orchestrator) LaunchManualRun(ctx context.Context, wsID string, taskIDs
 		if reserved.Status == "failed" {
 			return nil, fmt.Errorf("此前相同幂等键请求启动失败: %s", reserved.Error)
 		}
-		return nil, fmt.Errorf("相同幂等键请求仍在提交中，请稍后重试查询")
+		// The original owner died (or a concurrent recovery is needed). Use the
+		// durable plan and Dagster's raw Run tags to recover instead of
+		// re-launching blindly or returning a permanent 422.
+		return o.recoverLaunchingManualRequestLocked(ctx, reserved)
 	}
 
-	// Group selected assets by partition job (hourly/daily/manual) so Dagster accepts mixed selections cleanly.
+	planBytes, merr := json.Marshal(plan)
+	if merr != nil {
+		_ = o.Store.FailDagsterManualRequest(ctx, wsID, reqID, "持久化启动计划失败: "+merr.Error())
+		return nil, merr
+	}
+	if serr := o.Store.SetDagsterManualRequestPlan(ctx, wsID, reqID, st.ActiveReleaseID, string(planBytes)); serr != nil {
+		_ = o.Store.FailDagsterManualRequest(ctx, wsID, reqID, "持久化启动计划失败: "+serr.Error())
+		return nil, serr
+	}
+	return o.launchManualRequestLocked(ctx, ws, reserved, plan, testFault)
+}
+
+// buildManualRequestPlan validates every selected/expanded task and every job
+// group up front. No Dagster mutation happens before this returns success.
+func (o *Orchestrator) buildManualRequestPlan(ctx context.Context, ws model.Workspace, st store.DagsterState, byID map[string]model.ScheduledTask, inSet map[string]bool, bizDate, logicalPeriod, mode, reqID, execKey, testFault string) (manualRequestPlan, error) {
 	groups := map[string][]model.ScheduledTask{}
 	for id := range inSet {
 		tk := byID[id]
-		jn := o.JobNameFor(ws.Slug, tk)
-		groups[jn] = append(groups[jn], tk)
+		groups[o.JobNameFor(ws.Slug, tk)] = append(groups[o.JobNameFor(ws.Slug, tk)], tk)
 	}
-
-	// N06: Pre-validate ALL groups and ALL tasks BEFORE launching the FIRST Dagster run (zero half-batches!).
-	type groupPlan struct {
-		jobName string
-		list    []model.ScheduledTask
-		pk      string
-		bd      string
-		freq    string
-	}
-	plans := make([]groupPlan, 0, len(groups))
 	now := time.Now()
+	plan := manualRequestPlan{ReleaseID: st.ActiveReleaseID, RequestID: reqID, ExecKey: execKey, Mode: mode, TestFault: testFault}
+	for id := range inSet {
+		plan.TaskIDs = append(plan.TaskIDs, id)
+	}
+	sort.Strings(plan.TaskIDs)
 	for jobName, list := range groups {
 		firstTask := list[0]
 		pk, bd, freq, _, _, _, rerr := ResolveLogicalPeriod(firstTask, bizDate, logicalPeriod, now)
 		if rerr != nil {
-			_ = o.Store.FailDagsterManualRequest(ctx, wsID, reqID, rerr.Error())
-			return nil, rerr
+			return plan, rerr
 		}
 		for _, tk := range list[1:] {
 			if _, _, _, _, _, _, terr := ResolveLogicalPeriod(tk, bd, pk, now); terr != nil {
-				_ = o.Store.FailDagsterManualRequest(ctx, wsID, reqID, terr.Error())
-				return nil, terr
+				return plan, terr
 			}
 		}
-		plans = append(plans, groupPlan{jobName: jobName, list: list, pk: pk, bd: bd, freq: freq})
-	}
-	sort.Slice(plans, func(i, j int) bool { return plans[i].jobName < plans[j].jobName })
-
-	runIDs := []string{}
-	warnings := []string{}
-	for _, gp := range plans {
-		jobName, list, pk, bd, freq := gp.jobName, gp.list, gp.pk, gp.bd, gp.freq
-		firstTask := list[0]
+		taskIDs := make([]string, 0, len(list))
 		assetKeys := make([][]string, 0, len(list))
-
-		// Warn explicitly when default mode targets a historical period missing upstream materialization (N04: exact lookup!).
-		if mode == "default" {
-			for _, tk := range list {
+		for _, tk := range list {
+			taskIDs = append(taskIDs, tk.ID)
+			assetKeys = append(assetKeys, o.AssetKeyPath(ws.Slug, tk.OutputID))
+			if mode == "default" {
 				for _, d := range tk.Dependencies {
 					if d.Ignored || d.DepType != "same_cycle" || d.UpstreamTaskID == "" || inSet[d.UpstreamTaskID] {
 						continue
 					}
-					if _, found, _ := o.Store.GetBestUpstreamExecution(ctx, wsID, d.UpstreamTaskID, pk, ""); !found {
-						warnings = append(warnings, fmt.Sprintf("上游「%s」在周期 %s 尚无成功产出；可改选“连同上游运行”或“使用已有数据”。", d.UpstreamOutputName, pk))
+					if _, found, _ := o.Store.GetBestUpstreamExecution(ctx, ws.ID, d.UpstreamTaskID, pk, ""); !found {
+						plan.Warnings = append(plan.Warnings, fmt.Sprintf("上游「%s」在周期 %s 尚无成功产出；可改选“连同上游运行”或“使用已有数据”。", d.UpstreamOutputName, pk))
 					}
 				}
 			}
 		}
-
-		for _, tk := range list {
-			assetKeys = append(assetKeys, o.AssetKeyPath(ws.Slug, tk.OutputID))
-		}
-		tags := map[string]string{
-			"ads/workspace_id":   wsID,
-			"ads/release_id":     st.ActiveReleaseID,
-			"ads/trigger_kind":   "manual",
-			"ads/manual_mode":    mode,
-			"ads/exec_key":       execKey,
-			"ads/biz_date":       bd,
-			"ads/logical_period": pk,
-		}
-		if len(list) == 1 {
-			tags["ads/task_id"] = list[0].ID
-			tags["ads/task_rev"] = fmt.Sprintf("%d", list[0].PublishedRevision)
-		}
-		if pk != "" && freq != "manual" {
-			tags["dagster/partition"] = pk
-		}
-		if testFault != "" {
-			tags["ads/test_fault"] = testFault
-		}
-
-		if !o.Enabled() {
-			msg := "Dagster 未连接，无法启动手动运行"
-			_ = o.Store.FailDagsterManualRequest(ctx, wsID, reqID, msg)
-			return nil, fmt.Errorf("%s", msg)
-		}
-		runID, lerr := o.Client.LaunchRun(ctx, LaunchRunInput{
-			JobName:   jobName,
-			AssetKeys: assetKeys,
-			Tags:      tags,
-		})
-		if lerr != nil {
-			_ = o.Store.FailDagsterManualRequest(ctx, wsID, reqID, lerr.Error())
-			return nil, lerr
-		}
-		// Scenario 06 gated hook: launched_unacknowledged (Dagster already persisted Run, Studio hasn't recorded link yet!).
-		if o.AllowTestFaults {
-			o.matchAndWaitTestHook(ctx, "launched_unacknowledged", firstTask.ID, pk, map[string]any{
-				"runId":   runID,
-				"execKey": execKey,
-			})
-		}
-		runIDs = append(runIDs, runID)
-		_ = o.Store.SaveDagsterRunLink(ctx, store.DagsterRunLink{
-			DagsterRunID:  runID,
-			WorkspaceID:   wsID,
-			ReleaseID:     st.ActiveReleaseID,
-			TaskID:        firstTask.ID,
-			ExecKey:       execKey,
+		sort.Strings(taskIDs)
+		groupSeed := fmt.Sprintf("%s|%s|%s|%s", execKey, jobName, pk, strings.Join(taskIDs, ","))
+		groupSum := sha256.Sum256([]byte(groupSeed))
+		plan.Groups = append(plan.Groups, manualGroupPlan{
+			LaunchKey:     hex.EncodeToString(groupSum[:16]),
+			JobName:       jobName,
+			TaskIDs:       taskIDs,
+			AssetKeys:     assetKeys,
 			LogicalPeriod: pk,
 			BizDate:       bd,
-			TriggerKind:   "manual",
-			ManualMode:    mode,
-			RequestID:     reqID,
-			Status:        "queued",
+			Frequency:     freq,
 		})
 	}
-	selectedIDs := make([]string, 0, len(inSet))
-	for id := range inSet {
-		selectedIDs = append(selectedIDs, id)
+	sort.Slice(plan.Groups, func(i, j int) bool {
+		if plan.Groups[i].JobName != plan.Groups[j].JobName {
+			return plan.Groups[i].JobName < plan.Groups[j].JobName
+		}
+		return plan.Groups[i].LaunchKey < plan.Groups[j].LaunchKey
+	})
+	if len(plan.Groups) == 0 {
+		return plan, fmt.Errorf("taskIds 不能为空")
 	}
-	sort.Strings(selectedIDs)
-	outResp := map[string]any{
+	return plan, nil
+}
+
+func (o *Orchestrator) manualGroupTags(wsID string, plan manualRequestPlan, g manualGroupPlan, testFault string) map[string]string {
+	tags := map[string]string{
+		"ads/workspace_id":   wsID,
+		"ads/release_id":     plan.ReleaseID,
+		"ads/trigger_kind":   "manual",
+		"ads/manual_mode":    plan.Mode,
+		"ads/exec_key":       plan.ExecKey,
+		"ads/biz_date":       g.BizDate,
+		"ads/logical_period": g.LogicalPeriod,
+		"ads/request_id":     plan.RequestID,
+		"ads/launch_key":     g.LaunchKey,
+		"ads/job_name":       g.JobName,
+		"ads/task_ids":       strings.Join(g.TaskIDs, ","),
+	}
+	if len(g.TaskIDs) == 1 {
+		tags["ads/task_id"] = g.TaskIDs[0]
+	}
+	if g.LogicalPeriod != "" && g.Frequency != "manual" {
+		tags["dagster/partition"] = g.LogicalPeriod
+	}
+	if testFault != "" {
+		tags["ads/test_fault"] = testFault
+	}
+	return tags
+}
+
+func (o *Orchestrator) saveManualRunLink(ctx context.Context, wsID string, plan manualRequestPlan, g manualGroupPlan, runID, status string) error {
+	firstTask := ""
+	if len(g.TaskIDs) > 0 {
+		firstTask = g.TaskIDs[0]
+	}
+	return o.Store.SaveDagsterRunLink(ctx, store.DagsterRunLink{
+		DagsterRunID:  runID,
+		WorkspaceID:   wsID,
+		ReleaseID:     plan.ReleaseID,
+		TaskID:        firstTask,
+		TaskIDs:       g.TaskIDs,
+		ExecKey:       plan.ExecKey,
+		LogicalPeriod: g.LogicalPeriod,
+		BizDate:       g.BizDate,
+		TriggerKind:   "manual",
+		ManualMode:    plan.Mode,
+		RequestID:     plan.RequestID,
+		LaunchKey:     g.LaunchKey,
+		JobName:       g.JobName,
+		Status:        status,
+	})
+}
+
+// findOrLaunchManualGroup is the core recovery primitive. It first consults
+// Studio links, then Dagster's raw Run tags, and only launches when both
+// durable sources prove that no Run exists for this immutable group.
+func (o *Orchestrator) findOrLaunchManualGroup(ctx context.Context, ws model.Workspace, plan manualRequestPlan, g manualGroupPlan, testFault string) (string, error) {
+	links, lerr := o.Store.ListDagsterRunLinksByLaunchKey(ctx, ws.ID, g.LaunchKey)
+	if lerr != nil {
+		return "", lerr
+	}
+	if len(links) > 0 {
+		return links[0].DagsterRunID, nil
+	}
+	if !o.Enabled() {
+		return "", fmt.Errorf("Dagster 未连接，无法恢复或启动手动运行")
+	}
+	findRuns := func() ([]DagsterRunSummary, error) {
+		runs, err := o.Client.ListRunsByTag(ctx, map[string]string{
+			"ads/workspace_id": ws.ID,
+			"ads/launch_key":   g.LaunchKey,
+			"ads/exec_key":     plan.ExecKey,
+		}, 20)
+		if err != nil {
+			return nil, err
+		}
+		sort.Slice(runs, func(i, j int) bool {
+			if runs[i].StartTime != runs[j].StartTime {
+				return runs[i].StartTime < runs[j].StartTime
+			}
+			return runs[i].RunID < runs[j].RunID
+		})
+		return runs, nil
+	}
+	runs, rerr := findRuns()
+	if rerr != nil {
+		return "", rerr
+	}
+	if len(runs) > 0 {
+		_ = o.saveManualRunLink(ctx, ws.ID, plan, g, runs[0].RunID, "recovered")
+		return runs[0].RunID, nil
+	}
+	runID, launchErr := o.Client.LaunchRun(ctx, LaunchRunInput{
+		JobName:   g.JobName,
+		AssetKeys: g.AssetKeys,
+		Tags:      o.manualGroupTags(ws.ID, plan, g, testFault),
+	})
+	if launchErr != nil {
+		// The mutation may have committed before the response was lost. Re-query
+		// the exact immutable tags before declaring failure; never blindly retry.
+		time.Sleep(350 * time.Millisecond)
+		if recovered, qerr := findRuns(); qerr == nil && len(recovered) > 0 {
+			_ = o.saveManualRunLink(ctx, ws.ID, plan, g, recovered[0].RunID, "recovered")
+			return recovered[0].RunID, nil
+		}
+		return "", launchErr
+	}
+	if o.AllowTestFaults && len(g.TaskIDs) > 0 {
+		// Keep the historical hook after LaunchRun persisted the real Run and
+		// before Studio saves the link. This is the exact P0-01 crash window.
+		o.matchAndWaitTestHook(ctx, "launched_unacknowledged", g.TaskIDs[0], g.LogicalPeriod, map[string]any{
+			"runId":   runID,
+			"execKey": plan.ExecKey,
+		})
+	}
+	_ = o.saveManualRunLink(ctx, ws.ID, plan, g, runID, "queued")
+	return runID, nil
+}
+
+func (o *Orchestrator) launchManualRequestLocked(ctx context.Context, ws model.Workspace, rec store.DagsterManualRequest, plan manualRequestPlan, testFault string) (map[string]any, error) {
+	runIDs := []string{}
+	for _, g := range plan.Groups {
+		runID, err := o.findOrLaunchManualGroup(ctx, ws, plan, g, testFault)
+		if err != nil {
+			// Leave the request in launching so the next reconcile/retry can
+			// finish it after transient Dagster unavailability. Already saved
+			// links guarantee that no completed group is relaunched.
+			return nil, err
+		}
+		runIDs = append(runIDs, runID)
+	}
+	if len(runIDs) == 0 {
+		_ = o.Store.FailDagsterManualRequest(ctx, ws.ID, rec.IdempotencyKey, "启动计划没有可执行分组")
+		return nil, fmt.Errorf("启动计划没有可执行分组")
+	}
+	resp := map[string]any{
 		"runIds":        runIDs,
 		"dagsterRunId":  runIDs[0],
-		"requestId":     reqID,
-		"execKey":       execKey,
-		"releaseId":     st.ActiveReleaseID,
-		"executedTasks": selectedIDs,
-		"warnings":      warnings,
-		"mode":          mode,
+		"requestId":     plan.RequestID,
+		"execKey":       plan.ExecKey,
+		"releaseId":     plan.ReleaseID,
+		"executedTasks": plan.TaskIDs,
+		"warnings":      plan.Warnings,
+		"mode":          plan.Mode,
 		"reused":        false,
 	}
-	if respBytes, merr := json.Marshal(outResp); merr == nil {
-		_ = o.Store.CompleteDagsterManualRequest(ctx, wsID, reqID, runIDs, string(respBytes))
+	if respBytes, err := json.Marshal(resp); err == nil {
+		_ = o.Store.CompleteDagsterManualRequest(ctx, ws.ID, rec.IdempotencyKey, runIDs, string(respBytes))
 	}
-	return outResp, nil
+	return resp, nil
+}
+
+func (o *Orchestrator) recoverLaunchingManualRequestLocked(ctx context.Context, rec store.DagsterManualRequest) (map[string]any, error) {
+	if rec.Status == "launched" && rec.ResponseJSON != "" {
+		var obj map[string]any
+		if json.Unmarshal([]byte(rec.ResponseJSON), &obj) == nil {
+			obj["reused"] = true
+			return obj, nil
+		}
+	}
+	if rec.Status == "failed" {
+		return nil, fmt.Errorf("此前相同幂等键请求启动失败: %s", rec.Error)
+	}
+	if rec.Status != "launching" {
+		return nil, fmt.Errorf("幂等请求状态异常: %s", rec.Status)
+	}
+	ws, err := o.Store.GetWorkspace(ctx, rec.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+	var plan manualRequestPlan
+	if strings.TrimSpace(rec.PlanJSON) != "" && strings.TrimSpace(rec.PlanJSON) != "{}" {
+		if err := json.Unmarshal([]byte(rec.PlanJSON), &plan); err != nil {
+			return nil, fmt.Errorf("启动计划损坏: %w", err)
+		}
+	} else {
+		// Backward recovery for a launching row created by an older binary:
+		// Dagster tags are authoritative. Recover every persisted Run and never
+		// infer a new launch plan.
+		return o.recoverLegacyManualRequestLocked(ctx, ws, rec)
+	}
+	if plan.ReleaseID == "" {
+		plan.ReleaseID = rec.ReleaseID
+	}
+	if plan.RequestID == "" {
+		plan.RequestID = rec.IdempotencyKey
+	}
+	return o.launchManualRequestLocked(ctx, ws, rec, plan, plan.TestFault)
+}
+
+func (o *Orchestrator) recoverLegacyManualRequestLocked(ctx context.Context, ws model.Workspace, rec store.DagsterManualRequest) (map[string]any, error) {
+	if !o.Enabled() {
+		return nil, fmt.Errorf("Dagster 未连接，无法恢复遗留 launching 请求")
+	}
+	execKey := fmt.Sprintf("manual:%s:%s", rec.WorkspaceID, rec.IdempotencyKey)
+	runs, err := o.Client.ListRunsByTag(ctx, map[string]string{"ads/workspace_id": ws.ID, "ads/exec_key": execKey}, 50)
+	if err != nil {
+		return nil, err
+	}
+	if len(runs) == 0 {
+		_ = o.Store.FailDagsterManualRequest(ctx, rec.WorkspaceID, rec.IdempotencyKey, "遗留 launching 请求没有可恢复的 Dagster Run，且缺少持久化启动计划")
+		return nil, fmt.Errorf("遗留 launching 请求没有可恢复的 Dagster Run")
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].StartTime < runs[j].StartTime })
+	runIDs := []string{}
+	taskSet := map[string]bool{}
+	for _, run := range runs {
+		runIDs = append(runIDs, run.RunID)
+		releaseID := run.Tags["ads/release_id"]
+		period := run.Tags["ads/logical_period"]
+		biz := run.Tags["ads/biz_date"]
+		mode := run.Tags["ads/manual_mode"]
+		taskID := run.Tags["ads/task_id"]
+		taskIDs := []string{}
+		if taskID != "" {
+			taskIDs = append(taskIDs, taskID)
+		}
+		if raw := strings.TrimSpace(run.Tags["ads/task_ids"]); raw != "" {
+			taskIDs = strings.Split(raw, ",")
+		}
+		for _, id := range taskIDs {
+			if id != "" {
+				taskSet[id] = true
+			}
+		}
+		if taskID == "" && len(taskIDs) > 0 {
+			taskID = taskIDs[0]
+		}
+		_ = o.Store.SaveDagsterRunLink(ctx, store.DagsterRunLink{
+			DagsterRunID: run.RunID, WorkspaceID: ws.ID, ReleaseID: releaseID, TaskID: taskID,
+			TaskIDs: taskIDs, ExecKey: execKey, LogicalPeriod: period, BizDate: biz,
+			TriggerKind: "manual", ManualMode: mode, RequestID: rec.IdempotencyKey, Status: "recovered",
+		})
+	}
+	taskIDs := make([]string, 0, len(taskSet))
+	for id := range taskSet {
+		taskIDs = append(taskIDs, id)
+	}
+	sort.Strings(taskIDs)
+	resp := map[string]any{
+		"runIds": runIDs, "dagsterRunId": runIDs[0], "requestId": rec.IdempotencyKey,
+		"execKey": execKey, "releaseId": runs[0].Tags["ads/release_id"], "executedTasks": taskIDs,
+		"warnings": []string{}, "mode": runs[0].Tags["ads/manual_mode"], "reused": false,
+	}
+	if respBytes, merr := json.Marshal(resp); merr == nil {
+		_ = o.Store.CompleteDagsterManualRequest(ctx, rec.WorkspaceID, rec.IdempotencyKey, runIDs, string(respBytes))
+	}
+	return resp, nil
+}
+
+// recoverLaunchingManualRequests is safe to call at startup, from the periodic
+// ticker, and from an explicit /dagster/reconcile request.
+func (o *Orchestrator) recoverLaunchingManualRequests(ctx context.Context) {
+	if !o.Enabled() {
+		return
+	}
+	list, err := o.Store.ListDagsterManualRequestsByStatus(ctx, "launching", 100)
+	if err != nil {
+		return
+	}
+	for _, rec := range list {
+		lock := o.manualRequestLock(rec.WorkspaceID, rec.IdempotencyKey)
+		lock.Lock()
+		cur, gerr := o.Store.GetDagsterManualRequest(ctx, rec.WorkspaceID, rec.IdempotencyKey)
+		if gerr == nil && cur.Status == "launching" {
+			if _, rerr := o.recoverLaunchingManualRequestLocked(ctx, cur); rerr != nil {
+				slog.Warn("dagster manual request recovery failed", "workspace", rec.WorkspaceID, "request", rec.IdempotencyKey, "err", rerr)
+			}
+		}
+		lock.Unlock()
+	}
 }
 
 // BuildSchedulePlanView computes read-only future planned ticks merged with actual Dagster execution rows

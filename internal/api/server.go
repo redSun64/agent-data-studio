@@ -245,6 +245,7 @@ func (s *Server) routes() http.Handler {
 			ws.Get("/dagster/releases", s.handleDagsterListReleases)
 			ws.Get("/dagster/plan", s.handleDagsterPlanView)
 			ws.Get("/dagster/executions", s.handleDagsterListExecutions)
+			ws.Get("/dagster/attempts", s.handleDagsterListAttempts)
 			ws.Get("/dagster/runs/{runId}/logs", s.handleDagsterRunLogs)
 			ws.Post("/dagster/runs/{runId}/retry", s.handleDagsterRetryRun)
 			ws.Post("/dagster/reconcile", s.handleDagsterReconcile)

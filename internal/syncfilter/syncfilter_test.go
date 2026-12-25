@@ -64,6 +64,29 @@ func TestParseAndCompileExpr(t *testing.T) {
 	}
 }
 
+func TestP1LogicalPeriodWindowCompiles(t *testing.T) {
+	cols := []model.Column{{Name: "updated_at", Type: "timestamptz"}}
+	planned := time.Date(2026, 12, 25, 8, 15, 0, 0, time.UTC)
+	rc, err := BuildRunContextWithPeriod(planned, "UTC", "2026-12-25", 0, "2026-12-25-08:00")
+	if err != nil {
+		t.Fatalf("BuildRunContextWithPeriod: %v", err)
+	}
+	if rc.PeriodStart != "2026-12-25T08:00:00Z" || rc.PeriodEnd != "2026-12-25T09:00:00Z" || rc.LogicalPeriod != "2026-12-25-08:00" {
+		t.Fatalf("unexpected hourly window: %+v", rc)
+	}
+	rule, err := ParseExpr(`updated_at >= ${period_start} AND updated_at < ${period_end}`)
+	if err != nil {
+		t.Fatalf("ParseExpr: %v", err)
+	}
+	comp, err := Compile(rule, cols, model.FamilyPostgreSQL, rc)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if comp.NamedArgs["ads_f_0"] != rc.PeriodStart || comp.NamedArgs["ads_f_1"] != rc.PeriodEnd {
+		t.Fatalf("period vars did not reach compiled SQL args: %#v", comp.NamedArgs)
+	}
+}
+
 func TestRejectUnsafeExpressions(t *testing.T) {
 	bad := []string{
 		"WHERE status = 'PAID'",

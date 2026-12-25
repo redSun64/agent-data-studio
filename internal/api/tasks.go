@@ -517,12 +517,12 @@ func (s *Server) handleGetTaskInstanceDAG(w http.ResponseWriter, r *http.Request
 				seenEdge[ek] = true
 				edges = append(edges, map[string]any{
 					"direction": "upstream",
-					"from": d.UpstreamInstanceID, "to": cur.ID,
+					"from":      d.UpstreamInstanceID, "to": cur.ID,
 					"fromInstanceId": d.UpstreamInstanceID, "fromTaskId": d.UpstreamTaskID,
 					"fromAssetId": d.UpstreamAssetID, "fromOutputName": d.UpstreamOutputName,
 					"toInstanceId": cur.ID, "depType": d.DepType,
 					"expectedPlannedAtUtc": d.ExpectedPlannedAtUTC,
-					"satisfied": d.Satisfied, "boundVersionId": d.BoundVersionID, "reason": d.Reason,
+					"satisfied":            d.Satisfied, "boundVersionId": d.BoundVersionID, "reason": d.Reason,
 				})
 			}
 			if d.UpstreamInstanceID != "" {
@@ -560,7 +560,7 @@ func (s *Server) handleGetTaskInstanceDAG(w http.ResponseWriter, r *http.Request
 					seenEdge[ek] = true
 					edges = append(edges, map[string]any{
 						"direction": "downstream",
-						"from": cur.ID, "to": dn.ID,
+						"from":      cur.ID, "to": dn.ID,
 						"fromInstanceId": cur.ID, "fromTaskId": cur.TaskID,
 						"fromOutputName": d.UpstreamOutputName, "toInstanceId": dn.ID,
 						"depType": d.DepType, "expectedPlannedAtUtc": d.ExpectedPlannedAtUTC,
@@ -865,7 +865,7 @@ func (s *Server) handleTrialTask(w http.ResponseWriter, r *http.Request) {
 			mode = "single"
 		}
 	}
-	res, err := s.sched.RunDAGTrial(r.Context(), ws.ID, ids, trialBizDate, mode)
+	res, err := s.sched.RunDAGTrial(r.Context(), ws.ID, ids, trialBizDate, mode, trialPeriod)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "trial_error", err.Error())
 		return

@@ -93,7 +93,12 @@ func normalizeSyncFilter(j *model.SyncJob, conn model.Connection) error {
 			j.WhereClause = ""
 			return nil
 		}
-		rc, err := syncfilter.BuildRunContext(time.Now().UTC(), "Asia/Shanghai", "", 0)
+		// Validation must provide a non-empty period window; otherwise filters
+		// using ${period_start}/${period_end} would be rejected at save time
+		// before a real run context exists.
+		now := time.Now().UTC()
+		validationPeriod := now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02-15:00")
+		rc, err := syncfilter.BuildRunContextWithPeriod(now, "Asia/Shanghai", "", 0, validationPeriod)
 		if err != nil {
 			return err
 		}
@@ -111,7 +116,9 @@ func normalizeSyncFilter(j *model.SyncJob, conn model.Connection) error {
 		if err != nil {
 			return err
 		}
-		rc, err := syncfilter.BuildRunContext(time.Now().UTC(), "Asia/Shanghai", "", 0)
+		now := time.Now().UTC()
+		validationPeriod := now.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02-15:00")
+		rc, err := syncfilter.BuildRunContextWithPeriod(now, "Asia/Shanghai", "", 0, validationPeriod)
 		if err != nil {
 			return err
 		}

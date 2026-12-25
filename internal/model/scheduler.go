@@ -5,20 +5,20 @@ import "encoding/json"
 // TaskDraftConfig holds unpublished editable schedule & dependency settings
 // for a ScheduledTask so saving a draft NEVER mutates the live published row (F1).
 type TaskDraftConfig struct {
-	Name              string           `json:"name"`
-	OutputName        string           `json:"outputName"`
-	Cron              string           `json:"cron"`
-	Time              string           `json:"time"`
-	Timezone          string           `json:"timezone"`
-	BizDateOffsetDays int              `json:"bizDateOffsetDays"`
-	ScheduleMode      string           `json:"scheduleMode"` // cron | manual
-	DependsOnPrev     bool             `json:"dependsOnPrev"`
-	FirstPlannedAt    string           `json:"firstPlannedAt,omitempty"`
-	MaxRetries        int              `json:"maxRetries"`
-	RetryIntervalSec  int              `json:"retryIntervalSec"`
-	TimeoutSec        int              `json:"timeoutSec"`
-	MaxConcurrent     int              `json:"maxConcurrent"`
-	EmptyPolicy       string           `json:"emptyPolicy"` // block | allow_existing | allow_empty
+	Name              string `json:"name"`
+	OutputName        string `json:"outputName"`
+	Cron              string `json:"cron"`
+	Time              string `json:"time"`
+	Timezone          string `json:"timezone"`
+	BizDateOffsetDays int    `json:"bizDateOffsetDays"`
+	ScheduleMode      string `json:"scheduleMode"` // cron | manual
+	DependsOnPrev     bool   `json:"dependsOnPrev"`
+	FirstPlannedAt    string `json:"firstPlannedAt,omitempty"`
+	MaxRetries        int    `json:"maxRetries"`
+	RetryIntervalSec  int    `json:"retryIntervalSec"`
+	TimeoutSec        int    `json:"timeoutSec"`
+	MaxConcurrent     int    `json:"maxConcurrent"`
+	EmptyPolicy       string `json:"emptyPolicy"` // block | allow_existing | allow_empty
 	// IMPORTANT: no omitempty on Dependencies so an explicit empty array []
 	// (removing the last edge) is preserved across draft JSON round-trips (U1).
 	Dependencies []TaskDependency `json:"dependencies"`
@@ -86,10 +86,11 @@ type TaskInstance struct {
 	TargetTable        string            `json:"targetTable,omitempty"`
 	TaskRevision       int               `json:"taskRevision"`
 	InstanceDef        json.RawMessage   `json:"instanceDef,omitempty"`
-	TriggerKind        string            `json:"triggerKind"` // schedule | manual | backfill
-	ManualMode         string            `json:"manualMode,omitempty"` // default | use_existing | with_upstream
+	TriggerKind        string            `json:"triggerKind"`           // schedule | manual | backfill
+	ManualMode         string            `json:"manualMode,omitempty"`  // default | use_existing | with_upstream
 	EmptyPolicy        string            `json:"emptyPolicy,omitempty"` // block | allow_existing | allow_empty
 	PlannedAtUTC       string            `json:"plannedAtUtc"`
+	LogicalPeriod      string            `json:"logicalPeriod,omitempty"`
 	BizDate            string            `json:"bizDate"`
 	Timezone           string            `json:"timezone"`
 	RunContext         json.RawMessage   `json:"runContext,omitempty"`
@@ -122,12 +123,12 @@ type TaskInstance struct {
 
 // TaskInstanceDep pins the exact upstream instance or existing asset version for a TaskInstance.
 type TaskInstanceDep struct {
-	ID                 string `json:"id"`
-	InstanceID         string `json:"instanceId"`
-	UpstreamInstanceID string `json:"upstreamInstanceId,omitempty"`
-	UpstreamTaskID     string `json:"upstreamTaskId,omitempty"`
-	UpstreamOutputName string `json:"upstreamOutputName"`
-	UpstreamAssetID    string `json:"upstreamAssetId,omitempty"`
+	ID                   string `json:"id"`
+	InstanceID           string `json:"instanceId"`
+	UpstreamInstanceID   string `json:"upstreamInstanceId,omitempty"`
+	UpstreamTaskID       string `json:"upstreamTaskId,omitempty"`
+	UpstreamOutputName   string `json:"upstreamOutputName"`
+	UpstreamAssetID      string `json:"upstreamAssetId,omitempty"`
 	DepType              string `json:"depType"` // same_cycle | prev_cycle | read_existing | ready_check
 	ExpectedPlannedAtUTC string `json:"expectedPlannedAtUtc,omitempty"`
 	Satisfied            bool   `json:"satisfied"`

@@ -318,7 +318,7 @@ func tableList(entries []model.DuckLakePublicationEntry) []string {
 	return out
 }
 
-func buildPublishConfig(command string, ws model.Workspace, pub model.DuckLakePublication, catalogPath, dataDir, crashPoint string, allowFault bool) map[string]any {
+func buildPublishConfig(ctx context.Context, command string, ws model.Workspace, pub model.DuckLakePublication, catalogPath, dataDir, crashPoint string, allowFault bool) map[string]any {
 	cfgEntries := make([]map[string]any, 0, len(pub.Entries))
 	for _, e := range pub.Entries {
 		files := e.CandidateFiles
@@ -383,6 +383,11 @@ func buildPublishConfig(command string, ws model.Workspace, pub model.DuckLakePu
 	if crashPoint != "" {
 		cfg["crash_point"] = crashPoint
 		cfg["test_fault_enabled"] = allowFault
+	}
+	if stage, dir := testHoldFromContext(ctx); stage != "" && allowFault {
+		cfg["hold_stage"] = stage
+		cfg["hold_dir"] = dir
+		cfg["test_fault_enabled"] = true
 	}
 	return cfg
 }
@@ -593,7 +598,7 @@ func (m *Manager) publishLocked(ctx context.Context, ws model.Workspace, pub mod
 	} else if pub.Kind == "cdc" {
 		command = "publish_cdc"
 	}
-	cfg := buildPublishConfig(command, ws, pub, catalogPath, dataDir, crashPoint, m.AllowTestFault)
+	cfg := buildPublishConfig(ctx, command, ws, pub, catalogPath, dataDir, crashPoint, m.AllowTestFault)
 	res, err := m.runExecutor(ctx, ws.ID, cfg)
 	if err != nil {
 		return out, err

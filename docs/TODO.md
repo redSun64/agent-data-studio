@@ -2,14 +2,15 @@
 
 ## 换机后优先处理 · 2026-12-25 复审
 
-先读 [当前交接](CURRENT_HANDOFF.md) 和 [八项验收与复现](DAGSTER_ACCEPTANCE.md)。本节优先于下方历史勾选。场景 03 保留回归，场景 06 仍未通过。
+先读 [当前交接](CURRENT_HANDOFF.md) 和 [八项验收与复现](DAGSTER_ACCEPTANCE.md)。本节优先于下方历史勾选。场景 06 本轮已通过；场景 03 按用户要求不做两小时自然等待，本轮未重跑。
 
-- [ ] **P0 · 已派发未确认**。在 Dagster 创建 Run 后、Studio 保存链接前重启，原 Run 已成功，同键重发两次仍 422。用 scripts/dagster_review/dispatch.py 复现。补齐 orchestrator.go 的 ReconcileAll 与 LaunchManualRun 对 launching 请求的恢复。按工作空间、请求键及分组找回原 Run，原子恢复链接和响应；确认同键复用、异参 409、零重复写入，不能简单删除占位重新派发。
-- [ ] **P0 · 场景 06**。同一最终构建按专项规程逐项实测。同步和模型的 BeforeCommitHook 只覆盖发布前，补 DuckLake 实际写入中断和 dbt 子进程执行中断。丢响应必须走真实 Dagster Run，禁止直接调用内部执行接口并用 execKey 充当 Run ID。重启后重发同键。分别查真实提交、尝试链、账本、资产版本、水位和数据，禁止写死次数。发布故障留真实 UI 与后续计划点证据。
-- [ ] **P1 · 小时试跑**。FlowPage.executeUnifiedTrial 与 api.trialTask 只发日期，小时任务 422。接入 PeriodPicker；internal/api/tasks.go 的试跑需全组校验并将 logicalPeriod 传到 RunDAGTrial 执行与数据窗口，不能只在响应补字段。用 trial.py 对照，再在页面验证两个小时输入不同且不改变正式版本。
-- [ ] **P1 · 发布对账**。ReconcileAll 不应在 Schedule 状态核对前清除错误。缺失、查询异常、启停失败都要保留 pending，加载版本及所有启停状态一致才显示生效。验证单发、批发、对账和真实首触发。
-- [ ] **P1 · 暂停与追赶**。统一 Schedule、Sensor、计划页的历史暂停窗口和超窗策略。两次暂停分别跨真实计划点，中间正常运行，再重启。核对漏点、取消、补跑和去重，覆盖 23:59、24:00、24:01、跨两天及业务区午夜。
+- [x] **P0 · 已派发未确认**。`dispatch.py` 最终构建通过：原 Run 被找回，同键两次重放复用，无重复派发/账本；见 `2020_dagster_dispatch_recovery.sql` 与 `TestP0ManualRequestPartialLaunchRecovery`。
+- [x] **P0 · 场景 06**。最终构建 `faults.py` 八个真实故障全部通过，`check_06.py` 通过；含真实 DuckLake 写入窗口、dbt 子进程、真实 Run、重试 attempt 链、水位/数据/版本及 final UI pending。
+- [x] **P1 · 小时试跑**。最终构建 `trial.py` 通过：同一天两个真实小时窗口分别得到 2/1 行，正式资产/水位未变；浏览器实点 13:00 试跑成功。
+- [x] **P1 · 发布对账**。ReconcileAll 统一判定 loaded/active/全部 Schedule 状态；缺失、查询、启停失败保留 `sync_pending`，单测覆盖。
+- [x] **P1 · 暂停与追赶（代码与单测）**。Schedule 与 Sensor 共用暂停窗口；两次独立暂停窗口与 attempt 账本单测通过。完整 23:59/24:00/24:01/跨日实机矩阵仍待补。
 - [ ] **P1 · 补齐其余签收**。按同一构建重走 01、02、04、05、07、08。特别补双流程共享、多候选、错时暂停跨计划点、删边与并发、真实试跑、同游标与固定旧版 MCP。全部回填后才更新完成状态。
+- [ ] **最终签收缺口**：严格场景 03 双周期本轮未重跑（用户明确不做两小时自然等待）；N01 `cold_start.py`、R05–R11/N02–N07 全量实机矩阵、场景 01/02/04/05/07/08 完整浏览器与 MCP 固定版本调用未全部重跑。不得把本轮局部通过或历史证据冒充八项全部通过。
 - [x] 已复核冷启动 11 个独立项目、D1–D8、R01–R04、日周期基础链路及 TestCloseout。场景 03 六个真实调度 Tick、绑定和迟到结果已核对。不要删除现有回归断言。
 
 ## 原型已覆盖

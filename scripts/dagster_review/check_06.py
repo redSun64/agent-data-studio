@@ -1,5 +1,5 @@
 """Reconcile scenario 06 evidence summaries. Does not inject faults or authenticate logs."""
-import csv, sys
+import csv, json, sys
 from pathlib import Path
 from datetime import datetime
 
@@ -63,6 +63,64 @@ def verify(path):
             check(r["reply_a"]==r["success_run"] and r["reply_b"]=="409","different content not rejected")
         if k=="drop":
             check(r["reused"]=="true","lost response must reuse committed result")
+        # Stronger evidence checks: the CSV is a ledger, not proof by itself.
+        # Read the raw JSON attachments and require the real fault/Run facts.
+        def jload(key):
+            p=path.parent/r[key]
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception as e:
+                check(False,key+" is not valid JSON: "+str(e))
+                return {}
+        fault=jload("fault_ref")
+        if k=="candidate":
+            check(fault.get("target")==r["target_release"],"candidate target evidence mismatch")
+            ui=jload("ui_ref")
+            check((ui.get("state") or {}).get("activeReleaseId")==r["before_release"],
+                  "candidate UI/state still shows a different active release")
+        elif k=="final":
+            ui=jload("ui_ref")
+            check((ui.get("state") or {}).get("activeReleaseId")==r["target_release"] and
+                  (ui.get("state") or {}).get("loadedReleaseId")!=r["target_release"],
+                  "final UI evidence does not show pending target")
+            check((ui.get("state") or {}).get("lastSyncError"),"final UI evidence lacks pending error")
+        elif k=="sync":
+            marker=fault.get("marker") or {}
+            check(marker.get("stage")=="sync_writing" and marker.get("pid"),
+                  "sync evidence did not hit sync_writing")
+            check("ducklake_runner.py" in (fault.get("process") or ""),
+                  "sync evidence lacks the real DuckLake writer process")
+        elif k=="model":
+            hold=fault.get("hold") or {}
+            check(hold.get("target")=="dbt_executing" and hold.get("runId"),
+                  "model evidence did not hit dbt_executing")
+            check("dbt" in (fault.get("process") or ""),
+                  "model evidence lacks the real dbt child process")
+        elif k=="dispatch":
+            hold=fault.get("hold") or {}
+            check(hold.get("target")=="launched_unacknowledged" and hold.get("runId")==r["success_run"],
+                  "dispatch evidence does not name the original unacknowledged Run")
+        elif k=="drop":
+            check((fault.get("failed") or {}).get("status")=="failed" and
+                  (fault.get("replay") or {}).get("dagsterRunId")==r["run_ids"].split("|")[0] and
+                  fault.get("retry_run")==r["success_run"],
+                  "drop evidence does not preserve committed response loss and retry reuse")
+        elif k=="same":
+            reps=fault.get("replies") or []
+            check(len(reps)==2 and all(x.get("code") in (200,201) and
+                  (x.get("response") or {}).get("dagsterRunId")==r["success_run"] for x in reps),
+                  "same evidence lacks two real overlapping successful replies")
+            check(reps[0].get("started")<reps[1].get("ended") and reps[1].get("started")<reps[0].get("ended"),
+                  "same-key requests did not actually overlap")
+        elif k=="conflict":
+            check(fault.get("http")==409 and r["reply_b"]=="409",
+                  "conflict evidence does not show the real 409 rejection")
+        if k not in ("candidate","final"):
+            dagster_text=(path.parent/r["dagster_ref"]).read_text(encoding="utf-8")
+            ledger_text=(path.parent/r["ledger_ref"]).read_text(encoding="utf-8")
+            check(r["success_run"] in dagster_text,"dagster evidence does not name success_run")
+            check(r["exec_key"] in ledger_text,"ledger evidence does not name exec_key")
+            check(r["success_run"] in ledger_text,"ledger evidence does not name success_run")
 if __name__=="__main__":
     try:
         verify(Path(sys.argv[1]))

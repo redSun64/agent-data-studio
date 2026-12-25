@@ -78,20 +78,23 @@ type DagsterExecution struct {
 
 // DagsterRunLink maps a Dagster runId to Studio task/request context.
 type DagsterRunLink struct {
-	DagsterRunID  string `json:"dagsterRunId"`
-	WorkspaceID   string `json:"workspaceId"`
-	ReleaseID     string `json:"releaseId"`
-	TaskID        string `json:"taskId"`
-	ExecKey       string `json:"execKey"`
-	LogicalPeriod string `json:"logicalPeriod"`
-	BizDate       string `json:"bizDate"`
-	TriggerKind   string `json:"triggerKind"`
-	ManualMode    string `json:"manualMode"`
-	SourceRunID   string `json:"sourceRunId,omitempty"`
-	RequestID     string `json:"requestId,omitempty"`
-	Status        string `json:"status"`
-	CreatedAt     string `json:"createdAt"`
-	UpdatedAt     string `json:"updatedAt"`
+	DagsterRunID  string   `json:"dagsterRunId"`
+	WorkspaceID   string   `json:"workspaceId"`
+	ReleaseID     string   `json:"releaseId"`
+	TaskID        string   `json:"taskId"`
+	TaskIDs       []string `json:"taskIds,omitempty"`
+	ExecKey       string   `json:"execKey"`
+	LogicalPeriod string   `json:"logicalPeriod"`
+	BizDate       string   `json:"bizDate"`
+	TriggerKind   string   `json:"triggerKind"`
+	ManualMode    string   `json:"manualMode"`
+	SourceRunID   string   `json:"sourceRunId,omitempty"`
+	RequestID     string   `json:"requestId,omitempty"`
+	LaunchKey     string   `json:"launchKey,omitempty"`
+	JobName       string   `json:"jobName,omitempty"`
+	Status        string   `json:"status"`
+	CreatedAt     string   `json:"createdAt"`
+	UpdatedAt     string   `json:"updatedAt"`
 }
 
 func scanDagsterRelease(row interface{ Scan(...any) error }) (DagsterRelease, error) {
@@ -395,6 +398,8 @@ type DagsterManualRequest struct {
 	IdempotencyKey string          `json:"idempotencyKey"`
 	RequestHash    string          `json:"requestHash"`
 	Status         string          `json:"status"` // launching | launched | failed
+	ReleaseID      string          `json:"releaseId,omitempty"`
+	PlanJSON       string          `json:"planJson,omitempty"`
 	DagsterRunIDs  json.RawMessage `json:"dagsterRunIds,omitempty"`
 	ResponseJSON   string          `json:"responseJson,omitempty"`
 	Error          string          `json:"error,omitempty"`
@@ -427,8 +432,8 @@ func (s *Store) ReserveDagsterManualRequest(ctx context.Context, wsID, idemKey, 
 func (s *Store) getDagsterManualRequestLocked(ctx context.Context, wsID, idemKey string) (DagsterManualRequest, error) {
 	var r DagsterManualRequest
 	var runIDs string
-	err := s.db.QueryRowContext(ctx, `SELECT workspace_id, idempotency_key, request_hash, status, dagster_run_ids_json, response_json, error, created_at, updated_at FROM dagster_manual_requests WHERE workspace_id=? AND idempotency_key=?`, wsID, idemKey).
-		Scan(&r.WorkspaceID, &r.IdempotencyKey, &r.RequestHash, &r.Status, &runIDs, &r.ResponseJSON, &r.Error, &r.CreatedAt, &r.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT workspace_id, idempotency_key, request_hash, status, release_id, plan_json, dagster_run_ids_json, response_json, error, created_at, updated_at FROM dagster_manual_requests WHERE workspace_id=? AND idempotency_key=?`, wsID, idemKey).
+		Scan(&r.WorkspaceID, &r.IdempotencyKey, &r.RequestHash, &r.Status, &r.ReleaseID, &r.PlanJSON, &runIDs, &r.ResponseJSON, &r.Error, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -436,6 +441,45 @@ func (s *Store) getDagsterManualRequestLocked(ctx context.Context, wsID, idemKey
 		r.DagsterRunIDs = json.RawMessage(runIDs)
 	}
 	return r, err
+}
+
+// ListDagsterManualRequestsByStatus returns bounded recovery work. It is used
+// by startup/ticker reconciliation to finish requests that were claimed before
+// a Studio process died.
+func (s *Store) ListDagsterManualRequestsByStatus(ctx context.Context, status string, limit int) ([]DagsterManualRequest, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT workspace_id, idempotency_key, request_hash, status, release_id, plan_json, dagster_run_ids_json, response_json, error, created_at, updated_at FROM dagster_manual_requests WHERE status=? ORDER BY updated_at ASC LIMIT ?`, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DagsterManualRequest{}
+	for rows.Next() {
+		var r DagsterManualRequest
+		var runIDs string
+		if err := rows.Scan(&r.WorkspaceID, &r.IdempotencyKey, &r.RequestHash, &r.Status, &r.ReleaseID, &r.PlanJSON, &runIDs, &r.ResponseJSON, &r.Error, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if runIDs != "" {
+			r.DagsterRunIDs = json.RawMessage(runIDs)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetDagsterManualRequestPlan durably records the immutable group plan before
+// any Dagster launch is attempted. Recovery never has to guess which groups
+// were intended after a process restart.
+func (s *Store) SetDagsterManualRequestPlan(ctx context.Context, wsID, idemKey, releaseID, planJSON string) error {
+	now := model.NowISO()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.ExecContext(ctx, `UPDATE dagster_manual_requests SET release_id=?, plan_json=?, updated_at=? WHERE workspace_id=? AND idempotency_key=? AND status='launching'`,
+		releaseID, planJSON, now, wsID, idemKey)
+	return err
 }
 
 func (s *Store) GetDagsterManualRequest(ctx context.Context, wsID, idemKey string) (DagsterManualRequest, error) {
@@ -458,7 +502,7 @@ func (s *Store) FailDagsterManualRequest(ctx context.Context, wsID, idemKey, err
 	now := model.NowISO()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.ExecContext(ctx, `UPDATE dagster_manual_requests SET status='failed', error=?, updated_at=? WHERE workspace_id=? AND idempotency_key=?`,
+	_, err := s.db.ExecContext(ctx, `UPDATE dagster_manual_requests SET status='failed', error=?, updated_at=? WHERE workspace_id=? AND idempotency_key=? AND status='launching'`,
 		errMsg, now, wsID, idemKey)
 	return err
 }
@@ -667,10 +711,14 @@ func (s *Store) SaveDagsterRunLink(ctx context.Context, l DagsterRunLink) error 
 		l.CreatedAt = now
 	}
 	l.UpdatedAt = now
-	_, err := s.db.ExecContext(ctx, `INSERT INTO dagster_run_links (dagster_run_id, workspace_id, release_id, task_id, exec_key, logical_period, biz_date, trigger_kind, manual_mode, source_run_id, request_id, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(dagster_run_id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at`,
-		l.DagsterRunID, l.WorkspaceID, l.ReleaseID, l.TaskID, l.ExecKey, l.LogicalPeriod, l.BizDate, l.TriggerKind, l.ManualMode, l.SourceRunID, l.RequestID, l.Status, l.CreatedAt, l.UpdatedAt)
+	taskIDsJSON, _ := json.Marshal(l.TaskIDs)
+	if len(l.TaskIDs) == 0 && l.TaskID != "" {
+		taskIDsJSON, _ = json.Marshal([]string{l.TaskID})
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO dagster_run_links (dagster_run_id, workspace_id, release_id, task_id, task_ids_json, exec_key, logical_period, biz_date, trigger_kind, manual_mode, source_run_id, request_id, launch_key, job_name, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(dagster_run_id) DO UPDATE SET status=excluded.status, release_id=excluded.release_id, task_id=excluded.task_id, task_ids_json=excluded.task_ids_json, exec_key=excluded.exec_key, logical_period=excluded.logical_period, biz_date=excluded.biz_date, trigger_kind=excluded.trigger_kind, manual_mode=excluded.manual_mode, source_run_id=excluded.source_run_id, request_id=excluded.request_id, launch_key=excluded.launch_key, job_name=excluded.job_name, updated_at=excluded.updated_at`,
+		l.DagsterRunID, l.WorkspaceID, l.ReleaseID, l.TaskID, string(taskIDsJSON), l.ExecKey, l.LogicalPeriod, l.BizDate, l.TriggerKind, l.ManualMode, l.SourceRunID, l.RequestID, l.LaunchKey, l.JobName, l.Status, l.CreatedAt, l.UpdatedAt)
 	return err
 }
 
@@ -678,7 +726,7 @@ func (s *Store) ListDagsterRunLinks(ctx context.Context, wsID, taskID string, li
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	q := `SELECT dagster_run_id, workspace_id, release_id, task_id, exec_key, logical_period, biz_date, trigger_kind, manual_mode, source_run_id, request_id, status, created_at, updated_at FROM dagster_run_links WHERE workspace_id=?`
+	q := `SELECT dagster_run_id, workspace_id, release_id, task_id, task_ids_json, exec_key, logical_period, biz_date, trigger_kind, manual_mode, source_run_id, request_id, launch_key, job_name, status, created_at, updated_at FROM dagster_run_links WHERE workspace_id=?`
 	args := []any{wsID}
 	if taskID != "" {
 		q += ` AND task_id=?`
@@ -694,10 +742,108 @@ func (s *Store) ListDagsterRunLinks(ctx context.Context, wsID, taskID string, li
 	out := []DagsterRunLink{}
 	for rows.Next() {
 		var l DagsterRunLink
-		if err := rows.Scan(&l.DagsterRunID, &l.WorkspaceID, &l.ReleaseID, &l.TaskID, &l.ExecKey, &l.LogicalPeriod, &l.BizDate, &l.TriggerKind, &l.ManualMode, &l.SourceRunID, &l.RequestID, &l.Status, &l.CreatedAt, &l.UpdatedAt); err != nil {
+		var taskIDsJSON string
+		if err := rows.Scan(&l.DagsterRunID, &l.WorkspaceID, &l.ReleaseID, &l.TaskID, &taskIDsJSON, &l.ExecKey, &l.LogicalPeriod, &l.BizDate, &l.TriggerKind, &l.ManualMode, &l.SourceRunID, &l.RequestID, &l.LaunchKey, &l.JobName, &l.Status, &l.CreatedAt, &l.UpdatedAt); err != nil {
 			return nil, err
 		}
+		if taskIDsJSON != "" {
+			_ = json.Unmarshal([]byte(taskIDsJSON), &l.TaskIDs)
+		}
 		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// ListDagsterRunLinksByLaunchKey is the durable idempotency check used before
+// any retry of a launch group.
+func (s *Store) ListDagsterRunLinksByLaunchKey(ctx context.Context, wsID, launchKey string) ([]DagsterRunLink, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT dagster_run_id, workspace_id, release_id, task_id, task_ids_json, exec_key, logical_period, biz_date, trigger_kind, manual_mode, source_run_id, request_id, launch_key, job_name, status, created_at, updated_at FROM dagster_run_links WHERE workspace_id=? AND launch_key=? ORDER BY created_at ASC`, wsID, launchKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DagsterRunLink{}
+	for rows.Next() {
+		var l DagsterRunLink
+		var taskIDsJSON string
+		if err := rows.Scan(&l.DagsterRunID, &l.WorkspaceID, &l.ReleaseID, &l.TaskID, &taskIDsJSON, &l.ExecKey, &l.LogicalPeriod, &l.BizDate, &l.TriggerKind, &l.ManualMode, &l.SourceRunID, &l.RequestID, &l.LaunchKey, &l.JobName, &l.Status, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if taskIDsJSON != "" {
+			_ = json.Unmarshal([]byte(taskIDsJSON), &l.TaskIDs)
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// DagsterExecutionAttempt preserves each real Dagster run attempt for a
+// business execution key. The business ledger row stays unique per exec_key.
+type DagsterExecutionAttempt struct {
+	ExecKey         string `json:"execKey"`
+	DagsterRunID    string `json:"dagsterRunId"`
+	WorkspaceID     string `json:"workspaceId"`
+	TaskID          string `json:"taskId"`
+	Attempt         int    `json:"attempt"`
+	Status          string `json:"status"`
+	Error           string `json:"error,omitempty"`
+	OutputVersionID string `json:"outputVersionId,omitempty"`
+	RowCount        int64  `json:"rowCount"`
+	StartedAt       string `json:"startedAt,omitempty"`
+	FinishedAt      string `json:"finishedAt,omitempty"`
+	CreatedAt       string `json:"createdAt"`
+	UpdatedAt       string `json:"updatedAt"`
+}
+
+// StartDagsterExecutionAttempt records a new real run and returns its
+// monotonically increasing business-execution attempt number.
+func (s *Store) StartDagsterExecutionAttempt(ctx context.Context, e DagsterExecutionAttempt, requestedAttempt int) (int, error) {
+	now := model.NowISO()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO dagster_execution_attempts (exec_key, dagster_run_id, workspace_id, task_id, attempt, status, error, output_version_id, row_count, started_at, finished_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 1, 'running', '', '', 0, ?, '', ?, ?)
+		ON CONFLICT(exec_key, dagster_run_id) DO UPDATE SET status='running', error='', updated_at=excluded.updated_at`,
+		e.ExecKey, e.DagsterRunID, e.WorkspaceID, e.TaskID, e.StartedAt, now, now); err != nil {
+		return 0, err
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dagster_execution_attempts WHERE exec_key=?`, e.ExecKey).Scan(&count); err != nil {
+		return 0, err
+	}
+	attempt := count
+	if requestedAttempt > attempt {
+		attempt = requestedAttempt
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE dagster_execution_attempts SET attempt=? WHERE exec_key=? AND dagster_run_id=?`, attempt, e.ExecKey, e.DagsterRunID)
+	return attempt, err
+}
+
+// FinishDagsterExecutionAttempt updates the attempt row; it never touches the
+// business ledger or the formal asset pointer.
+func (s *Store) FinishDagsterExecutionAttempt(ctx context.Context, execKey, runID, status, errMsg, outputVersionID string, rowCount int64) error {
+	now := model.NowISO()
+	_, err := s.db.ExecContext(ctx, `UPDATE dagster_execution_attempts SET status=?, error=?, output_version_id=?, row_count=?, finished_at=?, updated_at=? WHERE exec_key=? AND dagster_run_id=?`,
+		status, errMsg, outputVersionID, rowCount, now, now, execKey, runID)
+	return err
+}
+
+func (s *Store) ListDagsterExecutionAttempts(ctx context.Context, execKey string) ([]DagsterExecutionAttempt, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT exec_key, dagster_run_id, workspace_id, task_id, attempt, status, error, output_version_id, row_count, started_at, finished_at, created_at, updated_at FROM dagster_execution_attempts WHERE exec_key=? ORDER BY attempt ASC, created_at ASC`, execKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DagsterExecutionAttempt{}
+	for rows.Next() {
+		var e DagsterExecutionAttempt
+		if err := rows.Scan(&e.ExecKey, &e.DagsterRunID, &e.WorkspaceID, &e.TaskID, &e.Attempt, &e.Status, &e.Error, &e.OutputVersionID, &e.RowCount, &e.StartedAt, &e.FinishedAt, &e.CreatedAt, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }

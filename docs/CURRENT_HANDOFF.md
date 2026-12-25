@@ -1,5 +1,24 @@
 # Agent Data Studio 当前状态与模型交接
 
+## 2026-12-25 收尾轮 · P0/P1 修复与最终构建回归
+
+**本轮不能宣布八项全部通过。** 代码修复、P0-01、P0-02、试跑、D1–D8、R01–R04、daily 和端到端基础链路已在同一最终构建上实测；严格场景 03 按用户要求不再等待两小时自然时钟窗口，本轮未重新签收，N01 cold_start 与 R05–R11/N02–N07 的全量实机矩阵也未全部重跑。历史证据不能替代本轮结果。
+
+- **构建**：最终镜像由本轮提交重新构建，构建提交 SHA 见 Git 提交记录与最终交付说明。
+- **P0-01（已通过）**：`scripts/dagster_review/dispatch.py` 在 Dagster 已持久化 Run、Studio 尚未保存链接时重启 Studio；对账后同键两次重放均返回原 Run，无重复派发、无重复执行账本。实现见 `dagster_manual_requests.plan_json/release_id`、`dagster_run_links.launch_key/task_ids_json/job_name`、`dagster_execution_attempts`（迁移 `0020_dagster_dispatch_recovery.sql`），以及 `LaunchManualRun`/`ReconcileAll` 的按分组恢复。
+- **P0-02（八个故障已通过）**：`scripts/dagster_review/faults.py` 使用真实 Dagster Run、真实 dlt/dbt/DuckLake 执行和受控中断完成 candidate、final、sync、model、dispatch、drop、same、conflict；`check_06.py` 通过。原始证据包含真实 Run ID、attempt 链、正式版本、DuckLake 数据与水位、`dbt` 子进程、`ducklake_runner.py` 写入进程、final 页面 pending 状态、final 恢复后的真实 Schedule Tick。
+- **P1-01/02（已通过）**：FlowPage 试跑接入共享 `PeriodPicker` 并传 `logicalPeriod`；后端将周期传入试跑执行、RunContext、dlt 过滤和 dbt vars。`trial.py` 同一天 08:00/09:00 两个真实源窗口分别得到 2 行/1 行，隔离版本不同，正式资产与同步水位未变。
+- **P1-03（代码已修复并单测）**：`ReconcileAll` 只有在 loaded release、active release、全部 Schedule 存在且启停状态复核一致时才标记 active；缺失、查询失败、启停失败均保留 `sync_pending`。新增 `TestP1ScheduleReconcileMissingAndStartFailure`。
+- **P1-04/P1-05（代码与单测）**：Schedule 与 Sensor 共用暂停窗口规则；两次独立暂停窗口持久化；`dagster_execution_attempts` 区分业务执行与真实 Run 尝试，重试复用已提交结果时仍记录新 Run 尝试。新增 `TestP1TwoPauseWindowsAndAttemptChain`。
+- **最终构建回归**：
+  - `go test ./... -count=1`、`go vet ./...` 通过（Linux Go 1.25 + CGO/DuckDB）。
+  - `pnpm build`（tsc + vite）通过；`node --test tests/tool-sql.test.mjs` 4/4。
+  - D1–D8 两轮独立空卷均 `FAILED: []`；R01–R04 两轮独立空卷均 `FAILED: []`。
+  - `daily.py` 日任务 T-1 与 T+0 自动调度及下游绑定通过。
+  - `verify_dagster_e2e.py` 最终持久栈 `SUMMARY: failures=0`。
+  - 真实浏览器（Chrome headless + Playwright）打开工作流、试跑对话框、数据目录、调度页；选择 13:00 逻辑周期发起隔离试跑返回 HTTP 200，两个节点均成功；资产页显示当前 4/1200 与来源/版本/上游；无页面异常。
+- **本轮未完成/未复跑**：严格场景 03 双周期（受控时钟脚本未纳入仓库，用户明确不做两小时自然等待）；N01 `cold_start.py` 多轮串行/并行；R05–R11 与 N02–N07 的完整实机矩阵；场景 01/02/04/05/07/08 的完整浏览器逐项签收；MCP 固定版本实际调用（最终持久栈未建立工具/端点）。上述项目保持待办，不得用历史通过记录或局部接口结果替代。
+
 ## 当前基线
 
 - 从 GitHub 的 main 检出本次交接提交或后续版本，按 [TODO](TODO.md) 顶部顺序继续。

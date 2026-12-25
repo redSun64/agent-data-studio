@@ -126,13 +126,69 @@ def report(pin=None):
 def run():
     wait(ready)
     now=dt.datetime.now(UTC)
-    t=model("trial_probe","select 42 as answer",(now.minute+20)%60)
-    api("tasks/batch-publish",dict(taskIds=[t["id"]],expectedScheduleRevisions={t["id"]:t["scheduleRevision"]},idempotencyKey="probe-publish"))
-    for extra in ({},{"logicalPeriod":now.strftime("%Y-%m-%d-08:00")}):
-        payload=dict(taskIds=[t["id"]],bizDate=now.date().isoformat(),mode="with_upstream",**extra)
-        c,r=call("tasks/trial",payload,allowed=(200,201,400,422,500))
-        print("trial",payload,c,r.get("error"),r.get("status"),r.get("logicalPeriod"))
-    return 0
+    today=now.date().isoformat()
+    h1=f"{today}-08:00"; h2=f"{today}-09:00"
+    sql_pg(f"""drop table if exists hour_orders;
+      create table hour_orders(id int primary key, amount int, updated_at timestamptz);
+      insert into hour_orders values
+        (1,100,'{today} 08:10:00+00'),(2,200,'{today} 08:20:00+00'),
+        (3,700,'{today} 09:10:00+00');""")
+    db=api("connections",dict(name="trial_hour",kind="postgres",purpose="sync",host="review-pg",
+        port=5432,database="orders_src",username="postgres",password=dbpass,
+        allowSync=True,allowDirectQuery=False))
+    var=lambda name: dict(type="cond",op=">=",column="updated_at",value="${"+name+"}",
+        valueRaw="${"+name+"}",isVar=True,varName=name)
+    def less(name): return dict(type="cond",op="<",column="updated_at",value="${"+name+"}",
+        valueRaw="${"+name+"}",isVar=True,varName=name)
+    job=api("sync-jobs",dict(name="trial_hour_sync",connectionId=db["id"],sourceSchema="public",
+        sourceTable="hour_orders",targetTable="hour_probe",mode="full",primaryKey="id",
+        cursorField="updated_at",storageMode="local",filterRule=dict(version=1,mode="builder",
+        tree=dict(type="group",op="AND",children=[var("period_start"),less("period_end")]))))
+    mdl=api("models",dict(name="trial_hour_model",materialization="table",
+        sql="select id, amount from {{ source('main', 'hour_probe') }}"))
+    a=task("trial_hour_sync",job["id"],0,kind="sync")
+    b=task("trial_hour_model",mdl["id"],0,up=a)
+    rel=api("tasks/batch-publish",dict(taskIds=[a["id"],b["id"]],
+        expectedScheduleRevisions={a["id"]:a["scheduleRevision"],b["id"]:b["scheduleRevision"]},
+        idempotencyKey="trial-hour-publish"))
+    print("RELEASE",rel["releaseId"],flush=True)
+    def snap():
+        assets=[(x["id"],x.get("currentVersionId",""),x.get("rowCount",0),x.get("currentLogicalPeriod",""))
+                for x in api("assets")["assets"]]
+        j=api("sync-jobs/"+job["id"])
+        return assets,(j.get("confirmedWatermark") or "",j.get("confirmedBatchId") or "",j.get("currentAssetId") or "")
+    before=snap()
+    def trial(period):
+        c,r=call("tasks/trial",dict(taskIds=[b["id"]],bizDate=today,logicalPeriod=period,
+            mode="with_upstream"),allowed=(200,201,400,422,500))
+        print("trial",period,c,r.get("error"),r.get("status"),r.get("logicalPeriod"),flush=True)
+        return c,r
+    c1,r1=trial(h1); c2,r2=trial(h2)
+    def by_task(r,tid):
+        return next((x for x in (r.get("items") or []) if x.get("taskId")==tid),{})
+    s1,m1=by_task(r1,a["id"]),by_task(r1,b["id"])
+    s2,m2=by_task(r2,a["id"]),by_task(r2,b["id"])
+    check("trial_both_http_200",c1==c2==200,(c1,c2))
+    check("trial_both_use_requested_period",
+          r1.get("logicalPeriod")==h1 and r2.get("logicalPeriod")==h2 and
+          s1.get("logicalPeriod")==h1 and s2.get("logicalPeriod")==h2,
+          (r1.get("logicalPeriod"),r2.get("logicalPeriod"),s1.get("logicalPeriod"),s2.get("logicalPeriod")))
+    check("trial_actual_hour_windows_differ",
+          r1.get("status")=="success" and r2.get("status")=="success" and
+          s1.get("rowCount")==2 and s2.get("rowCount")==1 and
+          m1.get("rowCount")==2 and m2.get("rowCount")==1,
+          dict(h1_sync=s1.get("rowCount"),h1_model=m1.get("rowCount"),
+               h2_sync=s2.get("rowCount"),h2_model=m2.get("rowCount"),errors=(r1.get("error"),r2.get("error"))))
+    check("trial_versions_are_isolated_and_distinct",
+          s1.get("outputVersionId") and s2.get("outputVersionId") and
+          s1.get("outputVersionId")!=s2.get("outputVersionId") and
+          m1.get("outputVersionId")!=m2.get("outputVersionId"),
+          dict(h1=(s1.get("outputVersionId"),m1.get("outputVersionId")),
+               h2=(s2.get("outputVersionId"),m2.get("outputVersionId"))))
+    check("trial_does_not_pollute_formal_assets_or_watermark",before==snap(),
+          dict(before=before,after=snap()))
+    print("FAILED:",sorted(failures),flush=True)
+    return int(bool(failures))
 if __name__ == "__main__":
     if not (root / "docker-compose.yml").is_file() or not (root / "dagster/factory.py").exists():
         sys.exit("Run in the Agent Data Studio repository root")

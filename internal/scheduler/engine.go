@@ -26,6 +26,7 @@ import (
 type ExecResult struct {
 	OutputAssetID   string
 	OutputVersionID string
+	RowCount        int64
 	NoNewVersion    bool
 	RunID           string
 	BatchID         string
@@ -724,7 +725,7 @@ func (e *Engine) RunTaskTrial(ctx context.Context, wsID, taskID, bizDate string)
 // SQLite + DuckLake sandbox using draft configs & latest model/sync definitions.
 // Outputs produced by upstream trial steps are passed to downstream steps via
 // boundInputs; any failed upstream blocks all downstream dependents (T48).
-func (e *Engine) RunDAGTrial(ctx context.Context, wsID string, taskIDs []string, bizDate, mode string) (map[string]any, error) {
+func (e *Engine) RunDAGTrial(ctx context.Context, wsID string, taskIDs []string, bizDate, mode string, logicalPeriod ...string) (map[string]any, error) {
 	targets := dedupeTaskIDs(taskIDs)
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("taskIds 不能为空")
@@ -744,6 +745,23 @@ func (e *Engine) RunDAGTrial(ctx context.Context, wsID string, taskIDs []string,
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("%s", strings.Join(missing, "；"))
+	}
+	trialPeriod := ""
+	if len(logicalPeriod) > 0 {
+		trialPeriod = strings.TrimSpace(logicalPeriod[0])
+	}
+	// Resolve and validate every trial task BEFORE creating the isolated
+	// sandbox or executing anything. The selected logical period must be used
+	// by the real sync filter / dbt process, not appended to the response later.
+	periods := map[string]string{}
+	bizDates := map[string]string{}
+	plannedTimes := map[string]time.Time{}
+	for _, tid := range order {
+		planned, pk, bd, rerr := resolveTrialPeriod(byID[tid], bizDate, trialPeriod, time.Now())
+		if rerr != nil {
+			return nil, rerr
+		}
+		periods[tid], bizDates[tid], plannedTimes[tid] = pk, bd, planned
 	}
 
 	trialID := store.NewID("trial")
@@ -879,19 +897,19 @@ func (e *Engine) RunDAGTrial(ctx context.Context, wsID string, taskIDs []string,
 			continue
 		}
 
-		planned, effectiveBiz := e.plannedForBizDate(cand, bizDate)
+		planned, effectiveBiz, trialPK := plannedTimes[tid], bizDates[tid], periods[tid]
 		if firstBiz == "" {
 			firstBiz = effectiveBiz
 			firstPlanned = planned.Format(time.RFC3339)
 		}
-		rc, _ := syncfilter.BuildRunContext(planned, cand.Timezone, bizDate, cand.BizDateOffsetDays)
+		rc, _ := syncfilter.BuildRunContextWithPeriod(planned, cand.Timezone, effectiveBiz, cand.BizDateOffsetDays, trialPK)
 		rcBytes, _ := json.Marshal(rc)
 		inst := model.TaskInstance{
 			ID: trialID + "-" + tid, WorkspaceID: wsID, TaskID: cand.ID, TaskName: cand.Name, TaskKind: cand.Kind,
 			OutputID: cand.OutputID, OutputName: cand.OutputName, TargetTable: extractTargetTable(cand),
 			TaskRevision: cand.PublishedRevision, InstanceDef: cand.PublishedDef,
 			TriggerKind: "trial", ManualMode: "trial", EmptyPolicy: cand.EmptyPolicy,
-			PlannedAtUTC: planned.Format(time.RFC3339), BizDate: effectiveBiz, Timezone: cand.Timezone,
+			PlannedAtUTC: planned.Format(time.RFC3339), LogicalPeriod: trialPK, BizDate: effectiveBiz, Timezone: cand.Timezone,
 			RunContext: rcBytes, Status: "running", Attempt: 1, MaxAttempts: 1, RetryIntervalSec: cand.RetryIntervalSec,
 			IdempotencyKey: "trial:" + trialID + ":" + tid,
 		}
@@ -922,7 +940,8 @@ func (e *Engine) RunDAGTrial(ctx context.Context, wsID string, taskIDs []string,
 		results = append(results, map[string]any{
 			"taskId": cand.ID, "taskName": cand.Name, "status": status,
 			"durationMs": dur, "bizDate": effectiveBiz, "plannedAtUtc": planned.Format(time.RFC3339),
-			"outputAssetId": res.OutputAssetID, "outputVersionId": res.OutputVersionID,
+			"logicalPeriod": trialPK, "outputAssetId": res.OutputAssetID, "outputVersionId": res.OutputVersionID,
+			"rowCount":     res.RowCount,
 			"noNewVersion": res.NoNewVersion, "logText": res.LogText, "error": errMsg,
 			"isolated": true,
 		})
@@ -936,11 +955,96 @@ func (e *Engine) RunDAGTrial(ctx context.Context, wsID string, taskIDs []string,
 		"trialId": trialID, "taskId": targets[0], "taskName": firstName,
 		"mode": mode, "executionOrder": order, "items": results,
 		"status": overallStatus, "durationMs": totalDur,
-		"bizDate": firstBiz, "plannedAtUtc": firstPlanned,
+		"bizDate": firstBiz, "logicalPeriod": trialPeriod, "plannedAtUtc": firstPlanned,
 		"outputAssetId": firstAsset, "outputVersionId": firstVer,
 		"noNewVersion": firstNoNew, "logText": firstLog, "error": firstErr,
 		"isolated": true,
 	}, nil
+}
+
+// resolveTrialPeriod mirrors the production canonical-period rules for the
+// isolated legacy trial path. It is intentionally local to scheduler to avoid
+// importing internal/dagster (which imports scheduler for publish types).
+func resolveTrialPeriod(t model.ScheduledTask, bizDate, logicalPeriod string, now time.Time) (time.Time, string, string, error) {
+	tzName := strings.TrimSpace(t.Timezone)
+	if tzName == "" {
+		tzName = "Asia/Shanghai"
+	}
+	loc, err := time.LoadLocation(tzName)
+	if err != nil {
+		loc = time.UTC
+	}
+	nowLocal := now.In(loc)
+	bd := strings.TrimSpace(bizDate)
+	pk := strings.TrimSpace(logicalPeriod)
+	freq := "daily"
+	if strings.EqualFold(strings.TrimSpace(t.ScheduleMode), "manual") {
+		freq = "manual"
+	} else if parts := strings.Fields(t.Cron); len(parts) == 5 && parts[1] == "*" && parts[2] == "*" && parts[3] == "*" && parts[4] == "*" {
+		freq = "hourly"
+	}
+	sched, schedErr := wfspec.ParseCron(t.Cron)
+	if freq == "hourly" {
+		if pk == "" {
+			if bd != "" {
+				return time.Time{}, "", "", fmt.Errorf("小时任务「%s」试跑必须指定小时分区 logicalPeriod（例如 %s-08:00）", t.Name, bd)
+			}
+			if schedErr == nil {
+				cursor := nowLocal.Add(-2 * time.Hour).Truncate(time.Minute)
+				for i := 0; i < 200; i++ {
+					next := sched.Next(cursor)
+					if next.IsZero() || next.After(nowLocal) {
+						break
+					}
+					pk = next.In(loc).Format("2006-01-02-15:00")
+					cursor = next
+				}
+			}
+			if pk == "" {
+				pk = nowLocal.Add(-time.Hour).Format("2006-01-02-15:00")
+			}
+		}
+		hourBase, perr := time.ParseInLocation("2006-01-02-15:04", pk, loc)
+		if perr != nil || hourBase.Minute() != 0 {
+			return time.Time{}, "", "", fmt.Errorf("小时分区格式无效（分钟必须为 00）: %q", pk)
+		}
+		expectedBD := hourBase.AddDate(0, 0, t.BizDateOffsetDays).Format("2006-01-02")
+		if bd != "" && bd != expectedBD {
+			return time.Time{}, "", "", fmt.Errorf("业务日 %s 与小时分区 %s（偏移 %d 天）冲突，应为 %s", bd, pk, t.BizDateOffsetDays, expectedBD)
+		}
+		bd = expectedBD
+		planned := hourBase
+		if schedErr == nil {
+			if fire := sched.Next(hourBase.Add(-time.Second)); !fire.IsZero() && fire.Before(hourBase.Add(time.Hour)) {
+				planned = fire
+			}
+		}
+		return planned.In(loc), pk, bd, nil
+	}
+	if freq == "manual" {
+		if bd == "" {
+			bd = nowLocal.Format("2006-01-02")
+		}
+		if pk == "" {
+			pk = bd
+		}
+		return nowLocal.Truncate(time.Minute), pk, bd, nil
+	}
+	if pk == "" {
+		if bd != "" {
+			pk = bd
+		} else {
+			pk = nowLocal.AddDate(0, 0, t.BizDateOffsetDays).Format("2006-01-02")
+		}
+	}
+	d, perr := time.ParseInLocation("2006-01-02", pk, loc)
+	if perr != nil {
+		return time.Time{}, "", "", fmt.Errorf("日分区格式无效: %q，应为 YYYY-MM-DD", pk)
+	}
+	if bd == "" {
+		bd = pk
+	}
+	return d.In(loc), pk, bd, nil
 }
 
 // validateSameCycleCompatibility performs U7/F6 validation for a same_cycle dependency:
@@ -961,7 +1065,7 @@ func validateSameCycleCompatibility(up, down model.ScheduledTask) error {
 		return fmt.Errorf("时区非法：上游 %q / 当前 %q", up.Timezone, down.Timezone)
 	}
 	probeStart := time.Date(2025, 12, 29, 0, 0, 0, 0, time.UTC) // Monday
-	probeEnd := time.Date(2026, 2, 2, 0, 0, 0, 0, time.UTC)   // 5 full weeks crossing year & Jan/Feb boundary
+	probeEnd := time.Date(2026, 2, 2, 0, 0, 0, 0, time.UTC)     // 5 full weeks crossing year & Jan/Feb boundary
 	upCount := countCronFirings(sUp, locUp, probeStart, probeEnd)
 	dnCount := countCronFirings(sDn, locDn, probeStart, probeEnd)
 	if upCount == 0 || dnCount == 0 {
@@ -2008,7 +2112,7 @@ func (e *Engine) defaultExecute(ctx context.Context, inst model.TaskInstance, ta
 		}
 		r := &syncpkg.Runner{
 			Store: e.Store, Engine: e.SQLEngine, DataDir: e.DataDir, SecretDir: e.secretDir(), DuckLake: e.DuckLake,
-			Snapshot: &frozen, PinRuntimeState: inst.HasStartState, RunContext: &rc,
+			Snapshot: &frozen, PinRuntimeState: inst.HasStartState, RunContext: &rc, LogicalPeriod: inst.LogicalPeriod,
 		}
 		outcome, err := r.Run(ctx, inst.WorkspaceID, task.RefID, runKey)
 		if err != nil {
@@ -2021,20 +2125,27 @@ func (e *Engine) defaultExecute(ctx context.Context, inst model.TaskInstance, ta
 		if outcome.Version != nil {
 			verID = outcome.Version.ID
 		}
-		return ExecResult{OutputAssetID: assetID, OutputVersionID: verID, NoNewVersion: outcome.NoNewVersion, BatchID: outcome.Batch.ID, LogText: outcome.Batch.LogText}, nil
+		rowCount := int64(0)
+		if outcome.Version != nil {
+			rowCount = outcome.Version.RowCount
+		} else if outcome.Batch.RowCount > 0 {
+			rowCount = outcome.Batch.RowCount
+		}
+		return ExecResult{OutputAssetID: assetID, OutputVersionID: verID, RowCount: rowCount, NoNewVersion: outcome.NoNewVersion, BatchID: outcome.Batch.ID, LogText: outcome.Batch.LogText}, nil
 	case "model":
 		var frozen model.SqlModel
 		if err := json.Unmarshal(task.PublishedDef, &frozen); err != nil {
 			return ExecResult{}, fmt.Errorf("已发布模型定义损坏: %w", err)
 		}
 		allModels, _ := e.Store.ListModels(ctx, inst.WorkspaceID)
-		r := &models.Runner{Store: e.Store, Engine: e.SQLEngine, DataDir: e.DataDir, DuckLake: e.DuckLake, InputVersions: boundInputs, BizDate: inst.BizDate}
+		r := &models.Runner{Store: e.Store, Engine: e.SQLEngine, DataDir: e.DataDir, DuckLake: e.DuckLake, InputVersions: boundInputs, BizDate: inst.BizDate, LogicalPeriod: inst.LogicalPeriod, Timezone: inst.Timezone, PeriodStart: rc.PeriodStart, PeriodEnd: rc.PeriodEnd}
 		build, err := r.BuildWithModels(ctx, inst.WorkspaceID, frozen, allModels, runKey)
 		if err != nil {
 			return ExecResult{LogText: build.LogText}, err
 		}
 		// N1: Look up the EXACT target model's asset & version ID (never iterate map randomly!).
 		assetID, verID := "", ""
+		rowCount := int64(0)
 		if a, aerr := e.Store.FindAssetByModelID(ctx, inst.WorkspaceID, frozen.ID); aerr == nil {
 			assetID = a.ID
 			if v, ok := build.PublishedVersionIDs["asset:"+a.ID]; ok {
@@ -2044,8 +2155,13 @@ func (e *Engine) defaultExecute(ctx context.Context, inst model.TaskInstance, ta
 			} else {
 				verID = a.CurrentVersionID
 			}
+			if verID != "" {
+				if ver, verr := e.Store.GetAssetVersion(ctx, verID); verr == nil {
+					rowCount = ver.RowCount
+				}
+			}
 		}
-		return ExecResult{OutputAssetID: assetID, OutputVersionID: verID, LogText: build.LogText}, nil
+		return ExecResult{OutputAssetID: assetID, OutputVersionID: verID, RowCount: rowCount, LogText: build.LogText}, nil
 	default:
 		return ExecResult{}, errors.New("不支持的任务类型: " + task.Kind)
 	}

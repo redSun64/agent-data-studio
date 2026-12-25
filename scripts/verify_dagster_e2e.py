@@ -288,7 +288,9 @@ def main() -> int:
     b_asset_id = [e for e in ex_b_before["executions"] if e["status"] == "success"][0]["outputAssetId"]
     _, b_before = api("GET", f"/api/workspaces/{WS}/assets/{b_asset_id}", expected=(200,))
     _, c_before = api("GET", f"/api/workspaces/{WS}/assets/{ex_c2['outputAssetId']}", expected=(200,))
-    _, trial = api("POST", f"/api/workspaces/{WS}/tasks/trial", {"taskIds": [task_b["id"]], "bizDate": today, "mode": "single"}, expected=(200,))
+    _, trial = api("POST", f"/api/workspaces/{WS}/tasks/trial",
+                   {"taskIds": [task_b["id"]], "bizDate": p2[:10], "logicalPeriod": p2, "mode": "single"},
+                   expected=(200,))
     _, b_after = api("GET", f"/api/workspaces/{WS}/assets/{b_asset_id}", expected=(200,))
     _, c_after = api("GET", f"/api/workspaces/{WS}/assets/{ex_c2['outputAssetId']}", expected=(200,))
     record("07_trial_isolation_b_and_c", trial.get("isolated") is True and b_after["currentVersionId"] == b_before["currentVersionId"] and c_after["currentVersionId"] == c_before["currentVersionId"], f"b={b_after['currentVersionId']} c={c_after['currentVersionId']}")

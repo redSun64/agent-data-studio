@@ -19,10 +19,13 @@ var (
 		"bizdate_yyyymmdd": true,
 		"biz_start":        true,
 		"biz_end":          true,
+		"logical_period":   true,
+		"period_start":     true,
+		"period_end":       true,
 	}
-	varOnlyRE     = regexp.MustCompile(`^\$\{([A-Za-z0-9_]+)\}$`)
+	varOnlyRE      = regexp.MustCompile(`^\$\{([A-Za-z0-9_]+)\}$`)
 	leadingWhereRE = regexp.MustCompile(`(?i)^\s*where\b`)
-	identRE       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*$`)
+	identRE        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*$`)
 )
 
 // BuildRunContext builds an immutable parameter snapshot anchored at plannedAt
@@ -65,6 +68,54 @@ func BuildRunContext(plannedAt time.Time, tz, bizDate string, bizOffsetDays int)
 		"biz_start":        rc.BizStart,
 		"biz_end":          rc.BizEnd,
 	}
+	return rc, nil
+}
+
+// BuildRunContextWithPeriod adds the canonical logical partition and its real
+// data window to the immutable RunContext. For an hourly partition the window
+// is the selected hour (not the whole business day), which is what makes
+// trials, manual runs and scheduled runs read the same source slice.
+func BuildRunContextWithPeriod(plannedAt time.Time, tz, bizDate string, bizOffsetDays int, logicalPeriod string) (model.RunContext, error) {
+	rc, err := BuildRunContext(plannedAt, tz, bizDate, bizOffsetDays)
+	if err != nil {
+		return rc, err
+	}
+	logicalPeriod = strings.TrimSpace(logicalPeriod)
+	if logicalPeriod == "" {
+		return rc, nil
+	}
+	loc, lerr := time.LoadLocation(rc.Timezone)
+	if lerr != nil {
+		loc = time.UTC
+	}
+	var start time.Time
+	switch {
+	case len(logicalPeriod) == len("2006-01-02-15:04"):
+		start, err = time.ParseInLocation("2006-01-02-15:04", logicalPeriod, loc)
+		if err == nil {
+			start = time.Date(start.Year(), start.Month(), start.Day(), start.Hour(), start.Minute(), 0, 0, loc)
+		}
+	case len(logicalPeriod) == len("2006-01-02"):
+		start, err = time.ParseInLocation("2006-01-02", logicalPeriod, loc)
+	default:
+		err = fmt.Errorf("逻辑周期格式无效: %q", logicalPeriod)
+	}
+	if err != nil {
+		return rc, err
+	}
+	end := start.Add(time.Hour)
+	if len(logicalPeriod) == len("2006-01-02") {
+		end = start.AddDate(0, 0, 1)
+	}
+	rc.LogicalPeriod = logicalPeriod
+	rc.PeriodStart = start.Format(time.RFC3339)
+	rc.PeriodEnd = end.Format(time.RFC3339)
+	if rc.Params == nil {
+		rc.Params = map[string]string{}
+	}
+	rc.Params["logical_period"] = logicalPeriod
+	rc.Params["period_start"] = rc.PeriodStart
+	rc.Params["period_end"] = rc.PeriodEnd
 	return rc, nil
 }
 
@@ -789,6 +840,24 @@ func resolveVarValue(varName, colType string, rc model.RunContext) (any, error) 
 		}
 		// For naive timestamp/datetime/datetime2, use local midnight string.
 		return t.In(loc).Format("2006-01-02 15:04:05"), nil
+	case "logical_period":
+		return rc.LogicalPeriod, nil
+	case "period_start", "period_end":
+		raw := rc.PeriodStart
+		if varName == "period_end" {
+			raw = rc.PeriodEnd
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return nil, fmt.Errorf("无法解析逻辑周期边界 %q: %w", raw, err)
+		}
+		if isDateOnlyType(colType) {
+			return t.In(loc).Format("2006-01-02"), nil
+		}
+		if isTZType(colType) {
+			return t.In(loc).Format(time.RFC3339), nil
+		}
+		return t.In(loc).Format("2006-01-02 15:04:05"), nil
 	default:
 		return nil, fmt.Errorf("未知占位符 ${%s}", varName)
 	}
@@ -796,7 +865,7 @@ func resolveVarValue(varName, colType string, rc model.RunContext) (any, error) 
 
 func coerceLiteral(v model.SyncFilterVal, colName, colType string, rc model.RunContext) (any, error) {
 	if v.Kind == "var" {
-		if isNumericType(colType) && (v.Raw == "biz_start" || v.Raw == "biz_end") {
+		if isNumericType(colType) && (v.Raw == "biz_start" || v.Raw == "biz_end" || v.Raw == "period_start" || v.Raw == "period_end") {
 			return nil, fmt.Errorf("字段 %s（%s）为数值类型，不能与时间占位符 ${%s} 比较", colName, colType, v.Raw)
 		}
 		return resolveVarValue(v.Raw, colType, rc)
