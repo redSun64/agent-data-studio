@@ -96,7 +96,7 @@ export function options(w: Workspace) {
     { kind: "query" as const, ref: "sql", label: "只读查询" },
   ];
 }
-export function suggest(w: Workspace, key?: string): Flow {
+export function suggest(w: Workspace, key?: string, includeChecks = false): Flow {
   const steps: Step[] = [];
   const list = options(w);
   function add(kind: Step["kind"], ref: string, parents: string[] = []) {
@@ -123,24 +123,45 @@ export function suggest(w: Workspace, key?: string): Flow {
   function input(a: DataAsset) {
     const p = w.pipelines.find((p) => p.id === a.pipelineId);
     const j = (w.syncJobs ?? []).find((s) => s.currentAssetId === a.id || s.targetTable === a.name);
-    if (j) return add("sync", j.id);
-    return p && p.modeSummary !== "cdc" ? add("sync", p.id) : add("ready", a.id);
+    // A7: Reuse existing readiness check for already-scheduled/static/CDC assets;
+    // only pull sync automatically when the sync job exists and is NOT yet scheduled.
+    const alreadyScheduled =
+      Boolean(j) &&
+      (w.flows ?? []).some(
+        (fl) => fl.enabled && fl.steps.some((st) => st.kind === "sync" && st.ref === j!.id),
+      );
+    if (alreadyScheduled || !j || (p && p.modeSummary === "cdc")) {
+      return add("ready", a.id);
+    }
+    return add("sync", j.id);
   }
-  const m = w.models.find((m) => m.id === key);
-  const a = w.assets.find((a) => a.id === key || (m && a.modelId === m.id));
+  const m = key ? w.models.find((m) => m.id === key) : undefined;
+  const a = key ? w.assets.find((a) => a.id === key || (m && a.modelId === m.id)) : undefined;
   if (m) {
     const parents = w.assets.filter((a) => m.upstreamAssetIds.includes(a.id)).map(input);
     const mid = add("model", m.id, [...new Set(parents)]);
-    if (a) add("check", a.id, [mid]);
-  } else if (a) add("check", a.id, [input(a)]);
+    if (includeChecks && a) add("check", a.id, [mid]);
+  } else if (a) {
+    const pid = input(a);
+    if (includeChecks) add("check", a.id, [pid]);
+  }
   return {
     id: id(),
-    name: m ? m.name + " · 每日加工" : a ? a.name + " · 检查" : "新建工作流",
+    name: m ? m.name + " · 每日加工" : a ? a.name + " · 调度" : "新建工作流",
     revision: 0,
     enabled: false,
     time: "03:00",
+    timezone: "Asia/Shanghai",
+    bizDateOffsetDays: -1,
     steps: layout(steps),
   };
+}
+
+export function shiftIsoDate(iso: string, deltaDays: number): string {
+  const base = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(base.getTime())) return iso;
+  base.setUTCDate(base.getUTCDate() + deltaDays);
+  return base.toISOString().slice(0, 10);
 }
 export function layout(steps: Step[]) {
   const depths = new Map<string, number>(),
@@ -152,9 +173,9 @@ export function layout(steps: Step[]) {
     const d = Math.max(0, ...s.parents.map((p) => depths.get(p)! + 1));
     depths.set(s.id, d);
     counts[d] = (counts[d] ?? 0) + 1;
-    sorted.push({ ...s, x: d * 296, y: (counts[d] - 1) * 116 });
+    sorted.push({ ...s, x: d * 260, y: (counts[d] - 1) * 116 });
   }
-  return sorted.map((s) => ({ ...s, y: s.y + (Math.max(...counts) - counts[s.x / 296]) * 58 }));
+  return sorted.map((s) => ({ ...s, y: s.y + (Math.max(...counts) - counts[s.x / 260]) * 58 }));
 }
 export function validate(w: Workspace, f: Flow) {
   if (!f.name.trim() || !f.steps.length) throw Error("请填写名称并添加节点");

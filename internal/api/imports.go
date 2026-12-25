@@ -3,6 +3,7 @@ package api
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -417,7 +418,99 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, asset)
+	// Enrich with lightweight provenance (Scenario 08: source task, versions, executions, direct lineage).
+	rawBytes, _ := json.Marshal(asset)
+	resp := map[string]any{}
+	_ = json.Unmarshal(rawBytes, &resp)
+	execs, _ := s.store.ListDagsterExecutions(r.Context(), ws.ID, "", "", "", asset.ID, 30)
+	resp["recentExecutions"] = execs
+	curPeriod := s.store.GetAssetCurrentLogicalPeriod(r.Context(), ws.ID, asset.ID)
+	resp["currentLogicalPeriod"] = curPeriod
+	// D1: Distinguish clearly between:
+	// - currentVersionId / lastSuccessVersionId (formal current asset pointer — never demoted by historical runs!)
+	// - latestCompletedExecution (most recently finished run, even if historical)
+	resp["lastSuccessVersionId"] = asset.CurrentVersionID
+	if len(execs) > 0 {
+		resp["lastExecution"] = execs[0]
+		for _, ex := range execs {
+			if ex.Status == "success" {
+				resp["latestCompletedExecution"] = ex
+				if ex.OutputVersionID == asset.CurrentVersionID {
+					resp["lastSuccessAt"] = ex.FinishedAt
+					resp["lastSuccessRowCount"] = ex.RowCount
+					resp["lastDagsterRunId"] = ex.DagsterRunID
+					resp["lastReleaseId"] = ex.ReleaseID
+					break
+				}
+			}
+		}
+		if _, ok := resp["lastSuccessAt"]; !ok {
+			for _, ex := range execs {
+				if ex.Status == "success" && !ex.IsHistorical {
+					resp["lastSuccessAt"] = ex.FinishedAt
+					resp["lastSuccessRowCount"] = ex.RowCount
+					resp["lastDagsterRunId"] = ex.DagsterRunID
+					resp["lastReleaseId"] = ex.ReleaseID
+					break
+				}
+			}
+		}
+		if _, ok := resp["lastSuccessAt"]; !ok {
+			for _, ex := range execs {
+				if ex.Status == "success" {
+					resp["lastSuccessAt"] = ex.FinishedAt
+					resp["lastSuccessRowCount"] = ex.RowCount
+					resp["lastDagsterRunId"] = ex.DagsterRunID
+					resp["lastReleaseId"] = ex.ReleaseID
+					break
+				}
+			}
+		}
+	}
+	tasks, _ := s.store.ListScheduledTasks(r.Context(), ws.ID)
+	var sourceTaskID string
+	for _, t := range tasks {
+		if (asset.SourceJobID != "" && t.Kind == "sync" && t.RefID == asset.SourceJobID) ||
+			(asset.ModelID != "" && t.Kind == "model" && t.RefID == asset.ModelID) {
+			sourceTaskID = t.ID
+			resp["sourceTask"] = map[string]any{
+				"taskId": t.ID, "name": t.Name, "kind": t.Kind, "refId": t.RefID,
+				"outputId": t.OutputID, "outputName": t.OutputName, "enabled": t.Enabled,
+				"publishedRevision": t.PublishedRevision,
+			}
+			break
+		}
+	}
+	upstreams := []map[string]any{}
+	downstreams := []map[string]any{}
+	if sourceTaskID != "" {
+		for _, t := range tasks {
+			if t.ID == sourceTaskID {
+				for _, d := range t.Dependencies {
+					if d.Ignored {
+						continue
+					}
+					upstreams = append(upstreams, map[string]any{
+						"taskId": d.UpstreamTaskID, "outputName": d.UpstreamOutputName,
+						"assetId": d.UpstreamAssetID, "depType": d.DepType, "source": d.Source,
+					})
+				}
+			} else {
+				for _, d := range t.Dependencies {
+					if !d.Ignored && d.UpstreamTaskID == sourceTaskID {
+						downstreams = append(downstreams, map[string]any{
+							"taskId": t.ID, "name": t.Name, "outputName": t.OutputName,
+							"depType": d.DepType, "source": d.Source,
+						})
+						break
+					}
+				}
+			}
+		}
+	}
+	resp["directUpstreams"] = upstreams
+	resp["directDownstreams"] = downstreams
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePatchAsset(w http.ResponseWriter, r *http.Request) {

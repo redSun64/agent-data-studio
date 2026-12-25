@@ -1,0 +1,26 @@
+# Pre-production PostgreSQL override for Dagster OSS (Segment B).
+# Studio and Dagster use separate databases and accounts on the same PostgreSQL instance.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.pg.yml up -d
+services:
+  dagster-webserver:
+    environment:
+      DAGSTER_PG_HOST: "${DAGSTER_PG_HOST:-postgres}"
+      DAGSTER_PG_PORT: "${DAGSTER_PG_PORT:-5432}"
+      DAGSTER_PG_DB: "${DAGSTER_PG_DB:-dagster}"
+      DAGSTER_PG_USER: "${DAGSTER_PG_USER:-dagster}"
+      DAGSTER_PG_PASSWORD: "${DAGSTER_PG_PASSWORD:?set DAGSTER_PG_PASSWORD}"
+    volumes:
+      - dagster_home:/opt/dagster/dagster_home
+      - ./dagster/dagster.postgres.yaml:/opt/dagster/dagster_home/dagster.yaml:ro
+
+  dagster-daemon:
+    environment:
+      DAGSTER_PG_HOST: "${DAGSTER_PG_HOST:-postgres}"
+      DAGSTER_PG_PORT: "${DAGSTER_PG_PORT:-5432}"
+      DAGSTER_PG_DB: "${DAGSTER_PG_DB:-dagster}"
+      DAGSTER_PG_USER: "${DAGSTER_PG_USER:-dagster}"
+      DAGSTER_PG_PASSWORD: "${DAGSTER_PG_PASSWORD:?set DAGSTER_PG_PASSWORD}"
+    volumes:
+      - dagster_home:/opt/dagster/dagster_home
+      - ./dagster/dagster.postgres.yaml:/opt/dagster/dagster_home/dagster.yaml:ro

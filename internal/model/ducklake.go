@@ -88,6 +88,7 @@ type DuckLakePublication struct {
 	Mode                    string                     `json:"mode,omitempty"`
 	PrimaryKey              string                     `json:"primaryKey,omitempty"`
 	PrimaryKeys             []string                   `json:"primaryKeys,omitempty"`
+	LogicalPeriod           string                     `json:"logicalPeriod,omitempty"`
 	Description             string                     `json:"description,omitempty"`
 	Folder                  string                     `json:"folder,omitempty"`
 	Entries                 []DuckLakePublicationEntry `json:"entries"`

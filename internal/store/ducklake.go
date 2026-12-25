@@ -13,7 +13,7 @@ import (
 
 const publicationCols = `id, workspace_id, catalog_id, kind, owner_id, run_key, job_id, batch_key, build_id, model_id, target_asset_id,
 schema_name, table_name, definition_hash, input_hash, candidate_hash, expected_parent_version_id, expected_prev_watermark,
-expected_prev_batch_id, expected_prev_batch_key, expected_parent_asset_id, watermark_start, watermark_end, raw_row_count,
+expected_prev_batch_id, expected_prev_batch_key, expected_parent_asset_id, watermark_start, watermark_end, logical_period, raw_row_count,
 model_row_count, build_duration_ms, mode, primary_key, description, folder, entries_json, published_version_ids_json,
 snapshot_id, status, error, created_at, updated_at, confirmed_at`
 
@@ -23,7 +23,7 @@ func scanPublication(row interface{ Scan(...any) error }) (model.DuckLakePublica
 	err := row.Scan(
 		&p.ID, &p.WorkspaceID, &p.CatalogID, &p.Kind, &p.OwnerID, &p.RunKey, &p.JobID, &p.BatchKey, &p.BuildID, &p.ModelID, &p.TargetAssetID,
 		&p.Schema, &p.Table, &p.DefinitionHash, &p.InputHash, &p.CandidateHash, &p.ExpectedParentVersionID, &p.ExpectedPrevWatermark,
-		&p.ExpectedPrevBatchID, &p.ExpectedPrevBatchKey, &p.ExpectedParentAssetID, &p.WatermarkStart, &p.WatermarkEnd, &p.RawRowCount,
+		&p.ExpectedPrevBatchID, &p.ExpectedPrevBatchKey, &p.ExpectedParentAssetID, &p.WatermarkStart, &p.WatermarkEnd, &p.LogicalPeriod, &p.RawRowCount,
 		&p.ModelRowCount, &p.BuildDurationMs, &p.Mode, &p.PrimaryKey, &p.Description, &p.Folder, &entries, &published,
 		&p.SnapshotID, &p.Status, &p.Error, &p.CreatedAt, &p.UpdatedAt, &p.ConfirmedAt,
 	)
@@ -98,13 +98,13 @@ func (s *Store) CreatePublication(ctx context.Context, p model.DuckLakePublicati
 	_, err := s.db.ExecContext(ctx, `INSERT INTO ducklake_publications (
 		id, workspace_id, catalog_id, kind, owner_id, run_key, job_id, batch_key, build_id, model_id, target_asset_id,
 		schema_name, table_name, definition_hash, input_hash, candidate_hash, expected_parent_version_id, expected_prev_watermark,
-		expected_prev_batch_id, expected_prev_batch_key, expected_parent_asset_id, watermark_start, watermark_end, raw_row_count,
+		expected_prev_batch_id, expected_prev_batch_key, expected_parent_asset_id, watermark_start, watermark_end, logical_period, raw_row_count,
 		model_row_count, build_duration_ms, mode, primary_key, description, folder, entries_json, published_version_ids_json,
 		snapshot_id, status, error, created_at, updated_at, confirmed_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.ID, p.WorkspaceID, p.CatalogID, p.Kind, p.OwnerID, p.RunKey, p.JobID, p.BatchKey, p.BuildID, p.ModelID, p.TargetAssetID,
 		p.Schema, p.Table, p.DefinitionHash, p.InputHash, p.CandidateHash, p.ExpectedParentVersionID, p.ExpectedPrevWatermark,
-		p.ExpectedPrevBatchID, p.ExpectedPrevBatchKey, p.ExpectedParentAssetID, p.WatermarkStart, p.WatermarkEnd, p.RawRowCount,
+		p.ExpectedPrevBatchID, p.ExpectedPrevBatchKey, p.ExpectedParentAssetID, p.WatermarkStart, p.WatermarkEnd, p.LogicalPeriod, p.RawRowCount,
 		p.ModelRowCount, p.BuildDurationMs, p.Mode, p.PrimaryKey, p.Description, p.Folder, entries, published,
 		p.SnapshotID, p.Status, p.Error, p.CreatedAt, p.UpdatedAt, p.ConfirmedAt)
 	if err != nil {
@@ -124,12 +124,12 @@ func (s *Store) UpdatePublicationPending(ctx context.Context, p model.DuckLakePu
 	res, err := s.db.ExecContext(ctx, `UPDATE ducklake_publications SET
 		entries_json=?, published_version_ids_json=?, definition_hash=?, input_hash=?, candidate_hash=?,
 		expected_parent_version_id=?, expected_prev_watermark=?, expected_prev_batch_id=?, expected_prev_batch_key=?,
-		expected_parent_asset_id=?, watermark_start=?, watermark_end=?, raw_row_count=?, model_row_count=?,
+		expected_parent_asset_id=?, watermark_start=?, watermark_end=?, logical_period=?, raw_row_count=?, model_row_count=?,
 		build_duration_ms=?, mode=?, primary_key=?, description=?, folder=?, updated_at=?
 		WHERE id=? AND workspace_id=? AND status='pending'`,
 		entries, published, p.DefinitionHash, p.InputHash, p.CandidateHash,
 		p.ExpectedParentVersionID, p.ExpectedPrevWatermark, p.ExpectedPrevBatchID, p.ExpectedPrevBatchKey,
-		p.ExpectedParentAssetID, p.WatermarkStart, p.WatermarkEnd, p.RawRowCount, p.ModelRowCount,
+		p.ExpectedParentAssetID, p.WatermarkStart, p.WatermarkEnd, p.LogicalPeriod, p.RawRowCount, p.ModelRowCount,
 		p.BuildDurationMs, p.Mode, p.PrimaryKey, p.Description, p.Folder, now, p.ID, p.WorkspaceID)
 	if err != nil {
 		return err
@@ -219,9 +219,26 @@ func (s *Store) SetWorkspaceDuckLakeCatalog(ctx context.Context, wsID, catalogID
 	return err
 }
 
+// isOlderPeriodTx reports whether incomingPeriod is strictly older than an asset's
+// already-promoted formal logical period (D1: prevents historical/late runs from demoting current pointers).
+func isOlderPeriodTx(ctx context.Context, tx *sql.Tx, wsID, assetID, incomingPeriod string) bool {
+	if strings.TrimSpace(incomingPeriod) == "" || strings.TrimSpace(assetID) == "" {
+		return false
+	}
+	var currentPeriod string
+	if err := tx.QueryRowContext(ctx, `SELECT current_logical_period FROM assets WHERE workspace_id=? AND id=?`, wsID, assetID).Scan(&currentPeriod); err != nil {
+		return false
+	}
+	if strings.TrimSpace(currentPeriod) == "" {
+		return false
+	}
+	return incomingPeriod < currentPeriod
+}
+
 // applyAssetVersionTx inserts or switches an asset version for a DuckLake
 // publication entry. It fails with ErrConflict if the expected parent pointer
-// no longer matches the current Go control-plane pointer.
+// no longer matches the current Go control-plane pointer (unless the entry is
+// a historical period that preserves the existing formal pointer — D1).
 func applyAssetVersionTx(ctx context.Context, tx *sql.Tx, pub model.DuckLakePublication, entry model.DuckLakePublicationEntry, snapshotID int64, now string) error {
 	versionID := entry.AssetVersionID
 	if versionID == "" {
@@ -247,7 +264,8 @@ func applyAssetVersionTx(ctx context.Context, tx *sql.Tx, pub model.DuckLakePubl
 	refJSON, _ := json.Marshal(ref)
 	manifest, _ := json.Marshal(map[string]any{
 		"publicationId": pub.ID, "catalogId": pub.CatalogID, "schema": schema, "table": entry.Table,
-		"snapshotId": snapshotID, "runKey": pub.RunKey, "buildId": pub.BuildID, "candidateHash": entry.CandidateHash, "createdAt": now,
+		"snapshotId": snapshotID, "runKey": pub.RunKey, "buildId": pub.BuildID, "candidateHash": entry.CandidateHash,
+		"logicalPeriod": pub.LogicalPeriod, "createdAt": now,
 	})
 	filesJSON := "[]"
 	var manifestJSON string
@@ -256,9 +274,9 @@ func applyAssetVersionTx(ctx context.Context, tx *sql.Tx, pub model.DuckLakePubl
 	}
 	_ = manifestJSON
 	if entry.IsNewAsset {
-		_, err := tx.ExecContext(ctx, `INSERT INTO assets (id, workspace_id, name, schema_name, connection_id, storage_engine, dialect, origin, description, folder, current_version_id, model_id, source_job_id, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 'local-duckdb', 'duckdb', 'duckdb', ?, ?, ?, ?, ?, ?, ?, ?)`,
-			entry.AssetID, pub.WorkspaceID, entry.AssetName, schema, entry.Origin, entry.Description, entry.Folder, versionID, entry.ModelID, pub.JobID, now, now)
+		_, err := tx.ExecContext(ctx, `INSERT INTO assets (id, workspace_id, name, schema_name, connection_id, storage_engine, dialect, origin, description, folder, current_version_id, current_logical_period, model_id, source_job_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'local-duckdb', 'duckdb', 'duckdb', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			entry.AssetID, pub.WorkspaceID, entry.AssetName, schema, entry.Origin, entry.Description, entry.Folder, versionID, pub.LogicalPeriod, entry.ModelID, pub.JobID, now, now)
 		if err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "unique") {
 				return ErrConflict
@@ -266,34 +284,56 @@ func applyAssetVersionTx(ctx context.Context, tx *sql.Tx, pub model.DuckLakePubl
 			return err
 		}
 	} else {
-		var current string
-		err := tx.QueryRowContext(ctx, `SELECT current_version_id FROM assets WHERE workspace_id=? AND id=?`, pub.WorkspaceID, entry.AssetID).Scan(&current)
+		var current, currentPeriod string
+		err := tx.QueryRowContext(ctx, `SELECT current_version_id, current_logical_period FROM assets WHERE workspace_id=? AND id=?`, pub.WorkspaceID, entry.AssetID).Scan(&current, &currentPeriod)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrConflict
 		}
 		if err != nil {
 			return err
 		}
-		if current != entry.ExpectedParentVersion {
-			return ErrConflict
+		isHistorical := strings.TrimSpace(pub.LogicalPeriod) != "" && strings.TrimSpace(currentPeriod) != "" && pub.LogicalPeriod < currentPeriod
+		if !isHistorical {
+			if current != entry.ExpectedParentVersion {
+				return ErrConflict
+			}
+			nextPeriod := currentPeriod
+			if strings.TrimSpace(pub.LogicalPeriod) != "" && pub.LogicalPeriod >= currentPeriod {
+				nextPeriod = pub.LogicalPeriod
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE assets SET current_version_id=?, current_logical_period=?, model_id=CASE WHEN ?<>'' THEN ? ELSE model_id END, source_job_id=CASE WHEN ?<>'' THEN ? ELSE source_job_id END,
+				description=CASE WHEN ?<>'' THEN ? ELSE description END, folder=CASE WHEN ?<>'' THEN ? ELSE folder END, updated_at=?
+				WHERE workspace_id=? AND id=? AND current_version_id=?`,
+				versionID, nextPeriod, entry.ModelID, entry.ModelID, pub.JobID, pub.JobID,
+				entry.Description, entry.Description, entry.Folder, entry.Folder, now,
+				pub.WorkspaceID, entry.AssetID, entry.ExpectedParentVersion)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return ErrConflict
+			}
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE assets SET current_version_id=?, model_id=CASE WHEN ?<>'' THEN ? ELSE model_id END, source_job_id=CASE WHEN ?<>'' THEN ? ELSE source_job_id END,
-			description=CASE WHEN ?<>'' THEN ? ELSE description END, folder=CASE WHEN ?<>'' THEN ? ELSE folder END, updated_at=?
-			WHERE workspace_id=? AND id=? AND current_version_id=?`,
-			versionID, entry.ModelID, entry.ModelID, pub.JobID, pub.JobID,
-			entry.Description, entry.Description, entry.Folder, entry.Folder, now,
-			pub.WorkspaceID, entry.AssetID, entry.ExpectedParentVersion)
-		if err != nil {
+		// If isHistorical == true: DO NOT alter assets.current_version_id or current_logical_period;
+		// only persist the immutable asset_versions row below so historical pinned reads work!
+	}
+	versionNum := entry.AssetVersionNumber
+	if !entry.IsNewAsset {
+		// D1 safety: historical/delayed runs insert immutable rows into asset_versions without moving
+		// assets.current_version_id, so existing.CurrentVersion + 1 can collide with an already-inserted
+		// historical version number. Allocate monotonically from MAX(version)+1 inside the write tx.
+		var maxVer int
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM asset_versions WHERE asset_id=?`, entry.AssetID).Scan(&maxVer); err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return ErrConflict
+		if versionNum <= maxVer {
+			versionNum = maxVer + 1
 		}
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO asset_versions (id, asset_id, workspace_id, version, storage_path, row_count, size_bytes, columns_json, sample_rows_json,
 		created_at, published_at, files_json, manifest_json, model_id, input_versions_json, storage_kind, definition_json, lake_ref_json)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		versionID, entry.AssetID, pub.WorkspaceID, entry.AssetVersionNumber, "", entry.RowCount, entry.SizeBytes,
+		versionID, entry.AssetID, pub.WorkspaceID, versionNum, "", entry.RowCount, entry.SizeBytes,
 		string(columns), string(samples), now, now, filesJSON, string(manifest), entry.ModelID, string(inputVersions), "ducklake", string(entry.Definition), string(refJSON))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -358,18 +398,21 @@ func (s *Store) ConfirmSyncPublication(ctx context.Context, pub model.DuckLakePu
 	if err != nil {
 		return fmt.Errorf("confirm sync batch: %w", err)
 	}
-	watermark := pub.WatermarkEnd
-	res, err = tx.ExecContext(ctx, `UPDATE sync_jobs SET status='success', last_error='', last_run_at=?, updated_at=?,
-		current_asset_id=?, confirmed_watermark=CASE WHEN ?<>'' THEN ? ELSE confirmed_watermark END,
-		confirmed_batch_id=?, confirmed_batch_key=?, confirmed_publication_id=?
-		WHERE workspace_id=? AND id=? AND confirmed_watermark=? AND confirmed_batch_id=? AND confirmed_batch_key=? AND current_asset_id=?`,
-		now, now, entry.AssetID, watermark, watermark, batchID, pub.BatchKey, pub.ID,
-		pub.WorkspaceID, pub.JobID, pub.ExpectedPrevWatermark, pub.ExpectedPrevBatchID, pub.ExpectedPrevBatchKey, pub.ExpectedParentAssetID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return fmt.Errorf("confirm sync job checkpoint: %w", ErrConflict)
+	historical := isOlderPeriodTx(ctx, tx, pub.WorkspaceID, entry.AssetID, pub.LogicalPeriod)
+	if !historical {
+		watermark := pub.WatermarkEnd
+		res, err = tx.ExecContext(ctx, `UPDATE sync_jobs SET status='success', last_error='', last_run_at=?, updated_at=?,
+			current_asset_id=?, confirmed_watermark=CASE WHEN ?<>'' THEN ? ELSE confirmed_watermark END,
+			confirmed_batch_id=?, confirmed_batch_key=?, confirmed_publication_id=?
+			WHERE workspace_id=? AND id=? AND confirmed_watermark=? AND confirmed_batch_id=? AND confirmed_batch_key=? AND current_asset_id=?`,
+			now, now, entry.AssetID, watermark, watermark, batchID, pub.BatchKey, pub.ID,
+			pub.WorkspaceID, pub.JobID, pub.ExpectedPrevWatermark, pub.ExpectedPrevBatchID, pub.ExpectedPrevBatchKey, pub.ExpectedParentAssetID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return fmt.Errorf("confirm sync job checkpoint: %w", ErrConflict)
+		}
 	}
 	return tx.Commit()
 }
@@ -458,18 +501,23 @@ func (s *Store) ConfirmModelPublication(ctx context.Context, pub model.DuckLakeP
 		if entry.Origin == "" {
 			entry.Origin = "sql_model"
 		}
+		historical := isOlderPeriodTx(ctx, tx, pub.WorkspaceID, entry.AssetID, pub.LogicalPeriod)
 		if err := applyAssetVersionTx(ctx, tx, pub, entry, snapshotID, now); err != nil {
 			return err
 		}
-		dur := pub.BuildDurationMs
-		res, err = tx.ExecContext(ctx, `UPDATE models SET status='published', last_build_id=?, last_built_at=?, last_duration_ms=?, row_count=?, error='', published_asset_id=?, updated_at=?
-			WHERE workspace_id=? AND id=?`,
-			pub.BuildID, now, dur, entry.RowCount, entry.AssetID, now, pub.WorkspaceID, entry.ModelID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return ErrConflict
+		// D1: Historical/delayed older period keeps immutable version row & snapshot,
+		// without demoting the model's formal latest stats or published asset pointer.
+		if !historical {
+			dur := pub.BuildDurationMs
+			res, err = tx.ExecContext(ctx, `UPDATE models SET status='published', last_build_id=?, last_built_at=?, last_duration_ms=?, row_count=?, error='', published_asset_id=?, updated_at=?
+				WHERE workspace_id=? AND id=?`,
+				pub.BuildID, now, dur, entry.RowCount, entry.AssetID, now, pub.WorkspaceID, entry.ModelID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return ErrConflict
+			}
 		}
 	}
 	updated := 0

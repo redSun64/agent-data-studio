@@ -160,10 +160,17 @@ func (s *Server) handleCreateCDCJob(w http.ResponseWriter, r *http.Request) {
 	ws := workspaceFrom(r)
 	var req struct {
 		model.CDCJob
-		Start bool `json:"start"`
+		Start       bool                  `json:"start"`
+		WhereClause string                `json:"whereClause"`
+		FilterExpr  string                `json:"filterExpr"`
+		FilterRule  *model.SyncFilterRule `json:"filterRule"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.WhereClause) != "" || strings.TrimSpace(req.FilterExpr) != "" || req.FilterRule != nil {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "实时同步（CDC）首版不支持批过滤条件，请移除过滤配置以避免快照与变更流口径不一致")
 		return
 	}
 	j := req.CDCJob
@@ -261,11 +268,21 @@ func (s *Server) handleUpdateCDCJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "conflict", "CDC 任务运行中，请先停止再修改")
 		return
 	}
-	var j model.CDCJob
-	if err := decodeJSON(r, &j); err != nil {
+	var req struct {
+		model.CDCJob
+		WhereClause string                `json:"whereClause"`
+		FilterExpr  string                `json:"filterExpr"`
+		FilterRule  *model.SyncFilterRule `json:"filterRule"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
 		return
 	}
+	if strings.TrimSpace(req.WhereClause) != "" || strings.TrimSpace(req.FilterExpr) != "" || req.FilterRule != nil {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "实时同步（CDC）首版不支持批过滤条件，请移除过滤配置以避免快照与变更流口径不一致")
+		return
+	}
+	j := req.CDCJob
 	j.ID, j.WorkspaceID = id, ws.ID
 	if j.Name == "" {
 		j.Name = existing.Name

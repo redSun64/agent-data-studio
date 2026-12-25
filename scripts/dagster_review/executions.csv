@@ -1,0 +1,1 @@
+case,node,release_id,task_id,run_id,trigger,period,planned_at,started_at,committed_at,input_version,output_version,row_count,amount,tick_ref,evidence,watermark,asset_id,attempt,current_version,status,bound_at,released_at,read_at,hold_ref,snapshot_ref,source_ref

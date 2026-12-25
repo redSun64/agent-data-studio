@@ -305,7 +305,6 @@ func (s *Server) applyPlan(ctx context.Context, ws model.Workspace, plan specPla
 		s.audit(ws.ID, "admin", "info", actor, "apply_workflow_spec", saved.Name, 0, fmt.Sprintf("%s 工作流 rev %d，cron=%s", pw.Action, saved.Revision, saved.Cron))
 		s.hub.Publish(ws.ID, "workflow", saved)
 	}
-	s.wf.Wake()
 	return map[string]any{"workflows": appliedWorkflows, "models": appliedModels}, nil
 }
 

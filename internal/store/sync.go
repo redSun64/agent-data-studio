@@ -10,16 +10,31 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 )
 
-const syncJobCols = `id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, where_clause, column_mappings_json, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, confirmed_batch_id, confirmed_batch_key, confirmed_publication_id, revision, created_at, updated_at`
+const syncJobCols = `id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, where_clause, where_clause_legacy, filter_rule_json, filter_status, filter_change_policy, column_mappings_json, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, confirmed_batch_id, confirmed_batch_key, confirmed_publication_id, revision, created_at, updated_at`
 
 func scanSyncJob(row interface{ Scan(...any) error }) (model.SyncJob, error) {
 	var j model.SyncJob
 	var pathStyle int
-	var mappingsJSON string
+	var mappingsJSON, filterRuleJSON string
 	err := row.Scan(&j.ID, &j.WorkspaceID, &j.ConnectionID, &j.Name, &j.Description, &j.SourceSchema, &j.SourceTable, &j.TargetTable, &j.PrimaryKey, &j.CursorField,
-		&j.Mode, &j.StorageMode, &j.WhereClause, &mappingsJSON, &j.S3Endpoint, &j.S3Bucket, &j.S3Prefix, &j.S3Region, &pathStyle, &j.S3AccessRef, &j.S3SecretRef,
+		&j.Mode, &j.StorageMode, &j.WhereClause, &j.WhereClauseLegacy, &filterRuleJSON, &j.FilterStatus, &j.FilterChangePolicy, &mappingsJSON, &j.S3Endpoint, &j.S3Bucket, &j.S3Prefix, &j.S3Region, &pathStyle, &j.S3AccessRef, &j.S3SecretRef,
 		&j.Status, &j.LastRunAt, &j.LastError, &j.ConfirmedWatermark, &j.CurrentAssetID, &j.ConfirmedBatchID, &j.ConfirmedBatchKey, &j.ConfirmedPublicationID, &j.Revision, &j.CreatedAt, &j.UpdatedAt)
 	j.S3PathStyle = pathStyle != 0
+	if filterRuleJSON != "" {
+		var rule model.SyncFilterRule
+		if json.Unmarshal([]byte(filterRuleJSON), &rule) == nil {
+			j.FilterRule = &rule
+		}
+	}
+	if j.FilterStatus == "" {
+		if j.FilterRule != nil {
+			j.FilterStatus = "active"
+		} else if strings.TrimSpace(j.WhereClauseLegacy) != "" {
+			j.FilterStatus = "legacy_pending"
+		} else {
+			j.FilterStatus = "none"
+		}
+	}
 	if mappingsJSON != "" {
 		_ = json.Unmarshal([]byte(mappingsJSON), &j.ColumnMappings)
 	}
@@ -95,10 +110,22 @@ func (s *Store) CreateSyncJob(ctx context.Context, j model.SyncJob) (model.SyncJ
 		j.ColumnMappings = []model.SyncColumnMapping{}
 	}
 	mappingsJSON, _ := json.Marshal(j.ColumnMappings)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_jobs (id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, where_clause, column_mappings_json, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, confirmed_batch_id, confirmed_batch_key, confirmed_publication_id, revision, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	filterRuleJSON := ""
+	if j.FilterRule != nil {
+		b, _ := json.Marshal(j.FilterRule)
+		filterRuleJSON = string(b)
+	}
+	if j.FilterStatus == "" {
+		if j.FilterRule != nil {
+			j.FilterStatus = "active"
+		} else {
+			j.FilterStatus = "none"
+		}
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_jobs (id, workspace_id, connection_id, name, description, source_schema, source_table, target_table, primary_key, cursor_field, mode, storage_mode, where_clause, where_clause_legacy, filter_rule_json, filter_status, filter_change_policy, column_mappings_json, s3_endpoint, s3_bucket, s3_prefix, s3_region, s3_path_style, s3_access_ref, s3_secret_ref, status, last_run_at, last_error, confirmed_watermark, current_asset_id, confirmed_batch_id, confirmed_batch_key, confirmed_publication_id, revision, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		j.ID, j.WorkspaceID, j.ConnectionID, j.Name, j.Description, j.SourceSchema, j.SourceTable, j.TargetTable, j.PrimaryKey, j.CursorField,
-		j.Mode, j.StorageMode, j.WhereClause, string(mappingsJSON), j.S3Endpoint, j.S3Bucket, j.S3Prefix, j.S3Region, ps, j.S3AccessRef, j.S3SecretRef,
+		j.Mode, j.StorageMode, j.WhereClause, j.WhereClauseLegacy, filterRuleJSON, j.FilterStatus, j.FilterChangePolicy, string(mappingsJSON), j.S3Endpoint, j.S3Bucket, j.S3Prefix, j.S3Region, ps, j.S3AccessRef, j.S3SecretRef,
 		j.Status, j.LastRunAt, j.LastError, j.ConfirmedWatermark, j.CurrentAssetID, j.ConfirmedBatchID, j.ConfirmedBatchKey, j.ConfirmedPublicationID, j.Revision, now, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -138,8 +165,22 @@ func (s *Store) UpdateSyncJob(ctx context.Context, j model.SyncJob) (model.SyncJ
 		j.ColumnMappings = []model.SyncColumnMapping{}
 	}
 	mappingsJSON, _ := json.Marshal(j.ColumnMappings)
-	_, err = s.db.ExecContext(ctx, `UPDATE sync_jobs SET connection_id=?, name=?, description=?, source_schema=?, source_table=?, target_table=?, primary_key=?, cursor_field=?, mode=?, storage_mode=?, where_clause=?, column_mappings_json=?, s3_endpoint=?, s3_bucket=?, s3_prefix=?, s3_region=?, s3_path_style=?, s3_access_ref=?, s3_secret_ref=?, status=?, last_run_at=?, last_error=?, confirmed_watermark=?, current_asset_id=?, revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
-		j.ConnectionID, j.Name, j.Description, j.SourceSchema, j.SourceTable, j.TargetTable, j.PrimaryKey, j.CursorField, j.Mode, j.StorageMode, j.WhereClause, string(mappingsJSON), j.S3Endpoint, j.S3Bucket, j.S3Prefix, j.S3Region, ps, j.S3AccessRef, j.S3SecretRef,
+	filterRuleJSON := ""
+	if j.FilterRule != nil {
+		b, _ := json.Marshal(j.FilterRule)
+		filterRuleJSON = string(b)
+	}
+	if j.FilterStatus == "" {
+		if j.FilterRule != nil {
+			j.FilterStatus = "active"
+		} else if strings.TrimSpace(j.WhereClauseLegacy) != "" {
+			j.FilterStatus = "legacy_pending"
+		} else {
+			j.FilterStatus = "none"
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE sync_jobs SET connection_id=?, name=?, description=?, source_schema=?, source_table=?, target_table=?, primary_key=?, cursor_field=?, mode=?, storage_mode=?, where_clause=?, where_clause_legacy=?, filter_rule_json=?, filter_status=?, filter_change_policy=?, column_mappings_json=?, s3_endpoint=?, s3_bucket=?, s3_prefix=?, s3_region=?, s3_path_style=?, s3_access_ref=?, s3_secret_ref=?, status=?, last_run_at=?, last_error=?, confirmed_watermark=?, current_asset_id=?, revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
+		j.ConnectionID, j.Name, j.Description, j.SourceSchema, j.SourceTable, j.TargetTable, j.PrimaryKey, j.CursorField, j.Mode, j.StorageMode, j.WhereClause, j.WhereClauseLegacy, filterRuleJSON, j.FilterStatus, j.FilterChangePolicy, string(mappingsJSON), j.S3Endpoint, j.S3Bucket, j.S3Prefix, j.S3Region, ps, j.S3AccessRef, j.S3SecretRef,
 		j.Status, j.LastRunAt, j.LastError, j.ConfirmedWatermark, j.CurrentAssetID, j.Revision, now, j.WorkspaceID, j.ID)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -168,16 +209,18 @@ func (s *Store) UpdateSyncJobRuntime(ctx context.Context, wsID, id, status, last
 	return err
 }
 
-const syncBatchCols = `id, workspace_id, job_id, run_key, status, stage, progress_rows, duration_ms, started_at, finished_at, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, asset_version_id, dlt_state_path, log_text, error, batch_key, publication_id, definition_hash, input_hash, candidate_hash, ducklake_snapshot_id, created_at, updated_at`
+const syncBatchCols = `id, workspace_id, job_id, run_key, status, stage, progress_rows, duration_ms, started_at, finished_at, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, no_new_version, asset_version_id, dlt_state_path, log_text, error, batch_key, publication_id, definition_hash, input_hash, candidate_hash, ducklake_snapshot_id, created_at, updated_at`
 
 func scanSyncBatch(row interface{ Scan(...any) error }) (model.SyncBatch, error) {
 	var b model.SyncBatch
 	var files string
+	var noNew int
 	err := row.Scan(&b.ID, &b.WorkspaceID, &b.JobID, &b.RunKey, &b.Status, &b.Stage, &b.ProgressRows, &b.DurationMs, &b.StartedAt, &b.FinishedAt, &b.StagingPath, &b.StorageMode, &files, &b.ManifestPath,
-		&b.WatermarkStart, &b.WatermarkEnd, &b.RowCount, &b.AssetVersionID, &b.DLTStatePath, &b.LogText, &b.Error, &b.BatchKey, &b.PublicationID, &b.DefinitionHash, &b.InputHash, &b.CandidateHash, &b.DuckLakeSnapshotID, &b.CreatedAt, &b.UpdatedAt)
+		&b.WatermarkStart, &b.WatermarkEnd, &b.RowCount, &noNew, &b.AssetVersionID, &b.DLTStatePath, &b.LogText, &b.Error, &b.BatchKey, &b.PublicationID, &b.DefinitionHash, &b.InputHash, &b.CandidateHash, &b.DuckLakeSnapshotID, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
 		return b, err
 	}
+	b.NoNewVersion = noNew != 0
 	_ = json.Unmarshal([]byte(files), &b.Files)
 	if b.Files == nil {
 		b.Files = []model.SyncFile{}
@@ -189,6 +232,83 @@ func (s *Store) UpdateSyncBatchProgress(ctx context.Context, batchID, stage stri
 	_, err := s.db.ExecContext(ctx, `UPDATE sync_batches SET stage=?, progress_rows=?, duration_ms=?, updated_at=? WHERE id=?`,
 		stage, progressRows, durationMs, model.NowISO(), batchID)
 	return err
+}
+
+// UpdateSyncJobAndOptionallyReset atomically updates a sync job config and
+// optionally clears its confirmed watermark in a single SQLite transaction (A6).
+func (s *Store) UpdateSyncJobAndOptionallyReset(ctx context.Context, j model.SyncJob, resetWatermark bool) (model.SyncJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.GetSyncJob(ctx, j.WorkspaceID, j.ID)
+	if err != nil {
+		return j, err
+	}
+	if j.Revision > 0 && existing.Revision > j.Revision {
+		return j, ErrConflict
+	}
+	if j.Revision <= existing.Revision {
+		j.Revision = existing.Revision + 1
+	}
+	if j.Status == "" {
+		j.Status = existing.Status
+	}
+	if j.ColumnMappings == nil {
+		j.ColumnMappings = existing.ColumnMappings
+	}
+	if j.ColumnMappings == nil {
+		j.ColumnMappings = []model.SyncColumnMapping{}
+	}
+	ps := 0
+	if j.S3PathStyle {
+		ps = 1
+	}
+	mappingsJSON, _ := json.Marshal(j.ColumnMappings)
+	filterRuleJSON := ""
+	if j.FilterRule != nil {
+		b, _ := json.Marshal(j.FilterRule)
+		filterRuleJSON = string(b)
+	}
+	if j.FilterStatus == "" {
+		if j.FilterRule != nil {
+			j.FilterStatus = "active"
+		} else if strings.TrimSpace(j.WhereClauseLegacy) != "" {
+			j.FilterStatus = "legacy_pending"
+		} else {
+			j.FilterStatus = "none"
+		}
+	}
+	now := model.NowISO()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return j, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE sync_jobs SET connection_id=?, name=?, description=?, source_schema=?, source_table=?, target_table=?, primary_key=?, cursor_field=?, mode=?, storage_mode=?, where_clause=?, where_clause_legacy=?, filter_rule_json=?, filter_status=?, filter_change_policy=?, column_mappings_json=?, s3_endpoint=?, s3_bucket=?, s3_prefix=?, s3_region=?, s3_path_style=?, s3_access_ref=?, s3_secret_ref=?, status=?, last_run_at=?, last_error=?, confirmed_watermark=?, current_asset_id=?, revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
+		j.ConnectionID, j.Name, j.Description, j.SourceSchema, j.SourceTable, j.TargetTable, j.PrimaryKey, j.CursorField, j.Mode, j.StorageMode, j.WhereClause, j.WhereClauseLegacy, filterRuleJSON, j.FilterStatus, j.FilterChangePolicy, string(mappingsJSON), j.S3Endpoint, j.S3Bucket, j.S3Prefix, j.S3Region, ps, j.S3AccessRef, j.S3SecretRef,
+		j.Status, j.LastRunAt, j.LastError, j.ConfirmedWatermark, j.CurrentAssetID, j.Revision, now, j.WorkspaceID, j.ID)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return j, ErrConflict
+		}
+		return j, err
+	}
+	if resetWatermark {
+		if _, err = tx.ExecContext(ctx, `UPDATE sync_jobs SET confirmed_watermark='', confirmed_batch_id='', confirmed_batch_key='', confirmed_publication_id='', last_error='', status='idle', updated_at=? WHERE workspace_id=? AND id=?`,
+			now, j.WorkspaceID, j.ID); err != nil {
+			return j, err
+		}
+		j.ConfirmedWatermark = ""
+		j.ConfirmedBatchID = ""
+		j.ConfirmedBatchKey = ""
+		j.ConfirmedPublicationID = ""
+		j.Status = "idle"
+		j.LastError = ""
+	}
+	if err := tx.Commit(); err != nil {
+		return j, err
+	}
+	j.CreatedAt, j.UpdatedAt = existing.CreatedAt, now
+	return j, nil
 }
 
 func (s *Store) ResetSyncJobWatermark(ctx context.Context, wsID, id string) error {
@@ -252,11 +372,15 @@ func (s *Store) UpsertSyncBatch(ctx context.Context, b model.SyncBatch) (model.S
 		b.CreatedAt = now
 	}
 	files, _ := json.Marshal(b.Files)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_batches (id, workspace_id, job_id, run_key, status, stage, progress_rows, duration_ms, started_at, finished_at, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, asset_version_id, dlt_state_path, log_text, error, batch_key, publication_id, definition_hash, input_hash, candidate_hash, ducklake_snapshot_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(job_id, run_key) DO UPDATE SET status=excluded.status, stage=excluded.stage, progress_rows=excluded.progress_rows, duration_ms=excluded.duration_ms, started_at=excluded.started_at, finished_at=excluded.finished_at, staging_path=excluded.staging_path, storage_mode=excluded.storage_mode, files_json=excluded.files_json, manifest_path=excluded.manifest_path, watermark_start=excluded.watermark_start, watermark_end=excluded.watermark_end, row_count=excluded.row_count, asset_version_id=excluded.asset_version_id, dlt_state_path=excluded.dlt_state_path, log_text=excluded.log_text, error=excluded.error, batch_key=excluded.batch_key, publication_id=excluded.publication_id, definition_hash=excluded.definition_hash, input_hash=excluded.input_hash, candidate_hash=excluded.candidate_hash, ducklake_snapshot_id=excluded.ducklake_snapshot_id, updated_at=excluded.updated_at`,
+	noNew := 0
+	if b.NoNewVersion {
+		noNew = 1
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sync_batches (id, workspace_id, job_id, run_key, status, stage, progress_rows, duration_ms, started_at, finished_at, staging_path, storage_mode, files_json, manifest_path, watermark_start, watermark_end, row_count, no_new_version, asset_version_id, dlt_state_path, log_text, error, batch_key, publication_id, definition_hash, input_hash, candidate_hash, ducklake_snapshot_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(job_id, run_key) DO UPDATE SET status=excluded.status, stage=excluded.stage, progress_rows=excluded.progress_rows, duration_ms=excluded.duration_ms, started_at=excluded.started_at, finished_at=excluded.finished_at, staging_path=excluded.staging_path, storage_mode=excluded.storage_mode, files_json=excluded.files_json, manifest_path=excluded.manifest_path, watermark_start=excluded.watermark_start, watermark_end=excluded.watermark_end, row_count=excluded.row_count, no_new_version=excluded.no_new_version, asset_version_id=excluded.asset_version_id, dlt_state_path=excluded.dlt_state_path, log_text=excluded.log_text, error=excluded.error, batch_key=excluded.batch_key, publication_id=excluded.publication_id, definition_hash=excluded.definition_hash, input_hash=excluded.input_hash, candidate_hash=excluded.candidate_hash, ducklake_snapshot_id=excluded.ducklake_snapshot_id, updated_at=excluded.updated_at`,
 		b.ID, b.WorkspaceID, b.JobID, b.RunKey, b.Status, b.Stage, b.ProgressRows, b.DurationMs, b.StartedAt, b.FinishedAt, b.StagingPath, b.StorageMode, string(files), b.ManifestPath,
-		b.WatermarkStart, b.WatermarkEnd, b.RowCount, b.AssetVersionID, b.DLTStatePath, b.LogText, b.Error, b.BatchKey, b.PublicationID, b.DefinitionHash, b.InputHash, b.CandidateHash, b.DuckLakeSnapshotID, b.CreatedAt, now)
+		b.WatermarkStart, b.WatermarkEnd, b.RowCount, noNew, b.AssetVersionID, b.DLTStatePath, b.LogText, b.Error, b.BatchKey, b.PublicationID, b.DefinitionHash, b.InputHash, b.CandidateHash, b.DuckLakeSnapshotID, b.CreatedAt, now)
 	if err != nil {
 		return b, err
 	}

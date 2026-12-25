@@ -1,0 +1,9 @@
+case_id,phase,observed_at,fault_at,verified_at,before_release,target_release,loaded_at_fault,ui_at_fault,active_after,loaded_after,task_id,period,exec_key,run_ids,success_run,attempts,ledger_successes,commits,output_version,outcome,expected_rows,actual_rows,duplicate_rows,watermark_before,expected_watermark,watermark_after,reply_a,reply_b,reused,fault_ref,dagster_ref,ledger_ref,data_ref,api_ref,ui_ref
+candidate,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+final,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+sync,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+model,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+dispatch,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+drop,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+same,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+conflict,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,

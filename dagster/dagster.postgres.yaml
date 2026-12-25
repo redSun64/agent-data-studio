@@ -1,0 +1,29 @@
+# Pre-production / production PostgreSQL configuration template for Dagster OSS.
+# Mount as $DAGSTER_HOME/dagster.yaml and set the environment variables below.
+# Uses a dedicated database and account separate from Studio's PostgreSQL database.
+storage:
+  postgres:
+    postgres_db:
+      hostname:
+        env: DAGSTER_PG_HOST
+      port:
+        env: DAGSTER_PG_PORT
+      db_name:
+        env: DAGSTER_PG_DB
+      username:
+        env: DAGSTER_PG_USER
+      password:
+        env: DAGSTER_PG_PASSWORD
+
+run_coordinator:
+  module: dagster._core.run_coordinator
+  class: QueuedRunCoordinator
+  config:
+    max_concurrent_runs: 4
+
+run_retries:
+  enabled: true
+  max_retries: 0
+
+telemetry:
+  enabled: false

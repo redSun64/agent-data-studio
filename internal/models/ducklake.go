@@ -134,6 +134,9 @@ func (r *Runner) resumeLakeBuild(ctx context.Context, ws model.Workspace, target
 			return model.ModelBuild{}, cerr
 		}
 	}
+	if r.BeforeCommitHook != nil {
+		r.BeforeCommitHook("dbt_executing")
+	}
 	confirmed, err := r.DuckLake.PublishModelPublication(ctx, ws, pub, r.TestCrashPoint)
 	build, berr := r.Store.GetModelBuild(ctx, ws.ID, pub.BuildID)
 	if err != nil {
@@ -300,16 +303,26 @@ func (r *Runner) buildTargetDuckLake(ctx context.Context, ws model.Workspace, ta
 	if err := os.WriteFile(filepath.Join(runDir, "profiles.yml"), []byte(profilesYAML(dbPath)), 0o644); err != nil {
 		return finishFailure("failed", err.Error(), "", runDir)
 	}
+	pins, err := r.Store.PinnedInputs(ctx, wsID, r.InputVersions)
+	if err != nil {
+		return finishFailure("failed", err.Error(), "", runDir)
+	}
+	pinnedRefNames := map[string]bool{}
+	closureNames := map[string]bool{}
 	for _, m := range closure {
-		if err := os.WriteFile(filepath.Join(runDir, "models", m.Name+".sql"), []byte(modelFileSQL(m)), 0o644); err != nil {
+		closureNames[strings.ToLower(m.Name)] = true
+	}
+	for _, p := range pins {
+		if !closureNames[strings.ToLower(p.Name)] {
+			pinnedRefNames[strings.ToLower(p.Name)] = true
+		}
+	}
+	for _, m := range closure {
+		if err := os.WriteFile(filepath.Join(runDir, "models", m.Name+".sql"), []byte(modelFileSQLWithPinnedRefs(m, pinnedRefNames)), 0o644); err != nil {
 			return finishFailure("failed", err.Error(), "", runDir)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(runDir, "models", "schema.yml"), []byte(schemaYAML(closure)), 0o644); err != nil {
-		return finishFailure("failed", err.Error(), "", runDir)
-	}
-	pins, err := r.Store.PinnedInputs(ctx, wsID, r.InputVersions)
-	if err != nil {
 		return finishFailure("failed", err.Error(), "", runDir)
 	}
 	resolvedPins, err := r.resolveLakePinsForRun(ctx, pins, filepath.Join(runDir, "inputs"))
@@ -541,7 +554,7 @@ func (r *Runner) buildTargetDuckLake(ctx context.Context, ws model.Workspace, ta
 		Schema: "main", Table: target.Name, DefinitionHash: defHashGlobal, InputHash: inputHashGlobal,
 		CandidateHash: candHashGlobal, ExpectedParentVersionID: targetExpectedParent,
 		ExpectedParentAssetID: targetAssetID, BuildDurationMs: time.Since(start).Milliseconds(),
-		Mode: "build", PrimaryKey: "", Entries: entries, PublishedVersionIDs: publishedVersionIDs,
+		Mode: "build", PrimaryKey: "", LogicalPeriod: r.LogicalPeriod, Entries: entries, PublishedVersionIDs: publishedVersionIDs,
 		Status: "pending",
 	}
 	if _, err := r.Store.CreatePublication(ctx, pub); err != nil {
@@ -556,6 +569,9 @@ func (r *Runner) buildTargetDuckLake(ctx context.Context, ws model.Workspace, ta
 	build.DurationMs = time.Since(start).Milliseconds()
 	if err := r.Store.UpdateModelBuild(ctx, build); err != nil {
 		return finishFailure("failed", "持久化构建产物失败: "+err.Error(), logText, runDir)
+	}
+	if r.BeforeCommitHook != nil {
+		r.BeforeCommitHook("dbt_executing")
 	}
 	confirmed, err := r.DuckLake.PublishModelPublication(ctx, ws, pub, r.TestCrashPoint)
 	if err != nil {

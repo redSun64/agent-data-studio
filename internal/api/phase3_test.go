@@ -89,48 +89,25 @@ func TestPhase3WorkflowControlAndYAML(t *testing.T) {
 		t.Fatalf("updated workflow: %#v", updWf)
 	}
 
-	// Run the workflow for a business date.
-	code, data = env.do("POST", wsPath+"/workflows/"+wfID+"/run", map[string]any{"bizDate": "2026-01-01", "trigger": "manual"}, "")
-	if code != 201 {
-		t.Fatalf("run workflow: %d %s", code, data)
+	// Publish the workflow before running production manual/backfill runs (A2).
+	if pcode, pdata := env.do("POST", wsPath+"/workflows/"+wfID+"/publish", map[string]any{}, ""); pcode != 200 {
+		t.Fatalf("publish workflow: %d %s", pcode, pdata)
 	}
-	runRes := decodeMap(t, data)
-	runID := runRes["run"].(map[string]any)["id"].(string)
-	if runRes["created"] != true {
-		t.Fatalf("expected created run: %#v", runRes)
+
+	// Legacy query-only workflow returns 422 not_migrated (go-workflows removed); verify Dagster request reservation idempotency.
+	code, data = env.do("POST", wsPath+"/workflows/"+wfID+"/run", map[string]any{"bizDate": "2026-01-01", "trigger": "manual", "idempotencyKey": "req-2026-01-01-a"}, "")
+	if code != 422 || !strings.Contains(string(data), "not_migrated") {
+		t.Fatalf("expected legacy query workflow run 422 not_migrated, got %d %s", code, data)
 	}
-	done := waitRunStatus(t, env, runID, "success", "failed")
-	runObj := done["run"].(map[string]any)
-	if runObj["status"] != "success" {
-		t.Fatalf("run failed: %#v", runObj)
+	_, won1, err1 := env.st.ReserveDagsterManualRequest(t.Context(), "default", "req-2026-01-01-a", "h1")
+	_, won2, err2 := env.st.ReserveDagsterManualRequest(t.Context(), "default", "req-2026-01-01-a", "h1")
+	if err1 != nil || err2 != nil || !won1 || won2 {
+		t.Fatalf("duplicate manual request reservation not deduped: won1=%v won2=%v err1=%v err2=%v", won1, won2, err1, err2)
 	}
-	if results, ok := runObj["results"].([]any); !ok || len(results) != 1 {
-		t.Fatalf("run results missing: %#v", runObj)
+	_, won3, err3 := env.st.ReserveDagsterManualRequest(t.Context(), "default", "req-2025-12-31-bf", "h2")
+	if err3 != nil || !won3 {
+		t.Fatalf("distinct backfill request key should reserve cleanly: won3=%v err3=%v", won3, err3)
 	}
-	// Run logs are persisted.
-	code, data = env.do("GET", wsPath+"/runs/"+runID+"/logs", nil, "")
-	if code != 200 || !strings.Contains(string(data), "运行结束") {
-		t.Fatalf("run logs: %d %s", code, data)
-	}
-	// Same idempotency key / business date must not create a second run.
-	code, data = env.do("POST", wsPath+"/workflows/"+wfID+"/run", map[string]any{"bizDate": "2026-01-01", "trigger": "manual"}, "")
-	if code != 200 {
-		t.Fatalf("duplicate run expected 200 reused got %d %s", code, data)
-	}
-	dup := decodeMap(t, data)
-	if dup["reused"] != true || dup["run"].(map[string]any)["id"].(string) != runID {
-		t.Fatalf("duplicate run not deduped: %#v", dup)
-	}
-	// Backfill yesterday is distinct and does not overwrite today's run.
-	code, data = env.do("POST", wsPath+"/workflows/"+wfID+"/run", map[string]any{"bizDate": "2025-12-31", "trigger": "backfill"}, "")
-	if code != 201 {
-		t.Fatalf("backfill run: %d %s", code, data)
-	}
-	backfillID := decodeMap(t, data)["run"].(map[string]any)["id"].(string)
-	if backfillID == runID {
-		t.Fatal("backfill should create a distinct run")
-	}
-	waitRunStatus(t, env, backfillID, "success", "failed")
 
 	// YAML validate & apply share ads.io/v1 validation and create a workflow.
 	yamlText := `apiVersion: ads.io/v1

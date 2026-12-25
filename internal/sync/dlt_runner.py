@@ -191,6 +191,25 @@ def cast_target_type(val, target_type: str):
     return val
 
 
+def coerce_filter_param(conn, family: str, schema: str, table: str, value, col_type: str):
+    if value is None or not isinstance(value, str):
+        return value
+    t = (col_type or "").lower()
+    if family == "sqlserver" and any(k in t for k in ("date", "time")):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc)
+        if t.strip() == "date":
+            return parsed.date().isoformat()
+        if "datetimeoffset" in t:
+            return parsed.isoformat()
+        return parsed.replace(tzinfo=None).isoformat()
+    return value
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: dlt_runner.py <config.json>", file=sys.stderr)
@@ -264,12 +283,26 @@ def main() -> int:
     @dlt.resource(name=cfg.get("resource_name") or table, primary_key=effective_pk, write_disposition="merge")
     def rows():
         params = {}
+        where_parts = []
+        filter_sql = str(cfg.get("filter_sql") or "").strip()
+        filter_params = cfg.get("filter_params") or {}
+        filter_types = cfg.get("filter_param_types") or {}
+        if filter_sql:
+            if not isinstance(filter_params, dict):
+                raise ValueError("filter_params 必须是对象")
+            # Always parenthesize the user filter so OR clauses can never bypass watermark!
+            where_parts.append(f"({filter_sql})")
+            for k, v in filter_params.items():
+                if not re.match(r"^ads_f_\d+$", str(k)):
+                    raise ValueError(f"非法过滤参数名: {k!r}")
+                params[k] = v
         # Avoid forcing ORDER BY on source DB for full extracts (prevents expensive filesort).
         if mode == "incremental" and cursor and watermark:
-            stmt_text = f"SELECT {select_expr} FROM {q_schema}.{q_table} WHERE {q_cursor} >= :ads_watermark"
+            where_parts.append(f"({q_cursor} >= :ads_watermark)")
             params["ads_watermark"] = watermark
-        else:
-            stmt_text = f"SELECT {select_expr} FROM {q_schema}.{q_table}"
+        stmt_text = f"SELECT {select_expr} FROM {q_schema}.{q_table}"
+        if where_parts:
+            stmt_text += " WHERE " + " AND ".join(where_parts)
         with engine.connect() as conn:
             trans = conn.begin()
             result = None
@@ -280,6 +313,9 @@ def main() -> int:
                     conn.execute(text("START TRANSACTION READ ONLY"))
                 if family == "sqlserver" and "ads_watermark" in params:
                     params["ads_watermark"] = sqlserver_watermark(conn, schema, table, cursor, watermark)
+                if filter_sql and family == "sqlserver":
+                    for k in list(filter_params.keys()):
+                        params[k] = coerce_filter_param(conn, family, schema, table, params[k], str(filter_types.get(k) or ""))
                 result = conn.execution_options(stream_results=True).execute(
                     text(stmt_text), params
                 )

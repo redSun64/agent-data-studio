@@ -13,10 +13,11 @@ import (
 )
 
 type queryRequest struct {
-	SQL          string         `json:"sql"`
-	Bindings     map[string]any `json:"bindings"`
-	ConnectionID string         `json:"connectionId"`
-	MaxRows      int            `json:"maxRows"`
+	SQL           string            `json:"sql"`
+	Bindings      map[string]any    `json:"bindings"`
+	ConnectionID  string            `json:"connectionId"`
+	AssetVersions map[string]string `json:"assetVersions,omitempty"`
+	MaxRows       int               `json:"maxRows"`
 }
 
 func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +82,27 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
+	}
+	// D1: Support explicit pinned asset version reads (e.g. historical snapshot queries).
+	if len(req.AssetVersions) > 0 {
+		pinned, perr := s.store.PinnedInputs(r.Context(), ws.ID, req.AssetVersions)
+		if perr != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_asset_version", perr.Error())
+			return
+		}
+		pinByID := map[string]model.AssetPin{}
+		for _, p := range pinned {
+			pinByID[p.AssetID] = p
+		}
+		for i := range pins {
+			if override, ok := pinByID[pins[i].AssetID]; ok {
+				pins[i] = override
+				delete(pinByID, pins[i].AssetID)
+			}
+		}
+		for _, extra := range pinByID {
+			pins = append(pins, extra)
+		}
 	}
 	res, err := s.engine.ExecuteSQL(r.Context(), pins, req.SQL, req.Bindings, engine.QueryOptions{MaxRows: maxRows, Truncate: false, Timeout: 8 * time.Second})
 	if err != nil {

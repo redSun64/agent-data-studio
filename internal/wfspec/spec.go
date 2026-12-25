@@ -139,6 +139,9 @@ func NormalizeWorkflow(w *model.Workflow) error {
 			s.Parents = []string{}
 		}
 	}
+	if w.BizDateOffsetDays < -31 || w.BizDateOffsetDays > 7 {
+		return fmt.Errorf("业务日偏移需在 -31..7 天之间")
+	}
 	if _, err := TopoSort(*w); err != nil {
 		return err
 	}

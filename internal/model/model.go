@@ -217,6 +217,8 @@ type Run struct {
 	RetryCount        int             `json:"retryCount,omitempty"`
 	CancelRequested   bool            `json:"cancelRequested,omitempty"`
 	CurrentStepID     string          `json:"currentStepId,omitempty"`
+	RunContext        json.RawMessage `json:"runContext,omitempty"`
+	IsTrial           bool            `json:"isTrial,omitempty"`
 	Flow              json.RawMessage `json:"flow,omitempty"`
 	Results           []StepResult    `json:"results,omitempty"`
 }
@@ -358,6 +360,10 @@ type SyncJob struct {
 	Mode                   string              `json:"mode"`
 	StorageMode            string              `json:"storageMode"`
 	WhereClause            string              `json:"whereClause,omitempty"`
+	WhereClauseLegacy      string              `json:"whereClauseLegacy,omitempty"`
+	FilterRule             *SyncFilterRule     `json:"filterRule,omitempty"`
+	FilterStatus           string              `json:"filterStatus,omitempty"` // none | active | legacy_pending
+	FilterChangePolicy     string              `json:"filterChangePolicy,omitempty"` // keep | reset | backfill
 	ColumnMappings         []SyncColumnMapping `json:"columnMappings,omitempty"`
 	S3Endpoint             string              `json:"s3Endpoint,omitempty"`
 	S3Bucket               string              `json:"s3Bucket,omitempty"`
@@ -407,6 +413,7 @@ type SyncBatch struct {
 	WatermarkStart     string     `json:"watermarkStart"`
 	WatermarkEnd       string     `json:"watermarkEnd"`
 	RowCount           int64      `json:"rowCount"`
+	NoNewVersion       bool       `json:"noNewVersion,omitempty"`
 	AssetVersionID     string     `json:"assetVersionId,omitempty"`
 	DLTStatePath       string     `json:"dltStatePath"`
 	LogText            string     `json:"logText"`

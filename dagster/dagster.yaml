@@ -1,0 +1,24 @@
+storage:
+  sqlite:
+    base_dir: /opt/dagster/dagster_home/storage
+
+run_coordinator:
+  module: dagster._core.run_coordinator
+  class: QueuedRunCoordinator
+  config:
+    max_concurrent_runs: 2
+
+run_retries:
+  enabled: true
+  max_retries: 0
+
+schedules:
+  use_threads: true
+  num_workers: 4
+
+sensors:
+  use_threads: true
+  num_workers: 4
+
+telemetry:
+  enabled: false

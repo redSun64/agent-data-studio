@@ -22,14 +22,19 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/runner"
 	"github.com/redSun64/agent-data-studio/internal/storage"
 	"github.com/redSun64/agent-data-studio/internal/store"
+	"github.com/redSun64/agent-data-studio/internal/syncfilter"
 )
 
 //go:embed dlt_runner.py
 var dltRunnerScript string
 
 type Runner struct {
-	Snapshot       *model.SyncJob
-	SecretDir      string
+	Snapshot        *model.SyncJob
+	PinRuntimeState bool // True only for retries (pinned start watermark/asset) or isolated backfill copies.
+	RunContext      *model.RunContext
+	LogicalPeriod    string
+	BeforeCommitHook func(stage string)
+	SecretDir       string
 	Store          *store.Store
 	Engine         *engine.Engine
 	DataDir        string
@@ -69,15 +74,18 @@ func effectiveCursorField(job model.SyncJob) string {
 
 type RunRequest struct {
 	RunKey         string `json:"runKey"`
+	BizDate        string `json:"bizDate,omitempty"`
+	Timezone       string `json:"timezone,omitempty"`
 	TestCrashPoint string `json:"testCrashPoint,omitempty"`
 }
 
 type RunOutcome struct {
-	Job     model.SyncJob       `json:"job"`
-	Batch   model.SyncBatch     `json:"batch"`
-	Asset   *model.Asset        `json:"asset,omitempty"`
-	Version *model.AssetVersion `json:"version,omitempty"`
-	Reused  bool                `json:"reused"`
+	Job          model.SyncJob       `json:"job"`
+	Batch        model.SyncBatch     `json:"batch"`
+	Asset        *model.Asset        `json:"asset,omitempty"`
+	Version      *model.AssetVersion `json:"version,omitempty"`
+	Reused       bool                `json:"reused"`
+	NoNewVersion bool                `json:"noNewVersion,omitempty"`
 }
 
 type Manifest struct {
@@ -189,7 +197,21 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		return RunOutcome{}, err
 	}
 	if r.Snapshot != nil {
+		liveWatermark := job.ConfirmedWatermark
+		liveAssetID := job.CurrentAssetID
+		liveBatchID := job.ConfirmedBatchID
+		liveBatchKey := job.ConfirmedBatchKey
+		livePubID := job.ConfirmedPublicationID
 		job = *r.Snapshot
+		// T11/A2: Published definition snapshots NEVER override live watermark or
+		// currentAssetId unless caller explicitly pinned runtime state (retry/backfill).
+		if !r.PinRuntimeState {
+			job.ConfirmedWatermark = liveWatermark
+			job.CurrentAssetID = liveAssetID
+			job.ConfirmedBatchID = liveBatchID
+			job.ConfirmedBatchKey = liveBatchKey
+			job.ConfirmedPublicationID = livePubID
+		}
 	}
 	ws, err := r.Store.GetWorkspace(ctx, wsID)
 	if err != nil {
@@ -334,16 +356,52 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 	if err := os.WriteFile(scriptPath, []byte(dltRunnerScript), 0o700); err != nil {
 		return RunOutcome{}, err
 	}
+	// Compile active structured filter rule using the immutable RunContext.
+	// Parse/compile errors MUST fail loudly — never degrade to a full table scan.
+	var compiledFilter *model.CompiledSyncFilter
+	if job.FilterStatus == "active" && job.FilterRule != nil {
+		var rc model.RunContext
+		if r.RunContext != nil {
+			rc = *r.RunContext
+		} else {
+			var rcErr error
+			rc, rcErr = syncfilter.BuildRunContext(time.Now().UTC(), "Asia/Shanghai", "", 0)
+			if rcErr != nil {
+				r.failBatch(ctx, job, batch, "failed", "构建运行上下文失败: "+rcErr.Error(), "")
+				return RunOutcome{}, rcErr
+			}
+		}
+		var cols []model.Column
+		for _, t := range conn.Tables {
+			if strings.EqualFold(t.Schema, job.SourceSchema) && strings.EqualFold(t.Name, job.SourceTable) {
+				cols = t.Columns
+				break
+			}
+		}
+		var fErr error
+		compiledFilter, fErr = syncfilter.Compile(job.FilterRule, cols, family, rc)
+		if fErr != nil {
+			err := fmt.Errorf("同步过滤条件编译失败（已阻止退化为全表扫描）: %w", fErr)
+			r.failBatch(ctx, job, batch, "failed", err.Error(), "")
+			return RunOutcome{}, err
+		}
+	}
+
 	cfg := map[string]any{
 		"host": conn.Host, "port": conn.Port, "database": conn.Database, "username": conn.Username,
 		"family": family, "dialect": conn.Dialect, "ssl_mode": conn.SSLMode, "query_timeout": conn.QueryTimeoutSec,
 		"source_schema": job.SourceSchema, "source_table": job.SourceTable,
 		"primary_key": job.PrimaryKey, "cursor_field": job.CursorField, "mode": job.Mode,
-		"watermark":     job.ConfirmedWatermark,
-		"pipeline_name": pipelineName, "pipelines_dir": pipelinesDir,
-		"bucket_url": bucketURL, "dataset_name": "data",
-		"resource_name": job.TargetTable,
+		"watermark":       job.ConfirmedWatermark,
+		"pipeline_name":   pipelineName, "pipelines_dir": pipelinesDir,
+		"bucket_url":      bucketURL, "dataset_name": "data",
+		"resource_name":   job.TargetTable,
 		"column_mappings": job.ColumnMappings,
+	}
+	if compiledFilter != nil && compiledFilter.SQL != "" {
+		cfg["filter_sql"] = compiledFilter.SQL
+		cfg["filter_params"] = compiledFilter.NamedArgs
+		cfg["filter_param_types"] = compiledFilter.ArgTypes
 	}
 	cfgBytes, _ := json.MarshalIndent(cfg, "", "  ")
 	cfgPath := filepath.Join(scriptDir, "config.json")
@@ -425,6 +483,43 @@ func (r *Runner) Run(ctx context.Context, wsID, jobID, requestedRunKey string) (
 		}
 	}
 	if len(stagedFiles) == 0 {
+		rowsYielded := parseDLTRowsYielded(runnerRes.Stdout)
+		if rowsYielded == 0 && (compiledFilter != nil || (job.Mode == "incremental" && job.ConfirmedWatermark != "")) {
+			// A5: Distinguish full overwrite vs incremental zero-row behavior!
+			// Full overwrite with 0 rows when an existing asset already has data MUST NOT
+			// silently mark success or let downstream mistake stale data as a new version.
+			if job.Mode == "full" && job.CurrentAssetID != "" {
+				msg := "全量覆盖匹配 0 行，已阻止误复用旧版本（请核查过滤条件或确认业务日数据是否存在）"
+				return r.finishFailed(ctx, job, batch, "publish_blocked", msg, logText, jobRoot)
+			}
+			// Incremental (or first-time) empty batch: succeed as no-op with NO new asset
+			// version stamped onto the batch, and DO NOT advance confirmed watermark.
+			batch.Status = "confirmed"
+			batch.Stage = "confirmed"
+			batch.FinishedAt = model.NowISO()
+			batch.RowCount = 0
+			batch.NoNewVersion = true
+			batch.AssetVersionID = ""
+			batch.ProgressRows = 0
+			batch.DurationMs = time.Since(started).Milliseconds()
+			batch.WatermarkStart = job.ConfirmedWatermark
+			batch.WatermarkEnd = job.ConfirmedWatermark
+			batch.LogText = logText
+			batch.Error = ""
+			if saved, uerr := r.Store.UpsertSyncBatch(ctx, batch); uerr == nil {
+				batch = saved
+			}
+			_ = r.Store.UpdateSyncJobRuntime(ctx, wsID, job.ID, "success", model.NowISO(), "", "", "")
+			r.emitProgress(wsID, job.ID, runKey, "confirmed", "confirmed", 0, started, "本批次匹配 0 行（未产生新版本，未推进水位）")
+			var asset *model.Asset
+			if job.CurrentAssetID != "" {
+				if a, aerr := r.Store.GetAsset(ctx, wsID, job.CurrentAssetID); aerr == nil {
+					asset = &a
+				}
+			}
+			updatedJob, _ := r.Store.GetSyncJob(ctx, wsID, job.ID)
+			return RunOutcome{Job: updatedJob, Batch: batch, Asset: asset, Version: nil, Reused: false, NoNewVersion: true}, nil
+		}
 		msg := "dlt 未生成 Parquet 文件（源表可能无数据或抽取失败）"
 		return r.finishFailed(ctx, job, batch, "failed", msg, logText, jobRoot)
 	}
@@ -486,6 +581,22 @@ func lastLines(text string, max int) string {
 		return text
 	}
 	return text[len(text)-max:]
+}
+
+func parseDLTRowsYielded(stdout string) int64 {
+	for _, line := range strings.Split(stdout, "\n") {
+		idx := strings.Index(line, "ADS_DLT_RESULT ")
+		if idx < 0 {
+			continue
+		}
+		var parsed struct {
+			RowsYielded int64 `json:"rows_yielded"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(line[idx+len("ADS_DLT_RESULT "):])), &parsed) == nil {
+			return parsed.RowsYielded
+		}
+	}
+	return -1
 }
 
 func parseDLTSummary(stdout, pipelinesDir, pipelineName string) ([]string, string) {

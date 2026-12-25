@@ -19,11 +19,12 @@ import (
 
 	"github.com/redSun64/agent-data-studio/internal/cdcpipeline"
 	"github.com/redSun64/agent-data-studio/internal/config"
+	"github.com/redSun64/agent-data-studio/internal/dagster"
 	"github.com/redSun64/agent-data-studio/internal/ducklake"
 	"github.com/redSun64/agent-data-studio/internal/engine"
 	"github.com/redSun64/agent-data-studio/internal/model"
+	"github.com/redSun64/agent-data-studio/internal/scheduler"
 	"github.com/redSun64/agent-data-studio/internal/store"
-	"github.com/redSun64/agent-data-studio/internal/workflow"
 )
 
 type Server struct {
@@ -36,7 +37,8 @@ type Server struct {
 	mcpHTTP        http.Handler
 	controlMCPHTTP http.Handler
 	importMu       sync.Mutex
-	wf             *workflow.Manager
+	sched          *scheduler.Engine
+	dg             *dagster.Orchestrator
 	syncCancels    sync.Map // jobId -> context.CancelFunc
 	syncSem        chan struct{}
 	duckLake       *ducklake.Manager
@@ -53,17 +55,32 @@ func NewServer(cfg config.Config, st *store.Store, eng *engine.Engine, webFS fs.
 	eng.PinResolver = dl
 	s.duckLake = dl
 	s.initMCPHandler()
-	mgr := workflow.NewManager(st, eng, cfg.DataDir, cfg.MaxConcurrentRuns)
-	mgr.DuckLake = dl
-	mgr.Notify = func(wsID, typ string, data any) { s.hub.Publish(wsID, typ, data) }
-	mgr.Audit = func(wsID, category, level, actor, action, target string, durationMs int64, detail string) {
-		s.audit(wsID, category, level, actor, action, target, durationMs, detail)
-	}
-	s.wf = mgr
 	if err := dl.RecoverAll(context.Background()); err != nil {
 		slog.Warn("ducklake startup recovery", "err", err)
 	}
-	mgr.Start(context.Background())
+	sc := scheduler.New(st, eng, dl, cfg.DataDir, cfg.MaxConcurrentRuns)
+	sc.Notify = func(wsID, typ string, data any) { s.hub.Publish(wsID, typ, data) }
+	sc.Audit = func(wsID, category, level, actor, action, target string, durationMs int64, detail string) {
+		s.audit(wsID, category, level, actor, action, target, durationMs, detail)
+	}
+	s.sched = sc
+
+	dgClient := dagster.NewClient(cfg.DagsterGraphQLURL, cfg.DagsterLocationName)
+	dgOrch := dagster.NewOrchestrator(st, eng, dl, dgClient, cfg.DataDir, cfg.DagsterInternalToken)
+	dgOrch.AllowTestFaults = cfg.EnableTestFaults
+	dgOrch.Notify = func(wsID, typ string, data any) { s.hub.Publish(wsID, typ, data) }
+	dgOrch.Audit = func(wsID, category, level, actor, action, target string, durationMs int64, detail string) {
+		s.audit(wsID, category, level, actor, action, target, durationMs, detail)
+	}
+	s.dg = dgOrch
+
+	// Dagster OSS is the sole scheduling & dispatch engine (legacy workflow/node loops removed).
+	if dgOrch.Enabled() {
+		slog.Info("Dagster OSS orchestration active", "graphql", cfg.DagsterGraphQLURL)
+		dgOrch.Start(context.Background())
+	} else {
+		slog.Info("Dagster OSS URL not configured; scheduling endpoints disabled until ADS_DAGSTER_GRAPHQL_URL is set")
+	}
 	s.cdc = cdcpipeline.NewManager(st, eng, dl, cfg.DataDir)
 	s.mux = s.routes()
 	s.cdc.StartAll(context.Background())
@@ -76,8 +93,11 @@ func (s *Server) Close() {
 	if s.cdc != nil {
 		s.cdc.Close()
 	}
-	if s.wf != nil {
-		s.wf.Close()
+	if s.dg != nil {
+		s.dg.Close()
+	}
+	if s.sched != nil {
+		s.sched.Close()
 	}
 }
 
@@ -89,6 +109,19 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/health", s.handleHealth)
 	r.Get("/api/openapi.yaml", s.handleOpenAPI)
 	r.Get("/openapi.yaml", s.handleOpenAPI)
+	r.Route("/internal/dagster", func(ir chi.Router) {
+		ir.Use(s.authDagsterInternal)
+		ir.Get("/bootstrap", s.handleDagsterBootstrap)
+		ir.Get("/live-state", s.handleDagsterLiveState)
+		ir.Get("/releases/{releaseId}", s.handleDagsterGetRelease)
+		ir.Post("/releases/{releaseId}/probe", s.handleDagsterProbeReport)
+		ir.Post("/execute", s.handleDagsterExecuteNode)
+		if s.cfg.EnableTestFaults {
+			ir.Post("/test/arm-hook", s.handleDagsterTestArmHook)
+			ir.Get("/test/holds", s.handleDagsterTestListHolds)
+			ir.Post("/test/release-hold", s.handleDagsterTestReleaseHold)
+		}
+	})
 	r.Route("/api", func(api chi.Router) {
 		api.Use(s.authAPI)
 		api.Get("/system/info", s.handleSystemInfo)
@@ -111,12 +144,14 @@ func (s *Server) routes() http.Handler {
 			ws.Post("/connections/{connectionId}/test", s.handleTestSavedConnection)
 			ws.Get("/sync-jobs", s.handleListSyncJobs)
 			ws.Post("/sync-jobs", s.handleCreateSyncJob)
+			ws.Post("/sync-jobs/preview-filter", s.handlePreviewSyncFilter)
 			ws.Get("/sync-jobs/{jobId}", s.handleGetSyncJob)
 			ws.Patch("/sync-jobs/{jobId}", s.handleUpdateSyncJob)
 			ws.Delete("/sync-jobs/{jobId}", s.handleDeleteSyncJob)
 			ws.Post("/sync-jobs/{jobId}/run", s.handleRunSyncJob)
 			ws.Post("/sync-jobs/{jobId}/cancel", s.handleCancelSyncJob)
 			ws.Post("/sync-jobs/{jobId}/reset-state", s.handleResetSyncJobState)
+			ws.Post("/sync-jobs/{jobId}/confirm-legacy-filter", s.handleConfirmLegacySyncFilter)
 			ws.Get("/sync-jobs/{jobId}/batches", s.handleListSyncBatches)
 			ws.Get("/sync-jobs/{jobId}/batches/{batchId}/log", s.handleGetSyncBatchLog)
 			ws.Get("/cdc-jobs", s.handleListCDCJobs)
@@ -142,6 +177,7 @@ func (s *Server) routes() http.Handler {
 			ws.Get("/model-builds", s.handleListModelBuilds)
 			ws.Get("/model-builds/{buildId}", s.handleGetModelBuild)
 			ws.Get("/assets", s.handleListAssets)
+			ws.Get("/impact", s.handleImpactAnalysis)
 			ws.Get("/assets/{assetId}", s.handleGetAsset)
 			ws.Patch("/assets/{assetId}", s.handlePatchAsset)
 			ws.Get("/assets/{assetId}/versions", s.handleListAssetVersions)
@@ -176,8 +212,43 @@ func (s *Server) routes() http.Handler {
 			ws.Get("/workflows/{workflowId}", s.handleGetWorkflow)
 			ws.Patch("/workflows/{workflowId}", s.handleUpdateWorkflow)
 			ws.Delete("/workflows/{workflowId}", s.handleDeleteWorkflow)
+			ws.Post("/workflows/{workflowId}/draft", s.handleSaveWorkflowDraft)
+			ws.Post("/workflows/{workflowId}/publish", s.handlePublishWorkflow)
+			ws.Patch("/workflows/{workflowId}/schedule", s.handleUpdateWorkflowSchedule)
+			ws.Post("/workflows/{workflowId}/pause", s.handlePauseWorkflow)
+			ws.Get("/workflows/{workflowId}/publish-preview", s.handleWorkflowPublishPreview)
+			ws.Get("/workflows/{workflowId}/shadow-diff", s.handleWorkflowShadowDiff)
+			ws.Post("/workflows/{workflowId}/cutover", s.handleWorkflowCutover)
 			ws.Post("/workflows/{workflowId}/run", s.handleRunWorkflow)
 			ws.Post("/workflows/{workflowId}/backfill", s.handleRunWorkflow)
+			ws.Get("/tasks", s.handleListTasks)
+			ws.Post("/tasks", s.handleCreateTask)
+			ws.Get("/cutovers", s.handleListCutovers)
+			ws.Get("/task-publish-preview", s.handleTaskPublishPreview)
+			ws.Post("/tasks/batch-publish", s.handleBatchPublishTasks)
+			ws.Get("/tasks/run-preview", s.handleRunPreviewTasks)
+			ws.Post("/tasks/batch-run", s.handleBatchRunTasks)
+			ws.Post("/tasks/trial", s.handleTrialTask)
+			ws.Get("/tasks/{taskId}", s.handleGetTask)
+			ws.Patch("/tasks/{taskId}", s.handleUpdateTask)
+			ws.Delete("/tasks/{taskId}", s.handleDeleteTask)
+			ws.Post("/tasks/{taskId}/publish", s.handlePublishTask)
+			ws.Post("/tasks/{taskId}/pause", s.handlePauseTask)
+			ws.Post("/tasks/{taskId}/resume", s.handleResumeTask)
+			ws.Post("/tasks/{taskId}/run", s.handleRunTask)
+			ws.Get("/task-outputs", s.handleSearchTaskOutputs)
+			ws.Get("/instances", s.handleListTaskInstances)
+			ws.Get("/instances/{instanceId}", s.handleGetTaskInstance)
+			ws.Get("/instances/{instanceId}/dag", s.handleGetTaskInstanceDAG)
+			ws.Post("/instances/{instanceId}/retry", s.handleRetryTaskInstance)
+			ws.Get("/dagster/status", s.handleDagsterStatus)
+			ws.Get("/dagster/releases", s.handleDagsterListReleases)
+			ws.Get("/dagster/plan", s.handleDagsterPlanView)
+			ws.Get("/dagster/executions", s.handleDagsterListExecutions)
+			ws.Get("/dagster/runs/{runId}/logs", s.handleDagsterRunLogs)
+			ws.Post("/dagster/runs/{runId}/retry", s.handleDagsterRetryRun)
+			ws.Post("/dagster/reconcile", s.handleDagsterReconcile)
+			ws.Get("/dagster/migration-inventory", s.handleDagsterMigrationInventory)
 			ws.Get("/change-requests", s.handleListChangeRequests)
 			ws.Post("/change-requests", s.handleCreateChangeRequest)
 			ws.Get("/change-requests/{crId}", s.handleGetChangeRequest)

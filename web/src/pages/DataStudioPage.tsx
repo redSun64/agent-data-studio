@@ -40,6 +40,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodeEditor } from "@/components/code-editor";
 import { DbIcon } from "@/components/db-icon";
+import { ImpactDialog, type ImpactResponse } from "@/components/impact-dialog";
+import { AssetProvenanceBar } from "@/components/asset-provenance-bar";
+import { TaskScheduleDialog } from "@/components/task-schedule-dialog";
 import { Grid, Head, ListItem, Pick, useDesk } from "@/components/workbench";
 import {
   catalog,
@@ -123,6 +126,15 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
   const [openTables, setOpenTables] = useState<string[]>([]);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const [scheduleModelOpen, setScheduleModelOpen] = useState(false);
+  const [impactTarget, setImpactTarget] = useState<{
+    action: "delete" | "update";
+    modelId: string;
+    modelName: string;
+    payload?: Record<string, unknown>;
+  } | null>(null);
+  const [impactData, setImpactData] = useState<ImpactResponse | null>(null);
+  const [impactLoading, setImpactLoading] = useState(false);
   const [folderDialogMode, setFolderDialogMode] = useState<"create" | "rename">("create");
   const [renamingFolder, setRenamingFolder] = useState("");
 
@@ -577,6 +589,80 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
     toast.success("已删除已保存查询");
   }
 
+  async function executeProductionModelBuild(payload: Record<string, unknown>) {
+    const targetModel = model;
+    const saved = (targetModel
+      ? await api.updateModel(w.id, targetModel.id, payload)
+      : await api.createModel(w.id, payload)) as unknown as SqlModel;
+    try {
+      await api.buildModel(w.id, saved.id, undefined);
+    } catch (e) {
+      await refreshWorkspace(w.id).catch(() => undefined);
+      const msg = e instanceof Error ? e.message : String(e);
+      fail(msg);
+      toast.error(msg);
+      return;
+    }
+    const ws2 = await refreshWorkspace(w.id);
+    const updatedModel = ws2?.models.find((m) => m.id === saved.id);
+    if (updatedModel) edit(updatedModel);
+    const builtAsset = ws2?.assets.find((a) => a.modelId === saved.id);
+    if (builtAsset) setOpenedAssetId(builtAsset.id);
+    try {
+      const qr = await api.query(w.id, `SELECT * FROM main.${quote(name)} LIMIT 100`);
+      setResult({ columns: qr.columns, rows: qr.rows, inputs: qr.inputs });
+    } catch {
+      // query result is optional after publish; table detail shows sample rows.
+    }
+    toast.success(`dbt 构建并发布成功：${name}`);
+  }
+
+  async function previewModelImpact(action: "delete" | "update", target: SqlModel, payload?: Record<string, unknown>) {
+    setImpactTarget({ action, modelId: target.id, modelName: target.name, payload });
+    setImpactData(null);
+    setImpactLoading(true);
+    try {
+      const imp = await api.getImpact(w.id, "model", target.id);
+      setImpactData(imp);
+    } catch {
+      setImpactData({
+        kind: "model", id: target.id, items: [], byKind: { asset: 0, model: 0, workflow: 0, tool: 0 },
+        counts: { total: 0 }, complete: false, truncated: false,
+        warnings: ["影响分析请求失败，无法确认无下游依赖"], note: "基于资产血缘、模型输入、所用表 SQL 标识符与 MCP 工具匹配（字段级影响为可能）",
+      });
+    } finally {
+      setImpactLoading(false);
+    }
+  }
+
+  async function confirmModelImpact() {
+    if (!impactTarget) return;
+    const t = impactTarget;
+    setImpactTarget(null);
+    if (t.action === "delete") {
+      try {
+        await api.deleteModel(w.id, t.modelId);
+        await refreshWorkspace(w.id);
+        if (model?.id === t.modelId) edit(undefined);
+        toast.success(`模型「${t.modelName}」已下线/删除`);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
+    if (t.payload) {
+      wait(true);
+      fail("");
+      try {
+        await executeProductionModelBuild(t.payload);
+      } catch (e) {
+        fail(e instanceof Error ? e.message : String(e));
+      } finally {
+        wait(false);
+      }
+    }
+  }
+
   async function run(action: "preview" | "build" | "tool") {
     wait(true);
     fail("");
@@ -616,30 +702,17 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
           revision: (model?.revision ?? 0) + 1,
           status: model?.status ?? "draft",
         };
-        const saved = (model
-          ? await api.updateModel(w.id, model.id, payload)
-          : await api.createModel(w.id, payload)) as unknown as SqlModel;
-        try {
-          await api.buildModel(w.id, saved.id, undefined);
-        } catch (e) {
-          await refreshWorkspace(w.id).catch(() => undefined);
-          const msg = e instanceof Error ? e.message : String(e);
-          fail(msg);
-          toast.error(msg);
+        const modelChanged =
+          Boolean(model) &&
+          (model!.sql !== sql ||
+            model!.name !== name ||
+            model!.materialization !== kind ||
+            JSON.stringify(model!.tests ?? []) !== JSON.stringify(tests));
+        if (model && modelChanged) {
+          await previewModelImpact("update", model, payload);
           return;
         }
-        const ws2 = await refreshWorkspace(w.id);
-        const updatedModel = ws2?.models.find((m) => m.id === saved.id);
-        if (updatedModel) edit(updatedModel);
-        const builtAsset = ws2?.assets.find((a) => a.modelId === saved.id);
-        if (builtAsset) setOpenedAssetId(builtAsset.id);
-        try {
-          const qr = await api.query(w.id, `SELECT * FROM main.${quote(name)} LIMIT 100`);
-          setResult({ columns: qr.columns, rows: qr.rows, inputs: qr.inputs });
-        } catch {
-          // query result is optional after publish; table detail shows sample rows.
-        }
-        toast.success(`dbt 构建并发布成功：${name}`);
+        await executeProductionModelBuild(payload);
         return;
       }
       const r = await query(w, conn, sql, values);
@@ -1463,6 +1536,15 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                   </div>
                 </div>
 
+                {!isDirectAsset && (
+                  <AssetProvenanceBar
+                    wsId={w.id}
+                    assetId={activeAsset.id}
+                    onOpenModel={(mid) => go("models", mid)}
+                    onOpenOps={() => go("runs")}
+                  />
+                )}
+
                 {!isDirectAsset ? (
                   <div className="grid gap-3 sm:grid-cols-[1fr_180px]">
                     <form
@@ -1919,6 +2001,11 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                     <Wrench />
                     {built && sql === model.sql ? "基于结果建工具" : "基于结果创建工具"}
                   </Button>
+                  {production && model && (
+                    <Button size="sm" variant="outline" onClick={() => setScheduleModelOpen(true)}>
+                      独立调度
+                    </Button>
+                  )}
                   {built && (
                     <>
                       <Button size="sm" variant="outline" onClick={() => go("catalog", built.id)}>
@@ -1927,6 +2014,11 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
                       <Button size="sm" variant="outline" onClick={() => go("flows", model.id)}>
                         编排工作流
                       </Button>
+                      {production && (
+                        <Button size="sm" variant="outline" onClick={() => void previewModelImpact("delete", model)}>
+                          下线/删除模型
+                        </Button>
+                      )}
                     </>
                   )}
                 </div>
@@ -2071,6 +2163,47 @@ export function DataStudioPage({ mode }: { mode: StudioMode }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {production && model && (
+        <TaskScheduleDialog
+          open={scheduleModelOpen}
+          onOpenChange={setScheduleModelOpen}
+          wsId={w.id}
+          wsSlug={w.slug}
+          kind="model"
+          refId={model.id}
+          defaultName={model.name}
+          defaultOutputName={`${w.slug}.${model.name}`}
+          onSaved={() => void refreshWorkspace(w.id).catch(() => undefined)}
+        />
+      )}
+
+      <ImpactDialog
+        open={Boolean(impactTarget)}
+        title={
+          impactTarget?.action === "delete"
+            ? `下线/删除模型影响预览 · ${impactTarget?.modelName ?? ""}`
+            : `字段与输出变更影响预览（字段级影响为可能） · ${impactTarget?.modelName ?? ""}`
+        }
+        description={
+          impactTarget?.action === "delete"
+            ? "删除或下线模型后已发布资产表会保留，但可能影响以下直接或间接下游（含 MCP 工具与依赖路径）："
+            : "检测到模型定义/输出字段或测试变更；以下列出可能受影响的下游表、模型、工作流与 MCP 工具，确认后将构建并发布新版本："
+        }
+        impact={impactData}
+        loading={impactLoading}
+        confirmLabel={impactTarget?.action === "delete" ? "确认下线/删除" : "确认保存并构建"}
+        destructive={impactTarget?.action === "delete"}
+        onCancel={() => setImpactTarget(null)}
+        onConfirm={() => void confirmModelImpact()}
+        onJump={(kind, id) => {
+          setImpactTarget(null);
+          if (kind === "asset") go("catalog", id);
+          else if (kind === "model") go("models", id);
+          else if (kind === "workflow") go("flows", id);
+          else if (kind === "tool") go("apps", id);
+        }}
+      />
     </>
   );
 }

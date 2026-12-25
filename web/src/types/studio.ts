@@ -252,6 +252,32 @@ export interface SqlModel {
   error?: string;
 }
 
+export interface SyncFilterVal {
+  raw: string;
+  kind: "string" | "number" | "bool" | "var";
+  value?: unknown;
+}
+
+export interface SyncFilterNode {
+  type: "group" | "cond";
+  op: string;
+  children?: SyncFilterNode[];
+  column?: string;
+  value?: string;
+  isVar?: boolean;
+  varName?: string;
+  values?: SyncFilterVal[];
+}
+
+export interface SyncFilterRule {
+  version: number;
+  mode: "builder" | "expr";
+  expr?: string;
+  tree?: SyncFilterNode;
+  hasBizDatePlaceholder?: boolean;
+  columns?: string[];
+}
+
 export interface SyncJobDef {
   id: string;
   workspaceId?: string;
@@ -266,6 +292,10 @@ export interface SyncJobDef {
   mode: "full" | "incremental";
   storageMode: "local" | "s3";
   whereClause?: string;
+  whereClauseLegacy?: string;
+  filterRule?: SyncFilterRule | null;
+  filterStatus?: "none" | "active" | "legacy_pending";
+  filterChangePolicy?: "keep" | "reset" | "backfill";
   columnMappings?: ColumnMapping[];
   s3Endpoint?: string;
   s3Bucket?: string;
@@ -522,6 +552,7 @@ export interface Step {
   id: string;
   kind: StepKind;
   ref: string;
+  taskId?: string;
   label: string;
   parents: string[];
   x: number;
@@ -544,8 +575,18 @@ export interface Flow {
   time: string;
   cron?: string;
   timezone?: string;
+  bizDateOffsetDays?: number;
+  publishedCron?: string;
+  publishedTime?: string;
+  publishedTimezone?: string;
+  publishedBizDateOffsetDays?: number;
+  scheduleRevision?: number;
   status?: string;
   revision: number;
+  draftRevision?: number;
+  publishedRevision?: number;
+  publishedAt?: string;
+  hasUnpublishedDraft?: boolean;
   enabled: boolean;
   createdBy?: string;
   lastRunAt?: string;

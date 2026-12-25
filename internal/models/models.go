@@ -28,6 +28,8 @@ import (
 type Runner struct {
 	InputVersions  map[string]string
 	BizDate        string
+	LogicalPeriod    string
+	BeforeCommitHook func(stage string)
 	Store          *store.Store
 	Engine         *engine.Engine
 	DataDir        string
@@ -278,6 +280,9 @@ func (r *Runner) resolveClosureWithModels(ctx context.Context, wsID string, targ
 			if !ok {
 				if a, ok := assetByName[strings.ToLower(ref)]; ok {
 					vid := a.CurrentVersionID
+					if r.InputVersions != nil && r.InputVersions[a.ID] != "" {
+						vid = r.InputVersions[a.ID]
+					}
 					if vid != "" && !seenInputs[a.ID] {
 						seenInputs[a.ID] = true
 						inputs = append(inputs, [2]string{a.ID, vid})
@@ -285,6 +290,17 @@ func (r *Runner) resolveClosureWithModels(ctx context.Context, wsID string, targ
 					continue
 				}
 				return fmt.Errorf("模型 %s 引用了不存在的 ref('%s')", m.Name, ref)
+			}
+			// When orchestrator (Dagster) pins an upstream model's exact snapshot version,
+			// consume that pinned asset directly instead of rebuilding upstream or pulling its ancestors!
+			if r.InputVersions != nil {
+				if a, ok := assetByName[strings.ToLower(up.Name)]; ok && r.InputVersions[a.ID] != "" {
+					if !seenInputs[a.ID] {
+						seenInputs[a.ID] = true
+						inputs = append(inputs, [2]string{a.ID, r.InputVersions[a.ID]})
+					}
+					continue
+				}
 			}
 			closure[up.ID] = up
 			if err := visit(up, append(append([]string{}, path...), m.ID)); err != nil {
@@ -352,6 +368,25 @@ func modelFileSQL(m model.SqlModel) string {
 		sqlText = "{{ config(materialized='" + m.Materialization + "') }}\n" + sqlText
 	}
 	return sqlText
+}
+
+// modelFileSQLWithPinnedRefs rewrites {{ ref('name') }} to "main"."name" for upstream models
+// that are preloaded from pinned immutable snapshot versions rather than built inside this dbt closure.
+func modelFileSQLWithPinnedRefs(m model.SqlModel, pinnedNames map[string]bool) string {
+	sqlText := modelFileSQL(m)
+	if len(pinnedNames) == 0 {
+		return sqlText
+	}
+	return refRE.ReplaceAllStringFunc(sqlText, func(tag string) string {
+		sm := refRE.FindStringSubmatch(tag)
+		if sm == nil {
+			return tag
+		}
+		if pinnedNames[strings.ToLower(sm[1])] {
+			return `"main"."` + strings.ReplaceAll(sm[1], `"`, `""`) + `"`
+		}
+		return tag
+	})
 }
 
 func schemaYAML(models []model.SqlModel) string {

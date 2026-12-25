@@ -8,17 +8,21 @@ import (
 )
 
 type Config struct {
-	Addr        string
-	DataDir     string
-	DBPath      string
-	DuckDBPath  string
-	WebDir      string
-	AdminToken  string
-	MaxUploadMB        int64
-	MaxConcurrentRuns  int
-	RunLogRetention    int
-	Version            string
-	BuildCommit        string
+	Addr                 string
+	DataDir              string
+	DBPath               string
+	DuckDBPath           string
+	WebDir               string
+	AdminToken           string
+	MaxUploadMB          int64
+	MaxConcurrentRuns    int
+	RunLogRetention      int
+	DagsterGraphQLURL    string
+	DagsterLocationName  string
+	DagsterInternalToken string
+	EnableTestFaults     bool
+	Version              string
+	BuildCommit          string
 }
 
 func Load() Config {
@@ -47,10 +51,14 @@ func Load() Config {
 		WebDir:            env("ADS_WEB_DIR", ""),
 		AdminToken:        os.Getenv("ADS_ADMIN_TOKEN"),
 		MaxUploadMB:       maxMB,
-		MaxConcurrentRuns: maxRuns,
-		RunLogRetention:   retention,
-		Version:           env("ADS_VERSION", "0.1.0"),
-		BuildCommit:       env("ADS_BUILD_COMMIT", "dev"),
+		MaxConcurrentRuns:    maxRuns,
+		RunLogRetention:      retention,
+		DagsterGraphQLURL:    env("ADS_DAGSTER_GRAPHQL_URL", ""),
+		DagsterLocationName:  env("ADS_DAGSTER_LOCATION_NAME", "ads_orchestrator"),
+		DagsterInternalToken: os.Getenv("ADS_DAGSTER_INTERNAL_TOKEN"),
+		EnableTestFaults:     os.Getenv("ADS_ENABLE_TEST_FAULTS") == "1",
+		Version:              env("ADS_VERSION", "0.1.0"),
+		BuildCommit:          env("ADS_BUILD_COMMIT", "dev"),
 	}
 }
 

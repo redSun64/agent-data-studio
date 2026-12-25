@@ -8,6 +8,7 @@ type WorkflowStep struct {
 	ID              string   `json:"id"`
 	Kind            string   `json:"kind"` // sync | ready | model | check | query
 	Ref             string   `json:"ref"`
+	TaskID          string   `json:"taskId,omitempty"` // stable ScheduledTask ID for sync/model members
 	Label           string   `json:"label"`
 	Parents         []string `json:"parents"`
 	X               float64  `json:"x,omitempty"`
@@ -32,13 +33,25 @@ type Workflow struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Steps       []WorkflowStep `json:"steps"`
-	Cron        string         `json:"cron"`
-	Time        string         `json:"time"`
-	Timezone    string         `json:"timezone"`
-	Enabled     bool           `json:"enabled"`
+	Cron                       string         `json:"cron"`
+	Time                       string         `json:"time"`
+	Timezone                   string         `json:"timezone"`
+	BizDateOffsetDays          int            `json:"bizDateOffsetDays"`
+	PublishedCron              string         `json:"publishedCron,omitempty"`
+	PublishedTime              string         `json:"publishedTime,omitempty"`
+	PublishedTimezone          string         `json:"publishedTimezone,omitempty"`
+	PublishedBizDateOffsetDays *int           `json:"publishedBizDateOffsetDays,omitempty"`
+	ScheduleRevision           int            `json:"scheduleRevision,omitempty"`
+	Enabled                    bool           `json:"enabled"`
 	Status      string         `json:"status"`
-	Revision    int            `json:"revision"`
-	CreatedBy   string         `json:"createdBy,omitempty"`
+	Revision            int            `json:"revision"`
+	DraftRevision       int            `json:"draftRevision,omitempty"`
+	PublishedRevision   int            `json:"publishedRevision,omitempty"`
+	PublishedAt         string         `json:"publishedAt,omitempty"`
+	HasUnpublishedDraft bool           `json:"hasUnpublishedDraft,omitempty"`
+	PublishedModels     []SqlModel     `json:"-"`
+	PublishedSyncJobs   []SyncJob      `json:"-"`
+	CreatedBy           string         `json:"createdBy,omitempty"`
 	LastRunAt   string         `json:"lastRunAt,omitempty"`
 	CreatedAt   string         `json:"createdAt,omitempty"`
 	UpdatedAt   string         `json:"updatedAt,omitempty"`
@@ -109,22 +122,28 @@ type ChangeRequest struct {
 }
 
 type WorkflowRunRequest struct {
-	BizDate        string `json:"bizDate"`
-	Trigger        string `json:"trigger"`
-	IdempotencyKey string `json:"idempotencyKey"`
-	RetryOf        string `json:"retryOf,omitempty"`
-	MaxRetries     *int   `json:"maxRetries,omitempty"`
+	BizDate         string `json:"bizDate"`
+	Timezone        string `json:"timezone,omitempty"`
+	PlannedAt       string `json:"plannedAt,omitempty"`
+	Trigger         string `json:"trigger"`
+	IdempotencyKey  string `json:"idempotencyKey"`
+	BackfillBatchID string `json:"backfillBatchId,omitempty"`
+	RetryOf         string `json:"retryOf,omitempty"`
+	MaxRetries      *int   `json:"maxRetries,omitempty"`
+	IsTrial         bool   `json:"isTrial,omitempty"`
 }
 
 // InputSnapshot pins the inputs visible to a workflow run at creation time.
 type InputSnapshot struct {
-	CapturedAt    string           `json:"capturedAt"`
-	Timezone      string           `json:"timezone"`
-	BizDate       string           `json:"bizDate"`
-	WorkflowID    string           `json:"workflowId"`
-	WorkflowRev   int              `json:"workflowRevision"`
+	CapturedAt    string            `json:"capturedAt"`
+	Timezone      string            `json:"timezone"`
+	BizDate       string            `json:"bizDate"`
+	WorkflowID    string            `json:"workflowId"`
+	WorkflowRev   int               `json:"workflowRevision"`
 	AssetVersions map[string]string `json:"assetVersions"`
-	Models        []SqlModel       `json:"models"`
-	SyncJobs      []SyncJob        `json:"syncJobs,omitempty"`
-	Trigger       string           `json:"trigger"`
+	Models        []SqlModel        `json:"models"`
+	SyncJobs      []SyncJob         `json:"syncJobs,omitempty"`
+	Trigger       string            `json:"trigger"`
+	RunContext    *RunContext       `json:"runContext,omitempty"`
+	IsTrial       bool              `json:"isTrial,omitempty"`
 }

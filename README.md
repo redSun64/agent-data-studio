@@ -2,7 +2,7 @@
 
 面向 **数据开发团队** 的轻量级、可扩展、Agent-First 一体化数据工作台。
 
-单容器开箱即用：集成 **数据源连接 → 离线/增量入仓（DuckLake） → dbt-duckdb 建模 → 可恢复工作流 DAG → 参数化 SQL 工具 → 双面隔离 MCP 服务**，内置 SQLite 控制面与 DuckDB 分析沙箱，默认零外部依赖。
+**Docker Compose 一键启动**（`dagster-init` + `studio` + `dagster-code` + `dagster-webserver` + `dagster-daemon`）：集成 **数据源连接 → 离线/增量入仓（DuckLake） → dbt-duckdb 建模 → Dagster OSS 轻量 DAG 调度 → 参数化 SQL 工具 → 双面隔离 MCP 服务**，开发阶段使用 SQLite，正式上线前可切换 PostgreSQL。详见 [DAGSTER_ARCHITECTURE.md](docs/DAGSTER_ARCHITECTURE.md)。
 
 ![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
@@ -25,10 +25,11 @@
   - CSV / XLSX 上传预览与类型修正 → 不可变 Parquet（ZSTD）资产版本；
   - 集成 `dbt-duckdb` 隔离构建与 unique/not_null 质量测试，支持表/视图/增量模型、破坏性字段变更阻断与受影响工具提示；
   - 工作空间级「已保存查询」持久化与资产血缘目录。
-- **可恢复生产工作流（DAG）**：
-  - 基于 `go-workflows`（SQLite backend）与 `robfig/cron/v3` 按工作流时区调度；
-  - 支持 `sync` / `model` / `ready` / `check` / `query` 五类节点、按日幂等补跑（隔离目录副本，不污染正式指针与水位）、失败续跑、取消子进程树、重启自动恢复；
-  - 节点级持久日志落盘前自动脱敏，SSE 支持 `Last-Event-ID` 断线重放。
+- **轻量化 DAG 调度（Dagster OSS 唯一调度引擎）**：
+  - 采用独立 `dagster/` 单镜像（一次性 `dagster-init` 迁移 + `code-server` / `webserver` / `daemon` 健康依赖链），默认仅对外暴露 Studio；
+  - 声明式 Python 工厂按不可变发布快照生成资产（稳定 `outputId`）、分区（hourly/daily）、调度与依赖就绪传感器；
+  - 两阶段候选加载校验、CAS 修订提交、幂等执行账本（`dagster_executions`）、只读未来计划叠加真实 Run 与资产血缘闭环；
+  - 已移除 `internal/workflow` 与 `go-workflows` 依赖；旧工作流历史记录表保持只读可查。
 - **双面隔离 MCP 与声明式治理**：
   - **业务 MCP**（`/mcp/{wsSlug}/{endpointSlug}`）：官方 MCP Go SDK（Streamable HTTP），Endpoint Token 鉴权，发布快照固定工具与数据资产版本，支持一键回滚与令牌立即吊销；
   - **Control MCP**（`/control-mcp/{wsSlug}`）：独立工作空间 API Key（`ads_ctl_`），供 AI Agent 发现元数据、校验/dry-run、提交草稿至人工审核队列（Agent 不能直接发布或审批）；
@@ -52,7 +53,7 @@
 │  internal/api      chi 路由、OpenAPI 3.1、SSE 重放、业务 MCP、Control MCP  │
 │  internal/policy   工作空间 API Key / Endpoint Token 隔离、scope 与鉴权    │
 │  internal/wfspec   ads.io/v1 YAML 解析、DAG 拓扑/环检测、revision 冲突     │
-│  internal/workflow go-workflows 持久执行 + robfig/cron + 隔离补跑          │
+│  internal/dagster  Dagster OSS GraphQL 客户端、两阶段发布与单节点回调执行  │
 │  internal/direct   Go 原生只读直连 (pgx / mysql / mssqldb) + AES-GCM 加密  │
 │  internal/sync     dlt 流式抽取、字段映射、SSE 阶段进度、限流与中止         │
 │  internal/models   dbt-duckdb 隔离构建、质量测试与闭包事务发布              │
@@ -65,7 +66,7 @@
 │ 控制面 (SQLite)   │  │ 分析与存储面             │  │ Python 运行时 (/opt/   │
 │ modernc.org/     │  │ - DuckLake (默认启用):   │  │ ads-venv, 无常驻服务)  │
 │ sqlite + goose   │  │   catalog.sqlite + data/ │  │ - duckdb 2.0.1         │
-│ (0001..0006 迁移)│  │   + export_cache/        │  │ - dbt-duckdb 1.12.0    │
+│ (0001..0019 迁移)│  │   + export_cache/        │  │ - dbt-duckdb 1.12.0    │
 │ workflows.db     │  │ - S3 兼容存储 (可选)      │  │ - dlt[parquet,s3] 1.34 │
 └──────────────────┘  └─────────────────────────┘  └────────────────────────┘
 ```

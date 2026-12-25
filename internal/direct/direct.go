@@ -417,6 +417,8 @@ func normalizePGType(t string) string {
 		return "BOOLEAN"
 	case u == "date":
 		return "DATE"
+	case u == "timestamptz" || strings.Contains(u, "with time zone"):
+		return "TIMESTAMPTZ"
 	case strings.Contains(u, "timestamp"):
 		return "TIMESTAMP"
 	default:
@@ -453,6 +455,8 @@ func normalizeMSSQLType(t string) string {
 		return "BOOLEAN"
 	case u == "date":
 		return "DATE"
+	case u == "datetimeoffset":
+		return "DATETIMEOFFSET"
 	case strings.Contains(u, "datetime"), u == "smalldatetime", u == "time":
 		return "TIMESTAMP"
 	default:

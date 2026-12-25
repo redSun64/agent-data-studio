@@ -1,0 +1,147 @@
+services:
+  studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ads-studio:local
+    restart: unless-stopped
+    ports:
+      - "${ADS_PORT:-8080}:8080"
+    environment:
+      ADS_ADDR: ":8080"
+      ADS_DATA_DIR: "/data"
+      ADS_DB_PATH: "/data/ads.db"
+      ADS_MAX_CONCURRENT_RUNS: "${ADS_MAX_CONCURRENT_RUNS:-2}"
+      ADS_DAGSTER_GRAPHQL_URL: "http://dagster-webserver:3000/graphql"
+      ADS_DAGSTER_LOCATION_NAME: "ads_orchestrator"
+      ADS_DAGSTER_INTERNAL_TOKEN: "${ADS_DAGSTER_INTERNAL_TOKEN:?set ADS_DAGSTER_INTERNAL_TOKEN}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - ads_data:/data
+    depends_on:
+      dagster-webserver:
+        condition: service_healthy
+    networks:
+      - ads_net
+
+  dagster-init:
+    image: ads-dagster:local
+    restart: "no"
+    command:
+      - dagster
+      - instance
+      - migrate
+    environment:
+      DAGSTER_HOME: "/opt/dagster/dagster_home"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - dagster_home:/opt/dagster/dagster_home
+    networks:
+      - ads_net
+
+  dagster-code:
+    build:
+      context: ./dagster
+      dockerfile: Dockerfile
+    image: ads-dagster:local
+    restart: unless-stopped
+    command:
+      - dagster
+      - code-server
+      - start
+      - -h
+      - 0.0.0.0
+      - -p
+      - "4000"
+      - -f
+      - /app/definitions.py
+      - --location-name
+      - ads_orchestrator
+    environment:
+      DAGSTER_HOME: "/opt/dagster/dagster_home"
+      ADS_STUDIO_INTERNAL_URL: "http://studio:8080"
+      ADS_DAGSTER_INTERNAL_TOKEN: "${ADS_DAGSTER_INTERNAL_TOKEN:?set ADS_DAGSTER_INTERNAL_TOKEN}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - dagster_home:/opt/dagster/dagster_home
+      - dagster_cache:/var/lib/ads-dagster-cache
+    healthcheck:
+      test: ["CMD", "dagster", "api", "grpc-health-check", "-p", "4000"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    depends_on:
+      dagster-init:
+        condition: service_completed_successfully
+    networks:
+      - ads_net
+
+  dagster-webserver:
+    image: ads-dagster:local
+    restart: unless-stopped
+    command:
+      - dagster-webserver
+      - -h
+      - 0.0.0.0
+      - -p
+      - "3000"
+      - -w
+      - /app/workspace.yaml
+    # Internal network only by default — Studio proxies orchestration status, plans, and logs.
+    expose:
+      - "3000"
+    environment:
+      DAGSTER_HOME: "/opt/dagster/dagster_home"
+      ADS_STUDIO_INTERNAL_URL: "http://studio:8080"
+      ADS_DAGSTER_INTERNAL_TOKEN: "${ADS_DAGSTER_INTERNAL_TOKEN:?set ADS_DAGSTER_INTERNAL_TOKEN}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - dagster_home:/opt/dagster/dagster_home
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:3000/server_info"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    depends_on:
+      dagster-init:
+        condition: service_completed_successfully
+      dagster-code:
+        condition: service_healthy
+    networks:
+      - ads_net
+
+  dagster-daemon:
+    image: ads-dagster:local
+    restart: unless-stopped
+    command:
+      - dagster-daemon
+      - run
+      - -w
+      - /app/workspace.yaml
+    environment:
+      DAGSTER_HOME: "/opt/dagster/dagster_home"
+      ADS_STUDIO_INTERNAL_URL: "http://studio:8080"
+      ADS_DAGSTER_INTERNAL_TOKEN: "${ADS_DAGSTER_INTERNAL_TOKEN:?set ADS_DAGSTER_INTERNAL_TOKEN}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - dagster_home:/opt/dagster/dagster_home
+    depends_on:
+      dagster-init:
+        condition: service_completed_successfully
+      dagster-code:
+        condition: service_healthy
+      dagster-webserver:
+        condition: service_healthy
+    networks:
+      - ads_net
+
+volumes:
+  ads_data:
+  dagster_home:
+  dagster_cache:
+
+networks:
+  ads_net:
+    driver: bridge

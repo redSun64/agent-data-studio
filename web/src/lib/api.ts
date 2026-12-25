@@ -298,11 +298,45 @@ export const api = {
     }),
   deleteSyncJob: (ws: string, id: string) =>
     request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  runSyncJob: (ws: string, id: string, runKey?: string, asyncMode = false) =>
+  runSyncJob: (ws: string, id: string, runKey?: string, asyncMode = false, bizDate?: string, timezone?: string) =>
     request<{ accepted?: boolean; jobId?: string; job?: Record<string, unknown>; batch?: Record<string, unknown>; asset?: Record<string, unknown>; version?: Record<string, unknown>; reused?: boolean }>(
       `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/run${asyncMode ? "?async=1" : ""}`,
-      { method: "POST", body: JSON.stringify({ runKey: runKey || undefined }) },
+      { method: "POST", body: JSON.stringify({ runKey: runKey || undefined, bizDate: bizDate || undefined, timezone: timezone || undefined }) },
     ),
+  previewSyncFilter: (
+    ws: string,
+    payload: {
+      connectionId: string;
+      sourceSchema: string;
+      sourceTable: string;
+      filterRule?: unknown;
+      whereClause?: string;
+      bizDate?: string;
+      timezone?: string;
+      previewMode?: "filter_only" | "effective";
+      cursorField?: string;
+      watermark?: string;
+      limit?: number;
+    },
+  ) =>
+    request<{
+      columns: { name: string; type: string; nullable: boolean }[];
+      rows: Record<string, unknown>[];
+      maskedSql: string;
+      rowCount: number;
+      limit: number;
+      elapsedMs: number;
+      previewMode?: string;
+      runContext: { bizDate: string; bizDateCompact: string; bizStart: string; bizEnd: string; timezone: string };
+    }>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/preview-filter`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  confirmLegacySyncFilter: (ws: string, id: string, action: "enable" | "discard") =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/confirm-legacy-filter`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
   cancelSyncJob: (ws: string, id: string) =>
     request<{ canceled: boolean; jobId: string; message: string }>(
       `/workspaces/${encodeURIComponent(ws)}/sync-jobs/${encodeURIComponent(id)}/cancel`,
@@ -384,7 +418,405 @@ export const api = {
     }),
   deleteWorkflow: (ws: string, id: string) =>
     request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  runWorkflow: (ws: string, id: string, req: { bizDate?: string; trigger?: string; idempotencyKey?: string } = {}) =>
+  saveWorkflowDraft: (ws: string, id: string, workflow: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/draft`, {
+      method: "POST",
+      body: JSON.stringify(workflow),
+    }),
+  publishWorkflow: (ws: string, id: string, workflow?: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/publish`, {
+      method: "POST",
+      body: JSON.stringify(workflow ?? {}),
+    }),
+  updateWorkflowSchedule: (
+    ws: string,
+    id: string,
+    patch: {
+      cron?: string;
+      time?: string;
+      timezone?: string;
+      bizDateOffsetDays?: number;
+      enabled?: boolean;
+      scheduleRevision?: number;
+    },
+  ) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/schedule`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  getImpact: (ws: string, kind: "sync" | "model" | "asset", id: string) =>
+    request<{
+      kind: string;
+      id: string;
+      items: { kind: string; id: string; name: string; depth: number; relation: string; paths?: string[][] }[];
+      byKind: Record<string, number>;
+      counts: { total: number };
+      complete: boolean;
+      truncated: boolean;
+      warnings: string[];
+      note: string;
+    }>(`/workspaces/${encodeURIComponent(ws)}/impact?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`),
+  // ---------- P1 Node-level Scheduled Tasks & Instances ----------
+  listTasks: (ws: string) =>
+    request<{ tasks: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/tasks`),
+  createTask: (ws: string, task: unknown) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(task),
+    }),
+  publishTask: (
+    ws: string,
+    taskId: string,
+    opts?: { expectedScheduleRevision?: number; expectedDraftRevision?: number; idempotencyKey?: string },
+  ) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/tasks/${encodeURIComponent(taskId)}/publish`, {
+      method: "POST",
+      body: JSON.stringify(opts || {}),
+    }),
+  listCutovers: (ws: string) =>
+    request<{ cutovers: { workflowId: string; mode: string; cutoverAt?: string; actor?: string }[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/cutovers`,
+    ),
+  getTaskPublishPreview: (ws: string, taskIds: string[]) =>
+    request<{
+      taskIds: string[];
+      canPublish: boolean;
+      conflicts: { taskId?: string; taskName?: string; code?: string; message: string }[];
+      items: {
+        taskId: string;
+        name: string;
+        kind: string;
+        outputName: string;
+        publishedRevision: number;
+        draftRevision: number;
+        scheduleRevision: number;
+        hasDraft: boolean;
+        liveCron: string;
+        draftCron: string;
+        liveTimezone: string;
+        draftTimezone: string;
+        liveBizOffset: number;
+        draftBizOffset: number;
+        liveDependencies: number;
+        draftDependencies: number;
+        depDiff?: {
+          added?: { taskId?: string; name?: string; outputName: string; depType: string }[];
+          removed?: { taskId?: string; name?: string; outputName: string; depType: string }[];
+          replaced?: {
+            from: { taskId?: string; name?: string; outputName: string; depType: string };
+            to: { taskId?: string; name?: string; outputName: string; depType: string };
+          }[];
+        };
+        scheduleChanged?: boolean;
+        depsChanged?: boolean;
+        willReplan?: boolean;
+        futureInstances?: {
+          keep?: { id: string; plannedAtUtc: string; action: string }[];
+          replace?: { id: string; plannedAtUtc: string; action: string }[];
+          keepCount?: number;
+          replaceCount?: number;
+          cancelCount?: number;
+        };
+        enabled: boolean;
+        affectedWorkflows: { workflowId: string; workflowName: string; mode: string; enabled: boolean }[];
+        sharedConsumers: { taskId: string; name: string; enabled: boolean; publishedRevision?: number }[];
+        nextRuns: string[];
+        effectiveFrom: string;
+      }[];
+    }>(
+      `/workspaces/${encodeURIComponent(ws)}/task-publish-preview?taskIds=${encodeURIComponent(taskIds.join(","))}`,
+    ),
+  batchPublishTasks: (
+    ws: string,
+    payload: {
+      taskIds: string[];
+      expectedScheduleRevisions?: Record<string, number>;
+      expectedDraftRevisions?: Record<string, number>;
+      idempotencyKey?: string;
+    },
+  ) =>
+    request<{
+      items: { taskId: string; name: string; publishedRevision: number; effectiveFrom: string; status: string }[];
+      published: Record<string, unknown>[];
+      releaseId?: string;
+      dagsterLoadedReleaseId?: string;
+      dagsterSyncStatus?: string;
+      dagsterSyncError?: string;
+      scheduleSyncWarnings?: string[];
+      reused?: boolean;
+      conflicts?: { taskId?: string; taskName?: string; code?: string; message: string }[];
+      error?: { code?: string; message?: string };
+    }>(`/workspaces/${encodeURIComponent(ws)}/tasks/batch-publish`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  previewTaskRun: (
+    ws: string,
+    taskIds: string[],
+    bizDate?: string,
+    mode: "default" | "use_existing" | "with_upstream" = "default",
+    logicalPeriod?: string,
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set("taskIds", taskIds.join(","));
+    if (bizDate) qs.set("bizDate", bizDate);
+    if (logicalPeriod) qs.set("logicalPeriod", logicalPeriod);
+    qs.set("mode", mode);
+    return request<{
+      engine?: string;
+      taskIds: string[];
+      mode: string;
+      bizDate: string;
+      logicalPeriod?: string;
+      frequency?: string;
+      timezone?: string;
+      plannedAtUtc?: string;
+      plannedAtLocal?: string;
+      executionOrder: string[];
+      sharedUpstreams: string[];
+      missing: unknown[];
+      warnings?: string[];
+      items: {
+        taskId: string;
+        name: string;
+        kind: string;
+        outputName: string;
+        role: string;
+        plannedAtUtc: string;
+        plannedAtLocal?: string;
+        logicalPeriod?: string;
+        bizDate: string;
+        timezone?: string;
+        existingInstanceId?: string;
+        boundVersionId?: string;
+        reused?: boolean;
+        waitReason?: string;
+        publishedRev: number;
+        hasDraft: boolean;
+      }[];
+    }>(`/workspaces/${encodeURIComponent(ws)}/tasks/run-preview?${qs.toString()}`);
+  },
+  batchRunTasks: (
+    ws: string,
+    payload: {
+      taskIds: string[];
+      bizDate?: string;
+      logicalPeriod?: string;
+      mode?: "default" | "use_existing" | "with_upstream";
+      idempotencyKey?: string;
+    },
+  ) =>
+    request<{
+      instances?: Record<string, unknown>[];
+      count?: number;
+      runIds?: string[];
+      dagsterRunId?: string;
+      executedTasks?: string[];
+      warnings?: string[];
+      reused?: boolean;
+    }>(
+      `/workspaces/${encodeURIComponent(ws)}/tasks/batch-run`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  trialTask: (
+    ws: string,
+    payload: { taskId?: string; taskIds?: string[]; bizDate?: string; mode?: "single" | "with_upstream" | "flow" },
+  ) =>
+    request<{
+      trialId: string;
+      taskId: string;
+      taskName: string;
+      mode?: string;
+      executionOrder?: string[];
+      items?: {
+        taskId: string;
+        taskName: string;
+        status: string;
+        durationMs: number;
+        bizDate?: string;
+        plannedAtUtc?: string;
+        outputAssetId?: string;
+        outputVersionId?: string;
+        blockedBy?: string;
+        error?: string;
+        logText?: string;
+      }[];
+      status: string;
+      durationMs: number;
+      bizDate: string;
+      plannedAtUtc: string;
+      outputAssetId?: string;
+      outputVersionId?: string;
+      logText?: string;
+      error?: string;
+      isolated: boolean;
+    }>(`/workspaces/${encodeURIComponent(ws)}/tasks/trial`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getTask: (ws: string, taskId: string) =>
+    request<{ task: Record<string, unknown>; consumers: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/tasks/${encodeURIComponent(taskId)}`,
+    ),
+  updateTask: (ws: string, taskId: string, body: Record<string, unknown>) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/tasks/${encodeURIComponent(taskId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  searchTaskOutputs: (ws: string, q = "") =>
+    request<{
+      outputs: {
+        source: "task" | "asset";
+        taskId?: string;
+        outputId?: string;
+        assetId?: string;
+        outputName: string;
+        name: string;
+        kind: string;
+        cron?: string;
+        enabled?: boolean;
+      }[];
+    }>(`/workspaces/${encodeURIComponent(ws)}/task-outputs${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  pauseTask: (ws: string, taskId: string, expectedScheduleRevision?: number) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/tasks/${encodeURIComponent(taskId)}/pause`, {
+      method: "POST",
+      body: JSON.stringify(expectedScheduleRevision ? { expectedScheduleRevision } : {}),
+    }),
+  resumeTask: (ws: string, taskId: string, expectedScheduleRevision?: number) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/tasks/${encodeURIComponent(taskId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify(expectedScheduleRevision ? { expectedScheduleRevision } : {}),
+    }),
+  runTask: (
+    ws: string,
+    taskId: string,
+    bizDate?: string,
+    idempotencyKey?: string,
+    mode: "default" | "use_existing" | "with_upstream" = "default",
+    logicalPeriod?: string,
+  ) =>
+    request<{
+      instance?: Record<string, unknown>;
+      created?: boolean;
+      reused?: boolean;
+      runIds?: string[];
+      dagsterRunId?: string;
+      warnings?: string[];
+    }>(
+      `/workspaces/${encodeURIComponent(ws)}/tasks/${encodeURIComponent(taskId)}/run`,
+      { method: "POST", body: JSON.stringify({ bizDate, logicalPeriod, idempotencyKey, mode }) },
+    ),
+  listTaskInstances: (ws: string, params: { taskId?: string; bizDate?: string; status?: string; trigger?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.taskId) qs.set("taskId", params.taskId);
+    if (params.bizDate) qs.set("bizDate", params.bizDate);
+    if (params.status && params.status !== "all") qs.set("status", params.status);
+    if (params.trigger && params.trigger !== "all") qs.set("trigger", params.trigger);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ instances: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/instances${suffix}`);
+  },
+  getTaskInstanceDAG: (ws: string, instanceId: string, limit = 50) =>
+    request<{
+      rootId: string;
+      nodes: Record<string, unknown>[];
+      edges: {
+        direction?: "upstream" | "downstream";
+        fromInstanceId?: string;
+        fromTaskId?: string;
+        fromAssetId?: string;
+        fromOutputName: string;
+        toInstanceId: string;
+        depType: string;
+        expectedPlannedAtUtc?: string;
+        satisfied: boolean;
+        boundVersionId?: string;
+        reason?: string;
+      }[];
+      upstreamCount?: number;
+      downstreamCount?: number;
+      limit?: number;
+      truncated?: boolean;
+    }>(`/workspaces/${encodeURIComponent(ws)}/instances/${encodeURIComponent(instanceId)}/dag?limit=${limit}`),
+  retryTaskInstance: (ws: string, instanceId: string) =>
+    request<{ instance: Record<string, unknown> }>(
+      `/workspaces/${encodeURIComponent(ws)}/instances/${encodeURIComponent(instanceId)}/retry`,
+      { method: "POST" },
+    ),
+  getDagsterStatus: (ws: string) =>
+    request<{
+      engine: string;
+      enabled: boolean;
+      healthy: boolean;
+      healthError?: string;
+      state?: { activeReleaseId?: string; loadedReleaseId?: string; lastSyncAt?: string; lastSyncError?: string };
+      loadedMeta?: { releaseId?: string; loadStatus?: string };
+    }>(`/workspaces/${encodeURIComponent(ws)}/dagster/status`),
+  getDagsterPlan: (ws: string, params: { taskId?: string; bizDate?: string; lookbackHours?: number; lookaheadHours?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.taskId) qs.set("taskId", params.taskId);
+    if (params.bizDate) qs.set("bizDate", params.bizDate);
+    if (params.lookbackHours) qs.set("lookbackHours", String(params.lookbackHours));
+    if (params.lookaheadHours) qs.set("lookaheadHours", String(params.lookaheadHours));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ plans: Record<string, unknown>[]; engine: string }>(`/workspaces/${encodeURIComponent(ws)}/dagster/plan${suffix}`);
+  },
+  listDagsterReleases: (ws: string) =>
+    request<{ releases: Record<string, unknown>[] }>(`/workspaces/${encodeURIComponent(ws)}/dagster/releases`),
+  getDagsterRunLogs: (ws: string, runId: string) =>
+    request<{ runId: string; events: { type: string; message: string; level: string; timestamp: string; stepKey: string }[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/dagster/runs/${encodeURIComponent(runId)}/logs`,
+    ),
+  retryDagsterRun: (ws: string, runId: string) =>
+    request<{ parentRunId: string; dagsterRunId: string }>(
+      `/workspaces/${encodeURIComponent(ws)}/dagster/runs/${encodeURIComponent(runId)}/retry`,
+      { method: "POST" },
+    ),
+  getAssetDetail: (ws: string, assetId: string) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/assets/${encodeURIComponent(assetId)}`),
+  getDagsterMigrationInventory: (ws: string) =>
+    request<{ workflows: Record<string, unknown>[]; tasks: Record<string, unknown>[] }>(
+      `/workspaces/${encodeURIComponent(ws)}/dagster/migration-inventory`,
+    ),
+  getWorkflowShadowDiff: (ws: string, workflowId: string) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(workflowId)}/shadow-diff`),
+  cutoverWorkflow: (ws: string, workflowId: string, mode: "legacy" | "shadow" | "node") =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(workflowId)}/cutover`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  pauseWorkflow: (ws: string, id: string) =>
+    request<Record<string, unknown>>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/pause`, {
+      method: "POST",
+    }),
+  getWorkflowPublishPreview: (ws: string, id: string) =>
+    request<{
+      workflowId: string;
+      publishedRevision: number;
+      draftRevision: number;
+      scheduleChanged: boolean;
+      oldCron: string;
+      newCron: string;
+      timezone: string;
+      addedSteps: string[] | null;
+      removedSteps: string[] | null;
+      modifiedSteps: string[] | null;
+      nextRuns: string[] | null;
+      conflicts: string[] | null;
+      blockers: string[] | null;
+      canPublish: boolean;
+    }>(`/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/publish-preview`),
+  runWorkflow: (
+    ws: string,
+    id: string,
+    req: {
+      bizDate?: string;
+      timezone?: string;
+      trigger?: string;
+      idempotencyKey?: string;
+      backfillBatchId?: string;
+      isTrial?: boolean;
+    } = {},
+  ) =>
     request<{ run: Record<string, unknown>; created: boolean; reused: boolean }>(
       `/workspaces/${encodeURIComponent(ws)}/workflows/${encodeURIComponent(id)}/run`,
       { method: "POST", body: JSON.stringify(req) },

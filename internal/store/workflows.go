@@ -10,15 +10,24 @@ import (
 	"github.com/redSun64/agent-data-studio/internal/model"
 )
 
-const workflowCols = `id, workspace_id, name, description, steps_json, cron_spec, time_label, timezone, enabled, status, revision, created_by, last_run_at, created_at, updated_at`
+const workflowCols = `id, workspace_id, name, description, steps_json, cron_spec, time_label, timezone, biz_date_offset_days, enabled, status, revision, schedule_revision, draft_json, draft_revision, published_json, published_defs_json, published_revision, published_at, created_by, last_run_at, created_at, updated_at`
 
-func scanWorkflow(row interface{ Scan(...any) error }) (model.Workflow, error) {
+type publishedDefsSnapshot struct {
+	Models   []model.SqlModel `json:"models,omitempty"`
+	SyncJobs []model.SyncJob  `json:"syncJobs,omitempty"`
+}
+
+func decodeWorkflowRow(row interface{ Scan(...any) error }, preferPublished bool) (model.Workflow, error) {
 	var w model.Workflow
-	var steps string
+	var steps, draftJSON, pubJSON, pubDefsJSON string
 	var enabled int
-	err := row.Scan(&w.ID, &w.WorkspaceID, &w.Name, &w.Description, &steps, &w.Cron, &w.Time, &w.Timezone, &enabled, &w.Status, &w.Revision, &w.CreatedBy, &w.LastRunAt, &w.CreatedAt, &w.UpdatedAt)
+	err := row.Scan(&w.ID, &w.WorkspaceID, &w.Name, &w.Description, &steps, &w.Cron, &w.Time, &w.Timezone, &w.BizDateOffsetDays, &enabled, &w.Status, &w.Revision,
+		&w.ScheduleRevision, &draftJSON, &w.DraftRevision, &pubJSON, &pubDefsJSON, &w.PublishedRevision, &w.PublishedAt, &w.CreatedBy, &w.LastRunAt, &w.CreatedAt, &w.UpdatedAt)
 	if err != nil {
 		return w, err
+	}
+	if w.ScheduleRevision <= 0 {
+		w.ScheduleRevision = 1
 	}
 	_ = json.Unmarshal([]byte(steps), &w.Steps)
 	if w.Steps == nil {
@@ -28,7 +37,91 @@ func scanWorkflow(row interface{ Scan(...any) error }) (model.Workflow, error) {
 	if w.Timezone == "" {
 		w.Timezone = "UTC"
 	}
+	if w.PublishedRevision == 0 && w.Enabled && w.Revision > 0 {
+		w.PublishedRevision = w.Revision
+	}
+	if w.DraftRevision == 0 {
+		w.DraftRevision = w.Revision
+	}
+	// Always expose published schedule attributes distinctly so OpsPage never leaks draft edits.
+	pubCron, pubTime, pubTZ, pubOffset := w.Cron, w.Time, w.Timezone, w.BizDateOffsetDays
+	if pubJSON != "" {
+		var pub model.Workflow
+		if json.Unmarshal([]byte(pubJSON), &pub) != nil {
+			if preferPublished {
+				return w, errors.New("已发布工作流快照损坏，无法安全执行")
+			}
+		} else {
+			pubCron = pub.Cron
+			pubTime = pub.Time
+			if pub.Timezone != "" {
+				pubTZ = pub.Timezone
+			}
+			pubOffset = pub.BizDateOffsetDays
+			if preferPublished {
+				w.Name = pub.Name
+				w.Description = pub.Description
+				if pub.Steps != nil {
+					w.Steps = pub.Steps
+				}
+				w.Cron = pub.Cron
+				w.Time = pub.Time
+				if pub.Timezone != "" {
+					w.Timezone = pub.Timezone
+				}
+				w.BizDateOffsetDays = pub.BizDateOffsetDays
+				if w.PublishedRevision > 0 {
+					w.Revision = w.PublishedRevision
+				}
+			}
+		}
+	}
+	if w.PublishedRevision > 0 || w.Enabled || pubJSON != "" {
+		w.PublishedCron = pubCron
+		w.PublishedTime = pubTime
+		w.PublishedTimezone = pubTZ
+		offCopy := pubOffset
+		w.PublishedBizDateOffsetDays = &offCopy
+	}
+	if preferPublished {
+		if pubDefsJSON != "" {
+			var defs publishedDefsSnapshot
+			if err := json.Unmarshal([]byte(pubDefsJSON), &defs); err != nil {
+				return w, errors.New("已发布任务定义快照损坏，拒绝回退至实时定义")
+			}
+			w.PublishedModels = defs.Models
+			w.PublishedSyncJobs = defs.SyncJobs
+		}
+		return w, nil
+	}
+	if draftJSON != "" {
+		var dr model.Workflow
+		if json.Unmarshal([]byte(draftJSON), &dr) == nil {
+			w.Name = dr.Name
+			w.Description = dr.Description
+			if dr.Steps != nil {
+				w.Steps = dr.Steps
+			}
+			w.Cron = dr.Cron
+			w.Time = dr.Time
+			if dr.Timezone != "" {
+				w.Timezone = dr.Timezone
+			}
+			w.BizDateOffsetDays = dr.BizDateOffsetDays
+		}
+		w.HasUnpublishedDraft = true
+	} else if w.DraftRevision > w.PublishedRevision && w.PublishedRevision > 0 {
+		w.HasUnpublishedDraft = true
+	}
 	return w, nil
+}
+
+func scanWorkflow(row interface{ Scan(...any) error }) (model.Workflow, error) {
+	return decodeWorkflowRow(row, false)
+}
+
+func scanPublishedWorkflow(row interface{ Scan(...any) error }) (model.Workflow, error) {
+	return decodeWorkflowRow(row, true)
 }
 
 func (s *Store) ListWorkflows(ctx context.Context, wsID string) ([]model.Workflow, error) {
@@ -104,12 +197,32 @@ func (s *Store) CreateWorkflow(ctx context.Context, w model.Workflow) (model.Wor
 		w.CreatedBy = "human"
 	}
 	enabled := 0
+	pubJSON := ""
+	pubDefsJSON := ""
+	pubRev := 0
+	pubAt := ""
 	if w.Enabled {
 		enabled = 1
+		pubBytes, _ := json.Marshal(map[string]any{
+			"name":              w.Name,
+			"description":       w.Description,
+			"steps":             w.Steps,
+			"cron":              w.Cron,
+			"time":              w.Time,
+			"timezone":          w.Timezone,
+			"bizDateOffsetDays": w.BizDateOffsetDays,
+		})
+		pubJSON = string(pubBytes)
+		if len(w.PublishedModels) > 0 || len(w.PublishedSyncJobs) > 0 {
+			db, _ := json.Marshal(publishedDefsSnapshot{Models: w.PublishedModels, SyncJobs: w.PublishedSyncJobs})
+			pubDefsJSON = string(db)
+		}
+		pubRev = w.Revision
+		pubAt = now
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO workflows (id, workspace_id, name, description, steps_json, cron_spec, time_label, timezone, enabled, status, revision, created_by, last_run_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.ID, w.WorkspaceID, w.Name, w.Description, workflowJSON(w), w.Cron, w.Time, w.Timezone, enabled, w.Status, w.Revision, w.CreatedBy, w.LastRunAt, now, now)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO workflows (id, workspace_id, name, description, steps_json, cron_spec, time_label, timezone, biz_date_offset_days, enabled, status, revision, draft_json, draft_revision, published_json, published_defs_json, published_revision, published_at, created_by, last_run_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.ID, w.WorkspaceID, w.Name, w.Description, workflowJSON(w), w.Cron, w.Time, w.Timezone, w.BizDateOffsetDays, enabled, w.Status, w.Revision, w.Revision, pubJSON, pubDefsJSON, pubRev, pubAt, w.CreatedBy, w.LastRunAt, now, now)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.Workflow{}, ErrConflict
@@ -117,6 +230,11 @@ func (s *Store) CreateWorkflow(ctx context.Context, w model.Workflow) (model.Wor
 		return model.Workflow{}, err
 	}
 	w.CreatedAt, w.UpdatedAt = now, now
+	w.DraftRevision = w.Revision
+	if w.Enabled {
+		w.PublishedRevision = pubRev
+		w.PublishedAt = pubAt
+	}
 	s.saveWorkflowVersion(ctx, w)
 	return w, nil
 }
@@ -152,9 +270,30 @@ func (s *Store) UpdateWorkflow(ctx context.Context, w model.Workflow) (model.Wor
 	if w.Enabled {
 		enabled = 1
 	}
+	// A1 Guard: Legacy UpdateWorkflow MUST NOT silently overwrite published_json
+	// or discard an unpublished draft! Callers must use explicit /publish.
+	if existing.HasUnpublishedDraft {
+		return model.Workflow{}, ErrConflict
+	}
 	now := model.NowISO()
-	_, err = s.db.ExecContext(ctx, `UPDATE workflows SET name=?, description=?, steps_json=?, cron_spec=?, time_label=?, timezone=?, enabled=?, status=?, revision=?, last_run_at=?, updated_at=? WHERE workspace_id=? AND id=?`,
-		w.Name, w.Description, workflowJSON(w), w.Cron, w.Time, w.Timezone, enabled, w.Status, w.Revision, w.LastRunAt, now, w.WorkspaceID, w.ID)
+	pubSQL := ""
+	args := []any{w.Name, w.Description, workflowJSON(w), w.Cron, w.Time, w.Timezone, w.BizDateOffsetDays, enabled, w.Status, w.Revision, w.LastRunAt, now}
+	if w.Enabled && existing.PublishedRevision == 0 {
+		// Only seed initial published snapshot if workflow has never been published.
+		pubBytes, _ := json.Marshal(map[string]any{
+			"name":              w.Name,
+			"description":       w.Description,
+			"steps":             w.Steps,
+			"cron":              w.Cron,
+			"time":              w.Time,
+			"timezone":          w.Timezone,
+			"bizDateOffsetDays": w.BizDateOffsetDays,
+		})
+		pubSQL = `, draft_json='', draft_revision=?, published_json=?, published_revision=?, published_at=?`
+		args = append(args, w.Revision, string(pubBytes), w.Revision, now)
+	}
+	args = append(args, w.WorkspaceID, w.ID)
+	_, err = s.db.ExecContext(ctx, `UPDATE workflows SET name=?, description=?, steps_json=?, cron_spec=?, time_label=?, timezone=?, biz_date_offset_days=?, enabled=?, status=?, revision=?, last_run_at=?, updated_at=?`+pubSQL+` WHERE workspace_id=? AND id=?`, args...)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return model.Workflow{}, ErrConflict
@@ -164,6 +303,167 @@ func (s *Store) UpdateWorkflow(ctx context.Context, w model.Workflow) (model.Wor
 	w.CreatedAt, w.UpdatedAt = existing.CreatedAt, now
 	s.saveWorkflowVersion(ctx, w)
 	return w, nil
+}
+
+func (s *Store) GetPublishedWorkflow(ctx context.Context, wsID, id string) (model.Workflow, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+workflowCols+` FROM workflows WHERE workspace_id=? AND id=?`, wsID, id)
+	w, err := scanPublishedWorkflow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return w, ErrNotFound
+	}
+	return w, err
+}
+
+func (s *Store) SaveWorkflowDraft(ctx context.Context, w model.Workflow) (model.Workflow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.GetWorkflow(ctx, w.WorkspaceID, w.ID)
+	if err != nil {
+		return w, err
+	}
+	if w.Timezone == "" {
+		w.Timezone = existing.Timezone
+	}
+	if w.Steps == nil {
+		w.Steps = []model.WorkflowStep{}
+	}
+	draftBytes, _ := json.Marshal(map[string]any{
+		"name":              w.Name,
+		"description":       w.Description,
+		"steps":             w.Steps,
+		"cron":              w.Cron,
+		"time":              w.Time,
+		"timezone":          w.Timezone,
+		"bizDateOffsetDays": w.BizDateOffsetDays,
+	})
+	nextDraftRev := existing.DraftRevision
+	if nextDraftRev < existing.Revision {
+		nextDraftRev = existing.Revision
+	}
+	nextDraftRev++
+	now := model.NowISO()
+	// IMPORTANT: Never overwrite published_json, steps_json, cron_spec, or enabled here!
+	_, err = s.db.ExecContext(ctx, `UPDATE workflows SET draft_json=?, draft_revision=?, updated_at=? WHERE workspace_id=? AND id=?`,
+		string(draftBytes), nextDraftRev, now, w.WorkspaceID, w.ID)
+	if err != nil {
+		return w, err
+	}
+	return s.GetWorkflow(ctx, w.WorkspaceID, w.ID)
+}
+
+func (s *Store) PublishWorkflow(ctx context.Context, wsID, id string, w model.Workflow) (model.Workflow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.GetWorkflow(ctx, wsID, id)
+	if err != nil {
+		return w, err
+	}
+	nextRev := existing.Revision + 1
+	if existing.PublishedRevision >= nextRev {
+		nextRev = existing.PublishedRevision + 1
+	}
+	if w.Timezone == "" {
+		w.Timezone = existing.Timezone
+	}
+	if w.Steps == nil {
+		w.Steps = []model.WorkflowStep{}
+	}
+	now := model.NowISO()
+	pubBytes, _ := json.Marshal(map[string]any{
+		"name":              w.Name,
+		"description":       w.Description,
+		"steps":             w.Steps,
+		"cron":              w.Cron,
+		"time":              w.Time,
+		"timezone":          w.Timezone,
+		"bizDateOffsetDays": w.BizDateOffsetDays,
+	})
+	pubDefsJSON := ""
+	if len(w.PublishedModels) > 0 || len(w.PublishedSyncJobs) > 0 {
+		db, _ := json.Marshal(publishedDefsSnapshot{Models: w.PublishedModels, SyncJobs: w.PublishedSyncJobs})
+		pubDefsJSON = string(db)
+	}
+	w.ID, w.WorkspaceID = id, wsID
+	w.Revision = nextRev
+	w.DraftRevision = nextRev
+	w.PublishedRevision = nextRev
+	w.PublishedAt = now
+	w.Enabled = true
+	w.Status = "published"
+	w.HasUnpublishedDraft = false
+	w.CreatedBy = existing.CreatedBy
+	w.LastRunAt = existing.LastRunAt
+	_, err = s.db.ExecContext(ctx, `UPDATE workflows SET name=?, description=?, steps_json=?, cron_spec=?, time_label=?, timezone=?, biz_date_offset_days=?, enabled=1, status='published', revision=?, schedule_revision=schedule_revision+1, draft_json='', draft_revision=?, published_json=?, published_defs_json=?, published_revision=?, published_at=?, updated_at=? WHERE workspace_id=? AND id=?`,
+		w.Name, w.Description, workflowJSON(w), w.Cron, w.Time, w.Timezone, w.BizDateOffsetDays, nextRev, nextRev, string(pubBytes), pubDefsJSON, nextRev, now, now, wsID, id)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return model.Workflow{}, ErrConflict
+		}
+		return w, err
+	}
+	w.CreatedAt, w.UpdatedAt = existing.CreatedAt, now
+	s.saveWorkflowVersion(ctx, w)
+	return w, nil
+}
+
+func (s *Store) UpdateWorkflowSchedule(ctx context.Context, wsID, id, cronExpr, timeLabel, timezone string, bizOffsetDays int, enabled bool, expectedScheduleRev int) (model.Workflow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.GetPublishedWorkflow(ctx, wsID, id)
+	if err != nil {
+		return model.Workflow{}, err
+	}
+	if expectedScheduleRev > 0 && expectedScheduleRev != existing.ScheduleRevision {
+		return model.Workflow{}, ErrConflict
+	}
+	// Only update scheduling metadata on the published snapshot; NEVER touch draft_json or steps_json!
+	pubBytes, _ := json.Marshal(map[string]any{
+		"name":              existing.Name,
+		"description":       existing.Description,
+		"steps":             existing.Steps,
+		"cron":              cronExpr,
+		"time":              timeLabel,
+		"timezone":          timezone,
+		"bizDateOffsetDays": bizOffsetDays,
+	})
+	status := "paused"
+	ev := 0
+	if enabled {
+		status = "published"
+		ev = 1
+	}
+	var res sql.Result
+	if expectedScheduleRev > 0 {
+		res, err = s.db.ExecContext(ctx, `UPDATE workflows SET cron_spec=?, time_label=?, timezone=?, biz_date_offset_days=?, enabled=?, status=?, published_json=?, schedule_revision=schedule_revision+1, updated_at=? WHERE workspace_id=? AND id=? AND schedule_revision=?`,
+			cronExpr, timeLabel, timezone, bizOffsetDays, ev, status, string(pubBytes), model.NowISO(), wsID, id, expectedScheduleRev)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE workflows SET cron_spec=?, time_label=?, timezone=?, biz_date_offset_days=?, enabled=?, status=?, published_json=?, schedule_revision=schedule_revision+1, updated_at=? WHERE workspace_id=? AND id=?`,
+			cronExpr, timeLabel, timezone, bizOffsetDays, ev, status, string(pubBytes), model.NowISO(), wsID, id)
+	}
+	if err != nil {
+		return model.Workflow{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Workflow{}, ErrConflict
+	}
+	return s.GetWorkflow(ctx, wsID, id)
+}
+
+func (s *Store) SetWorkflowEnabled(ctx context.Context, wsID, id string, enabled bool) (model.Workflow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	status := "paused"
+	ev := 0
+	if enabled {
+		status = "published"
+		ev = 1
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE workflows SET enabled=?, status=?, schedule_revision=schedule_revision+1, updated_at=? WHERE workspace_id=? AND id=?`,
+		ev, status, model.NowISO(), wsID, id)
+	if err != nil {
+		return model.Workflow{}, err
+	}
+	return s.GetWorkflow(ctx, wsID, id)
 }
 
 func (s *Store) DeleteWorkflow(ctx context.Context, wsID, id string) error {
@@ -288,21 +588,95 @@ func (s *Store) NextQueuedWorkflowRun(ctx context.Context) (model.Run, error) {
 	return r, err
 }
 
-func (s *Store) ListAllEnabledWorkflows(ctx context.Context) ([]model.Workflow, error) {
+type BrokenWorkflow struct {
+	ID            string
+	WorkspaceID   string
+	Name          string
+	Reason        string
+	ManagedModels []string
+}
+
+// ListAllEnabledWorkflowsSafe isolates per-workflow snapshot corruption so one
+// broken workflow never stops healthy workflows from being scheduled (R2/A2).
+func (s *Store) ListAllEnabledWorkflowsSafe(ctx context.Context) ([]model.Workflow, []BrokenWorkflow, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+workflowCols+` FROM workflows WHERE enabled=1 ORDER BY workspace_id, created_at ASC`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	out := []model.Workflow{}
+	broken := []BrokenWorkflow{}
 	for rows.Next() {
-		w, err := scanWorkflow(rows)
-		if err != nil {
-			return nil, err
+		var w model.Workflow
+		var steps, draftJSON, pubJSON, pubDefsJSON string
+		var enabled int
+		if serr := rows.Scan(&w.ID, &w.WorkspaceID, &w.Name, &w.Description, &steps, &w.Cron, &w.Time, &w.Timezone, &w.BizDateOffsetDays, &enabled, &w.Status, &w.Revision,
+			&w.ScheduleRevision, &draftJSON, &w.DraftRevision, &pubJSON, &pubDefsJSON, &w.PublishedRevision, &w.PublishedAt, &w.CreatedBy, &w.LastRunAt, &w.CreatedAt, &w.UpdatedAt); serr != nil {
+			broken = append(broken, BrokenWorkflow{Reason: "读取启用工作流行失败: " + serr.Error()})
+			continue
+		}
+		// Extract managed model refs even if published snapshot is corrupt to prevent duplicate standalone cron triggers.
+		var rawSteps []model.WorkflowStep
+		_ = json.Unmarshal([]byte(steps), &rawSteps)
+		var managed []string
+		for _, st := range rawSteps {
+			if st.Kind == "model" && st.Ref != "" {
+				managed = append(managed, st.Ref)
+			}
+		}
+		if w.ScheduleRevision <= 0 {
+			w.ScheduleRevision = 1
+		}
+		w.Enabled = enabled != 0
+		if w.Timezone == "" {
+			w.Timezone = "UTC"
+		}
+		if w.PublishedRevision == 0 && w.Enabled && w.Revision > 0 {
+			w.PublishedRevision = w.Revision
+		}
+		if pubJSON != "" {
+			var pub model.Workflow
+			if uerr := json.Unmarshal([]byte(pubJSON), &pub); uerr != nil {
+				broken = append(broken, BrokenWorkflow{ID: w.ID, WorkspaceID: w.WorkspaceID, Name: w.Name, Reason: "已发布工作流快照损坏: " + uerr.Error(), ManagedModels: managed})
+				continue
+			}
+			w.Name = pub.Name
+			w.Description = pub.Description
+			if pub.Steps != nil {
+				w.Steps = pub.Steps
+			}
+			w.Cron = pub.Cron
+			w.Time = pub.Time
+			if pub.Timezone != "" {
+				w.Timezone = pub.Timezone
+			}
+			w.BizDateOffsetDays = pub.BizDateOffsetDays
+			if w.PublishedRevision > 0 {
+				w.Revision = w.PublishedRevision
+			}
+		} else {
+			w.Steps = rawSteps
+		}
+		if w.Steps == nil {
+			w.Steps = []model.WorkflowStep{}
+		}
+		if pubDefsJSON != "" {
+			var defs publishedDefsSnapshot
+			if uerr := json.Unmarshal([]byte(pubDefsJSON), &defs); uerr != nil {
+				broken = append(broken, BrokenWorkflow{ID: w.ID, WorkspaceID: w.WorkspaceID, Name: w.Name, Reason: "已发布任务定义快照损坏，拒绝回退至实时定义: " + uerr.Error(), ManagedModels: managed})
+				continue
+			}
+			w.PublishedModels = defs.Models
+			w.PublishedSyncJobs = defs.SyncJobs
 		}
 		out = append(out, w)
 	}
-	return out, rows.Err()
+	return out, broken, rows.Err()
+}
+
+func (s *Store) ListAllEnabledWorkflows(ctx context.Context) ([]model.Workflow, error) {
+	healthy, _, err := s.ListAllEnabledWorkflowsSafe(ctx)
+	return healthy, err
 }
 
 func (s *Store) SetRunRunning(ctx context.Context, runID, startedAt string) error {

@@ -7,8 +7,9 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Head, useDesk, Pick } from "@/components/workbench";
 import { Graph, statuses } from "@/components/flow-graph";
+import { TaskInstancesPanel } from "@/components/task-instances-panel";
 import { TimePicker } from "@/components/time-picker";
-import { execute, suggest } from "@/lib/flows";
+import { execute, shiftIsoDate, suggest } from "@/lib/flows";
 import { today, demoDate } from "@/lib/query";
 import {
   cronFromTime,
@@ -134,26 +135,21 @@ export function OpsPage() {
     ? runs.find((x) => x.id === current) ?? deepRun ?? (missingTarget ? undefined : runs[0])
     : runs[0];
 
-  async function updateFlowProd(f: Flow, changes: Partial<Flow>) {
+  async function updateFlowProd(
+    f: Flow,
+    changes: { cron?: string; time?: string; timezone?: string; bizDateOffsetDays?: number; enabled?: boolean },
+  ) {
     if (savingIds[f.id]) return;
     setSavingIds((prev) => ({ ...prev, [f.id]: true }));
     try {
-      const next = { ...f, ...changes };
-      const canonicalCron = (next.cron || "").trim() || cronFromTime(next.time || "03:00");
-      const canonicalTime = dailyTimeFromCron(canonicalCron) || next.time || "03:00";
-      await api.updateWorkflow(w.id, f.id, {
-        id: f.id,
-        name: next.name,
-        description: next.description || "",
-        steps: next.steps,
-        cron: canonicalCron,
-        time: canonicalTime,
-        timezone: next.timezone || "Asia/Shanghai",
-        enabled: next.enabled,
-        revision: f.revision,
+      // T12/A1: Send ONLY the explicitly changed fields + scheduleRevision!
+      // Never echo draft properties back into the published schedule.
+      await api.updateWorkflowSchedule(w.id, f.id, {
+        ...changes,
+        scheduleRevision: f.scheduleRevision,
       });
       await refreshWorkspace(w.id);
-      toast.success(`已更新「${f.name}」调度设置`);
+      toast.success(`已更新「${f.name}」线上调度设置`);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
       await refreshWorkspace(w.id).catch(() => undefined);
@@ -175,9 +171,14 @@ export function OpsPage() {
           const res = await api.retryRun(w.id, retry.id);
           runId = String((res.run as { id?: string })?.id || "");
         } else {
-          const res = await api.runWorkflow(w.id, f.id, { bizDate: day, trigger: backfill ? "backfill" : "manual" });
+          const reqId = `${backfill ? "bf" : "mn"}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const res = await api.runWorkflow(w.id, f.id, {
+            bizDate: day,
+            trigger: backfill ? "backfill" : "manual",
+            idempotencyKey: reqId,
+          });
           runId = String((res.run as { id?: string })?.id || "");
-          if (res.reused) toast.info("同一业务日与定义版本的运行已存在，已打开既有实例");
+          if (res.reused) toast.info("同一请求已提交，已打开既有实例");
           else toast.success("已提交持久运行");
         }
         await refreshWorkspace(w.id);
@@ -258,7 +259,12 @@ export function OpsPage() {
         ) : (
           <div className="overflow-hidden rounded-xl border bg-card px-4 py-1">
             {flows.map((f) => {
-              const expr = (f.cron || "").trim() || cronFromTime(f.time || "03:00");
+              // T12/A1: OpsPage ALWAYS displays published schedule metadata, never draft edits.
+              const pubCron = f.publishedCron ?? f.cron;
+              const pubTime = f.publishedTime ?? f.time;
+              const pubTZ = f.publishedTimezone ?? f.timezone;
+              const pubOffset = f.publishedBizDateOffsetDays ?? f.bizDateOffsetDays ?? 0;
+              const expr = (pubCron || "").trim() || cronFromTime(pubTime || "03:00");
               const complex = !isDailyCron(expr);
               const isSaving = Boolean(savingIds[f.id]);
               return (
@@ -268,7 +274,9 @@ export function OpsPage() {
                       {f.name}
                     </Button>
                     <div className="font-mono text-[11.5px] text-muted-foreground">
-                      工作流 · r{f.revision} · {formatScheduleSummary(f.cron, f.time, f.timezone)}
+                      工作流 · {f.publishedRevision ? `线上 r${f.publishedRevision}` : `草稿 r${f.revision}`}
+                      {f.hasUnpublishedDraft ? "（含未发布草稿）" : ""} · {formatScheduleSummary(pubCron, pubTime, pubTZ)} ·{" "}
+                      {pubOffset === 0 ? "当天" : `T${pubOffset}`}
                     </div>
                   </div>
                   {complex ? (
@@ -279,7 +287,7 @@ export function OpsPage() {
                     <TimePicker
                       className="w-32"
                       disabled={isSaving}
-                      value={dailyTimeFromCron(expr) || f.time || "03:00"}
+                      value={dailyTimeFromCron(expr) || pubTime || "03:00"}
                       onChange={(t) => {
                         const nextCron = cronFromTime(t);
                         if (production) void updateFlowProd(f, { time: t, cron: nextCron });
@@ -307,7 +315,7 @@ export function OpsPage() {
                       start(
                         f,
                         production
-                          ? todayInTimezone(f.timezone || "Asia/Shanghai")
+                          ? shiftIsoDate(todayInTimezone(pubTZ || "Asia/Shanghai"), pubOffset)
                           : f.steps.some((s) => s.ref.startsWith("mdl-"))
                             ? "2026-12-21"
                             : today(),
@@ -392,6 +400,14 @@ export function OpsPage() {
                 );
               })}
           </div>
+        )}
+        {production && (
+          <TaskInstancesPanel
+            wsId={w.id}
+            wsSlug={w.slug}
+            workflows={(w.flows ?? []).map((x) => ({ id: x.id, name: x.name, enabled: x.enabled }))}
+            onWorkflowChanged={() => void refreshWorkspace(w.id).catch(() => undefined)}
+          />
         )}
       </>
     );

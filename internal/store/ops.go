@@ -13,21 +13,25 @@ import (
 func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }
 
 const runCols = `id, workspace_id, target_type, target_id, target_name, trigger_kind, biz_date, status, started_at, finished_at, duration_ms, rows_read, rows_written, dlq_count, log_excerpt, error,
-	workflow_id, workflow_revision, idempotency_key, timezone, definition_version, definition_json, input_snapshot_json, retry_of, retry_count, cancel_requested, current_step_id`
+	workflow_id, workflow_revision, idempotency_key, timezone, definition_version, definition_json, input_snapshot_json, retry_of, retry_count, cancel_requested, current_step_id, run_context_json, is_trial`
 
 func scanRun(row interface{ Scan(...any) error }) (model.Run, error) {
 	var r model.Run
-	var def, snap string
-	var cancel int
+	var def, snap, rc string
+	var cancel, isTrial int
 	err := row.Scan(&r.ID, &r.WorkspaceID, &r.TargetType, &r.TargetID, &r.TargetName, &r.Trigger, &r.BizDate, &r.Status, &r.StartedAt, &r.FinishedAt, &r.DurationMs, &r.RowsRead, &r.RowsWritten, &r.DlqCount, &r.LogExcerpt, &r.Error,
-		&r.WorkflowID, &r.WorkflowRevision, &r.IdempotencyKey, &r.Timezone, &r.DefinitionVersion, &def, &snap, &r.RetryOf, &r.RetryCount, &cancel, &r.CurrentStepID)
+		&r.WorkflowID, &r.WorkflowRevision, &r.IdempotencyKey, &r.Timezone, &r.DefinitionVersion, &def, &snap, &r.RetryOf, &r.RetryCount, &cancel, &r.CurrentStepID, &rc, &isTrial)
 	if def != "" {
 		r.Definition = json.RawMessage(def)
 	}
 	if snap != "" && snap != "{}" {
 		r.InputSnapshot = json.RawMessage(snap)
 	}
+	if rc != "" && rc != "{}" {
+		r.RunContext = json.RawMessage(rc)
+	}
 	r.CancelRequested = cancel != 0
+	r.IsTrial = isTrial != 0
 	return r, err
 }
 
@@ -48,16 +52,24 @@ func (s *Store) CreateRun(ctx context.Context, r model.Run, steps ...model.RunSt
 	if r.CancelRequested {
 		cancel = 1
 	}
+	isTrial := 0
+	if r.IsTrial {
+		isTrial = 1
+	}
+	rcJSON := string(r.RunContext)
+	if rcJSON == "" {
+		rcJSON = "{}"
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return r, err
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `INSERT INTO runs (id, workspace_id, target_type, target_id, target_name, trigger_kind, biz_date, status, started_at, finished_at, duration_ms, rows_read, rows_written, dlq_count, log_excerpt, error,
-		workflow_id, workflow_revision, idempotency_key, timezone, definition_version, definition_json, input_snapshot_json, retry_of, retry_count, cancel_requested, current_step_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		workflow_id, workflow_revision, idempotency_key, timezone, definition_version, definition_json, input_snapshot_json, retry_of, retry_count, cancel_requested, current_step_id, run_context_json, is_trial)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ID, r.WorkspaceID, r.TargetType, r.TargetID, r.TargetName, r.Trigger, r.BizDate, r.Status, r.StartedAt, r.FinishedAt, r.DurationMs, r.RowsRead, r.RowsWritten, r.DlqCount, r.LogExcerpt, r.Error,
-		r.WorkflowID, r.WorkflowRevision, r.IdempotencyKey, r.Timezone, r.DefinitionVersion, string(r.Definition), string(r.InputSnapshot), r.RetryOf, r.RetryCount, cancel, r.CurrentStepID)
+		r.WorkflowID, r.WorkflowRevision, r.IdempotencyKey, r.Timezone, r.DefinitionVersion, string(r.Definition), string(r.InputSnapshot), r.RetryOf, r.RetryCount, cancel, r.CurrentStepID, rcJSON, isTrial)
 	if err != nil {
 		return r, err
 	}

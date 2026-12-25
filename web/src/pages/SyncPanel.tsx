@@ -58,6 +58,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CodeEditor } from "@/components/code-editor";
 import { ColumnMappingEditor } from "@/components/column-mapping-editor";
+import { ImpactDialog, type ImpactResponse } from "@/components/impact-dialog";
+import { TaskScheduleDialog } from "@/components/task-schedule-dialog";
+import { SyncFilterEditor } from "@/components/sync-filter-editor";
 import { CdcJobsPanel } from "@/components/cdc-panel";
 import { DbIcon } from "@/components/db-icon";
 import { CopyButton, PageHeader, StatusDot, SyncModeBadge } from "@/components/studio-bits";
@@ -167,6 +170,9 @@ function toSyncJobYaml(job: SyncJobDef, connName: string): string {
       primaryKey: job.primaryKey,
       cursorField: job.mode === "incremental" ? job.cursorField : undefined,
       whereClause: job.whereClause || undefined,
+      filterStatus: job.filterStatus && job.filterStatus !== "none" ? job.filterStatus : undefined,
+      filterRule: job.filterRule || undefined,
+      whereClauseLegacy: job.whereClauseLegacy || undefined,
       columnMappings: (job.columnMappings || []).map((m) => ({
         source: m.sourceColumn,
         target: m.targetColumn,
@@ -375,11 +381,13 @@ interface WizardStreamDraft {
   mode: "incremental" | "full";
   primaryKey: string;
   cursorField: string;
+  filterRule?: import("@/types/studio").SyncFilterRule | null;
+  whereClause?: string;
   mappings: ColumnMapping[];
 }
 
 export function SyncPanel() {
-  const { state, workspace, dispatch, refreshWorkspace } = useStudio();
+  const { state, workspace, dispatch, refreshWorkspace, production } = useStudio();
   const syncConns = workspace.connections.filter(
     (c) => c.role === "source" && isSupportedSyncConnection(c),
   );
@@ -416,6 +424,13 @@ export function SyncPanel() {
   // Edit config draft
   const [editDraft, setEditDraft] = useState<SyncJobDef | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [impactTarget, setImpactTarget] = useState<SyncJobDef | null>(null);
+  const [scheduleTarget, setScheduleTarget] = useState<SyncJobDef | null>(null);
+  const [manualRunTarget, setManualRunTarget] = useState<SyncJobDef | null>(null);
+  const [manualRunBizDate, setManualRunBizDate] = useState("");
+  const [manualRunTimezone, setManualRunTimezone] = useState("Asia/Shanghai");
+  const [impactData, setImpactData] = useState<ImpactResponse | null>(null);
+  const [impactLoading, setImpactLoading] = useState(false);
 
   // Create wizard state (aligned with prototype PipelineWizard)
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -590,7 +605,7 @@ export function SyncPanel() {
     }
   };
 
-  const triggerSync = async (jobId: string, customRunKey?: string) => {
+  const triggerSync = async (jobId: string, customRunKey?: string, bizDate?: string, timezone?: string) => {
     setRunningJobs((prev) => ({ ...prev, [jobId]: true }));
     setProgressByJob((prev) => ({
       ...prev,
@@ -605,7 +620,7 @@ export function SyncPanel() {
       },
     }));
     try {
-      await api.runSyncJob(workspace.id, jobId, customRunKey || undefined, true);
+      await api.runSyncJob(workspace.id, jobId, customRunKey || undefined, true, bizDate || undefined, timezone || undefined);
       toast.success("已触发同步任务，可在运行监控查看实时进度");
       // Fallback poll in case SSE is interrupted
       setTimeout(() => {
@@ -645,6 +660,12 @@ export function SyncPanel() {
     if (editDraft.mode === "incremental" && !editDraft.cursorField.trim()) {
       return toast.error("增量模式请选择水位游标字段，或切换为全量模式");
     }
+    const filterChanged =
+      Boolean(activeJob?.confirmedWatermark) &&
+      (editDraft.whereClause || "").trim() !== (activeJob?.whereClause || "").trim();
+    if (filterChanged && editDraft.filterChangePolicy !== "keep" && editDraft.filterChangePolicy !== "reset") {
+      return toast.error("过滤条件已变更且存在已确认水位，请明确选择水位策略（沿用或重置）");
+    }
     setSavingEdit(true);
     try {
       const payload = {
@@ -673,7 +694,33 @@ export function SyncPanel() {
   };
 
   const removeJob = async (job: SyncJobDef) => {
-    if (!confirm(`删除同步任务「${job.name}」？已发布资产表会保留。`)) return;
+    setImpactTarget(job);
+    setImpactData(null);
+    setImpactLoading(true);
+    try {
+      const imp = await api.getImpact(workspace.id, "sync", job.id);
+      setImpactData(imp);
+    } catch {
+      setImpactData({
+        kind: "sync",
+        id: job.id,
+        items: [],
+        byKind: { asset: 0, model: 0, workflow: 0, tool: 0 },
+        counts: { total: 0 },
+        complete: false,
+        truncated: false,
+        warnings: ["影响分析请求失败，无法确认无下游依赖"],
+        note: "基于资产血缘、模型输入、工作流节点与 SQL 表标识符匹配",
+      });
+    } finally {
+      setImpactLoading(false);
+    }
+  };
+
+  const confirmRemoveJob = async () => {
+    if (!impactTarget) return;
+    const job = impactTarget;
+    setImpactTarget(null);
     try {
       await api.deleteSyncJob(workspace.id, job.id);
       if (activeJobId === job.id) setActiveJobId("");
@@ -682,6 +729,21 @@ export function SyncPanel() {
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     }
+  };
+
+  const openStandaloneTaskDialog = (job: SyncJobDef) => {
+    setScheduleTarget(job);
+  };
+
+  const requestManualSync = (job: SyncJobDef) => {
+    const usesVars = /\$\{(?:bizdate|biz_date|bizdate_compact|biz_start|biz_end)\}/i.test(job.whereClause || "");
+    if (usesVars) {
+      setManualRunTarget(job);
+      setManualRunBizDate(new Date().toISOString().slice(0, 10));
+      setManualRunTimezone("Asia/Shanghai");
+      return;
+    }
+    void triggerSync(job.id);
   };
 
   // ---------- Create Wizard Logic ----------
@@ -903,6 +965,8 @@ export function SyncPanel() {
             cursorField: s.mode === "incremental" ? s.cursorField.trim() : "",
             mode: s.mode,
             storageMode: wizardStorage,
+            filterRule: s.filterRule ?? undefined,
+            whereClause: s.whereClause?.trim() || undefined,
             columnMappings: s.mappings,
             ...s3Fields,
           })) as any;
@@ -1102,7 +1166,7 @@ export function SyncPanel() {
                 <TableHeader className="bg-muted/30">
                   <TableRow className="hover:bg-muted/30">
                     <TableHead>任务名称</TableHead>
-                    <TableHead>同步链路</TableHead>
+                    <TableHead className="hidden min-[1400px]:table-cell">同步链路</TableHead>
                     <TableHead>模式</TableHead>
                     <TableHead>状态</TableHead>
                     <TableHead className="text-right">已同步行数</TableHead>
@@ -1125,10 +1189,23 @@ export function SyncPanel() {
                           setDetailTab("overview");
                         }}
                       >
-                        <TableCell>
-                          <div className="space-y-0.5">
-                            <div className="flex items-center gap-2">
-                              <span className="font-semibold text-foreground">{j.name}</span>
+                        <TableCell className="max-w-[320px]">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="truncate font-semibold text-foreground">{j.name}</span>
+                              {j.filterStatus === "active" && (
+                                <Badge variant="secondary" className="text-[11px]">
+                                  过滤
+                                </Badge>
+                              )}
+                              {j.filterStatus === "legacy_pending" && (
+                                <Badge
+                                  variant="outline"
+                                  className="border-amber-500/45 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300"
+                                >
+                                  旧规则待确认
+                                </Badge>
+                              )}
                               {j.failedBatchCount ? (
                                 <Badge
                                   variant="outline"
@@ -1153,7 +1230,7 @@ export function SyncPanel() {
                             )}
                           </div>
                         </TableCell>
-                        <TableCell>
+                        <TableCell className="hidden min-[1400px]:table-cell">
                           <div className="inline-flex items-center gap-2 rounded-lg border bg-muted/25 px-2.5 py-1 text-[12px]">
                             <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                               {src && <DbIcon kind={src.kind} size="xs" />}
@@ -1211,6 +1288,17 @@ export function SyncPanel() {
                             >
                               详情
                             </Button>
+                            {production && (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                title="独立调度"
+                                onClick={() => openStandaloneTaskDialog(j)}
+                              >
+                                <Settings2 className="h-3 w-3" />
+                                调度
+                              </Button>
+                            )}
                             {isRun ? (
                               <Button
                                 variant="outline"
@@ -1296,7 +1384,7 @@ export function SyncPanel() {
                         <Square className="h-3.5 w-3.5" /> 中止同步
                       </Button>
                     ) : (
-                      <Button size="sm" onClick={() => void triggerSync(activeJob.id)}>
+                      <Button size="sm" onClick={() => requestManualSync(activeJob)}>
                         <Play /> 立即同步
                       </Button>
                     )}
@@ -1657,6 +1745,74 @@ export function SyncPanel() {
                           )}
                         </div>
 
+                        <SyncFilterEditor
+                          wsId={workspace.id}
+                          connectionId={editDraft.connectionId}
+                          sourceSchema={editDraft.sourceSchema}
+                          sourceTable={editDraft.sourceTable}
+                          columns={activeConnTable?.columns || []}
+                          mode={editDraft.mode}
+                          cursorField={editDraft.cursorField}
+                          watermark={activeJob?.confirmedWatermark}
+                          filterRule={editDraft.filterRule}
+                          whereClause={editDraft.whereClause}
+                          filterStatus={editDraft.filterStatus}
+                          whereClauseLegacy={editDraft.whereClauseLegacy}
+                          onChange={(rule, expr) =>
+                            setEditDraft({
+                              ...editDraft,
+                              filterRule: rule,
+                              whereClause: expr,
+                              filterStatus: rule || expr ? "active" : "none",
+                              // T14: Never carry over last filterChangePolicy when editing filter again!
+                              filterChangePolicy: undefined,
+                            })
+                          }
+                          onConfirmLegacy={async (action) => {
+                            try {
+                              const updated = (await api.confirmLegacySyncFilter(
+                                workspace.id,
+                                editDraft.id,
+                                action,
+                              )) as unknown as SyncJobDef;
+                              setEditDraft({ ...editDraft, ...updated });
+                              await refreshWorkspace(workspace.id);
+                              toast.success(action === "enable" ? "已校验并启用旧过滤条件" : "已忽略并清空旧过滤条件");
+                            } catch (e) {
+                              toast.error(e instanceof Error ? e.message : String(e));
+                            }
+                          }}
+                        />
+
+                        {activeJob?.confirmedWatermark &&
+                          (editDraft.whereClause || "") !== (activeJob.whereClause || "") && (
+                            <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-[12px]">
+                              <div className="font-medium text-amber-900 dark:text-amber-200">
+                                检测到过滤条件已变更（当前水位：{activeJob.confirmedWatermark}）
+                              </div>
+                              <p className="text-[11.5px] text-muted-foreground">
+                                扩大范围可能漏掉历史数据；缩小范围不会自动删除目标表已有旧记录。请选择本次保存的水位策略：
+                              </p>
+                              <Select
+                                value={editDraft.filterChangePolicy || ""}
+                                onValueChange={(v) =>
+                                  setEditDraft({
+                                    ...editDraft,
+                                    filterChangePolicy: v as "keep" | "reset",
+                                  })
+                                }
+                              >
+                                <SelectTrigger className="h-8 w-72 bg-background text-[12px]">
+                                  <SelectValue placeholder="请选择本次水位策略（必选）" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="keep">沿用当前水位（不回拉历史）</SelectItem>
+                                  <SelectItem value="reset">重置水位重新抽取（不删旧行）</SelectItem>
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+
                         <div className="rounded-lg border p-3.5">
                           <ColumnMappingEditor
                             productionMode
@@ -1718,6 +1874,14 @@ export function SyncPanel() {
                               <Layers className="h-3 w-3" /> 查看资产表
                             </Button>
                           )}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 text-[12px]"
+                            onClick={() => openStandaloneTaskDialog(activeJob)}
+                          >
+                            <Settings2 className="h-3 w-3" /> 独立调度
+                          </Button>
                           <Button
                             variant="outline"
                             size="sm"
@@ -2097,6 +2261,39 @@ export function SyncPanel() {
                         </tbody>
                       </table>
                     </div>
+
+                    {selectedWizardStreams.length > 0 && wizardConn && (
+                      <div className="space-y-2.5">
+                        {selectedWizardStreams.map((s) => {
+                          const k = tableKey(s.table);
+                          return (
+                            <div key={k} className="space-y-1.5">
+                              {selectedWizardStreams.length > 1 && (
+                                <div className="font-mono text-[11.5px] font-medium text-muted-foreground">
+                                  {s.table.schema}.{s.table.name}
+                                </div>
+                              )}
+                              <SyncFilterEditor
+                                wsId={workspace.id}
+                                connectionId={wizardConn.id}
+                                sourceSchema={s.table.schema}
+                                sourceTable={s.table.name}
+                                columns={s.table.columns || []}
+                                mode={s.mode}
+                                filterRule={s.filterRule}
+                                whereClause={s.whereClause}
+                                onChange={(rule, expr) =>
+                                  setWizardStreams((prev) => ({
+                                    ...prev,
+                                    [k]: { ...prev[k], filterRule: rule, whereClause: expr },
+                                  }))
+                                }
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </>
                 ) : (
                   <div className="space-y-3 rounded-lg border p-4">
@@ -2555,6 +2752,72 @@ export function SyncPanel() {
                 </Button>
               </>
             )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <ImpactDialog
+        open={Boolean(impactTarget)}
+        title={`删除同步任务 · ${impactTarget?.name ?? ""}`}
+        description="删除同步任务后已发布资产表会保留，但可能影响以下直接或间接下游："
+        impact={impactData}
+        loading={impactLoading}
+        confirmLabel="确认删除"
+        onCancel={() => setImpactTarget(null)}
+        onConfirm={() => void confirmRemoveJob()}
+        onJump={(kind, id) => {
+          setImpactTarget(null);
+          if (kind === "asset") dispatch({ type: "SET_PAGE", page: "catalog", focus: id });
+          else if (kind === "model") dispatch({ type: "SET_PAGE", page: "models", focus: id });
+          else if (kind === "workflow") dispatch({ type: "SET_PAGE", page: "flows", focus: id });
+          else if (kind === "tool") dispatch({ type: "SET_PAGE", page: "tools", focus: id });
+        }}
+      />
+      {scheduleTarget && (
+        <TaskScheduleDialog
+          open={Boolean(scheduleTarget)}
+          onOpenChange={(v) => {
+            if (!v) setScheduleTarget(null);
+          }}
+          wsId={workspace.id}
+          wsSlug={workspace.slug}
+          kind="sync"
+          refId={scheduleTarget.id}
+          defaultName={scheduleTarget.name}
+          defaultOutputName={`${workspace.slug}.${scheduleTarget.targetTable}`}
+          onSaved={() => void refreshWorkspace(workspace.id).catch(() => undefined)}
+        />
+      )}
+      <Dialog open={Boolean(manualRunTarget)} onOpenChange={(v) => !v && setManualRunTarget(null)}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>确认同步参数 · {manualRunTarget?.name}</DialogTitle>
+            <DialogDescription>
+              该同步任务包含业务日期变量，请确认本次运行的业务日期与时区。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-[12.5px]">
+            <div className="space-y-1">
+              <Label className="text-[12px]">业务日期</Label>
+              <Input type="date" value={manualRunBizDate} onChange={(e) => setManualRunBizDate(e.target.value)} />
+            </div>
+            <div className="space-y-1">
+              <Label className="text-[12px]">时区</Label>
+              <Input className="font-mono text-[12px]" value={manualRunTimezone} onChange={(e) => setManualRunTimezone(e.target.value)} />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setManualRunTarget(null)}>取消</Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                if (!manualRunTarget) return;
+                const jid = manualRunTarget.id;
+                setManualRunTarget(null);
+                void triggerSync(jid, undefined, manualRunBizDate || undefined, manualRunTimezone || undefined);
+              }}
+            >
+              开始同步
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

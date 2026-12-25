@@ -6,11 +6,15 @@ import (
 	"net/http"
 	"strings"
 
+	"time"
+
 	"github.com/go-chi/chi/v5"
 
+	"github.com/redSun64/agent-data-studio/internal/direct"
 	"github.com/redSun64/agent-data-studio/internal/model"
 	"github.com/redSun64/agent-data-studio/internal/store"
 	"github.com/redSun64/agent-data-studio/internal/sync"
+	"github.com/redSun64/agent-data-studio/internal/syncfilter"
 )
 
 func validSQLIdent(s string) bool {
@@ -64,6 +68,66 @@ func applySyncSchemaDefault(j *model.SyncJob, conn model.Connection) {
 		s = def
 	}
 	j.SourceSchema = s
+}
+
+func findTableCols(conn model.Connection, schema, table string) []model.Column {
+	for _, t := range conn.Tables {
+		if strings.EqualFold(t.Schema, schema) && strings.EqualFold(t.Name, table) {
+			return t.Columns
+		}
+	}
+	return nil
+}
+
+// normalizeSyncFilter validates any submitted structured filter rule (or new
+// whereClause expression) against source metadata and rejects invalid configs.
+func normalizeSyncFilter(j *model.SyncJob, conn model.Connection) error {
+	if j.FilterRule != nil {
+		norm, err := syncfilter.Normalize(j.FilterRule)
+		if err != nil {
+			return err
+		}
+		if norm == nil || norm.Tree == nil {
+			j.FilterRule = nil
+			j.FilterStatus = "none"
+			j.WhereClause = ""
+			return nil
+		}
+		rc, err := syncfilter.BuildRunContext(time.Now().UTC(), "Asia/Shanghai", "", 0)
+		if err != nil {
+			return err
+		}
+		cols := findTableCols(conn, j.SourceSchema, j.SourceTable)
+		if _, err := syncfilter.Compile(norm, cols, model.FamilyOfConnection(conn), rc); err != nil {
+			return err
+		}
+		j.FilterRule = norm
+		j.FilterStatus = "active"
+		j.WhereClause = norm.Expr
+		return nil
+	}
+	if strings.TrimSpace(j.WhereClause) != "" && j.FilterStatus != "legacy_pending" {
+		norm, err := syncfilter.ParseExpr(j.WhereClause)
+		if err != nil {
+			return err
+		}
+		rc, err := syncfilter.BuildRunContext(time.Now().UTC(), "Asia/Shanghai", "", 0)
+		if err != nil {
+			return err
+		}
+		cols := findTableCols(conn, j.SourceSchema, j.SourceTable)
+		if _, err := syncfilter.Compile(norm, cols, model.FamilyOfConnection(conn), rc); err != nil {
+			return err
+		}
+		j.FilterRule = norm
+		j.FilterStatus = "active"
+		j.WhereClause = norm.Expr
+		return nil
+	}
+	if j.FilterStatus == "" {
+		j.FilterStatus = "none"
+	}
+	return nil
 }
 
 func validateSyncJob(j model.SyncJob, conn model.Connection) error {
@@ -217,6 +281,10 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
+	if err := normalizeSyncFilter(&j, conn); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "过滤条件非法: "+err.Error())
+		return
+	}
 	if ws.DuckLakeEnabled && j.StorageMode != "local" {
 		writeError(w, http.StatusUnprocessableEntity, "unsupported", "DuckLake 当前仅支持本地 Parquet 存储，请切换为本地 Parquet 或先关闭 DuckLake")
 		return
@@ -322,16 +390,56 @@ func (s *Server) handleUpdateSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
 		return
 	}
+	if j.WhereClauseLegacy == "" {
+		j.WhereClauseLegacy = existing.WhereClauseLegacy
+	}
+	// Preserve legacy pending state until explicitly confirmed/cleared.
+	if existing.FilterStatus == "legacy_pending" && j.FilterRule == nil && j.FilterStatus == "" && strings.TrimSpace(j.WhereClause) == strings.TrimSpace(existing.WhereClause) {
+		j.FilterStatus = "legacy_pending"
+	}
+	if err := normalizeSyncFilter(&j, conn); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "过滤条件非法: "+err.Error())
+		return
+	}
+	if j.FilterStatus == "active" {
+		j.WhereClauseLegacy = ""
+	}
+	// T14/A6: Require explicit filterChangePolicy when filter changes on a job with existing watermark.
+	// Never default silently to keep, reject unimplemented backfill option, and rollback on reset error.
+	oldFilterKey := existing.FilterStatus + ":" + strings.TrimSpace(existing.WhereClause)
+	newFilterKey := j.FilterStatus + ":" + strings.TrimSpace(j.WhereClause)
+	filterChanged := oldFilterKey != newFilterKey
+	policyChoice := strings.ToLower(strings.TrimSpace(j.FilterChangePolicy))
+	if filterChanged && existing.ConfirmedWatermark != "" {
+		switch policyChoice {
+		case "":
+			writeError(w, http.StatusUnprocessableEntity, "filter_policy_required", "过滤条件已变更且存在已确认水位，请明确选择水位策略（keep 或 reset）")
+			return
+		case "keep", "reset":
+			j.FilterChangePolicy = policyChoice
+		case "backfill":
+			writeError(w, http.StatusUnprocessableEntity, "unsupported", "过滤变更自动回补批次尚未接通，请先选择 keep 或 reset，并手动执行隔离补数")
+			return
+		default:
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", "filterChangePolicy 仅支持 keep 或 reset")
+			return
+		}
+	}
 	if ws.DuckLakeEnabled && j.StorageMode != "local" {
 		writeError(w, http.StatusUnprocessableEntity, "unsupported", "DuckLake 当前仅支持本地 Parquet 存储，请切换为本地 Parquet 或先关闭 DuckLake")
 		return
 	}
 	j.Status, j.LastRunAt, j.LastError = existing.Status, existing.LastRunAt, existing.LastError
 	j.ConfirmedWatermark, j.CurrentAssetID = existing.ConfirmedWatermark, existing.CurrentAssetID
-	saved, err := s.store.UpdateSyncJob(r.Context(), j)
+	resetWM := filterChanged && existing.ConfirmedWatermark != "" && j.FilterChangePolicy == "reset"
+	saved, err := s.store.UpdateSyncJobAndOptionallyReset(r.Context(), j, resetWM)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
+	}
+	if filterChanged && existing.ConfirmedWatermark != "" {
+		s.audit(ws.ID, "sync", "warn", principalFrom(r).Actor, "sync_filter_changed", saved.Name, 0,
+			"过滤条件变更（策略="+saved.FilterChangePolicy+"）：旧="+existing.WhereClause+" 新="+saved.WhereClause+" 水位="+existing.ConfirmedWatermark)
 	}
 	writeJSON(w, http.StatusOK, saved)
 }
@@ -355,6 +463,14 @@ func (s *Server) handleRunSyncJob(w http.ResponseWriter, r *http.Request) {
 	var req sync.RunRequest
 	_ = decodeJSON(r, &req)
 	runner := s.syncRunner()
+	if strings.TrimSpace(req.BizDate) != "" || strings.TrimSpace(req.Timezone) != "" {
+		rc, rcErr := syncfilter.BuildRunContext(time.Now().UTC(), req.Timezone, req.BizDate, 0)
+		if rcErr != nil {
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", rcErr.Error())
+			return
+		}
+		runner.RunContext = &rc
+	}
 	if !s.allowDuckLakeTestFault(w, r, req.TestCrashPoint) {
 		return
 	}
@@ -540,4 +656,142 @@ func (s *Server) handleCancelSyncJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"canceled": false, "jobId": jobID, "message": "任务当前不在运行中"})
+}
+
+func (s *Server) handlePreviewSyncFilter(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	var req struct {
+		ConnectionID string                `json:"connectionId"`
+		SourceSchema string                `json:"sourceSchema"`
+		SourceTable  string                `json:"sourceTable"`
+		FilterRule   *model.SyncFilterRule `json:"filterRule"`
+		WhereClause  string                `json:"whereClause"`
+		BizDate      string                `json:"bizDate"`
+		Timezone     string                `json:"timezone"`
+		PreviewMode  string                `json:"previewMode"` // filter_only | effective
+		CursorField  string                `json:"cursorField"`
+		Watermark    string                `json:"watermark"`
+		Limit        int                   `json:"limit"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	conn, err := s.store.GetConnection(r.Context(), ws.ID, req.ConnectionID)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "引用的连接不存在")
+		return
+	}
+	if conn.Purpose != "sync" || !conn.AllowSync || conn.AllowDirectQuery {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "仅支持同步入仓用途的连接预览")
+		return
+	}
+	if !model.IsSupportedKind(conn.Kind) {
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "当前数据源暂不支持过滤预览")
+		return
+	}
+	tmp := model.SyncJob{SourceSchema: req.SourceSchema, SourceTable: req.SourceTable}
+	applySyncSchemaDefault(&tmp, conn)
+	if !validSourceIdent(tmp.SourceSchema) || !validSourceIdent(tmp.SourceTable) {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "源 Schema 或源表名非法")
+		return
+	}
+	rule := req.FilterRule
+	if rule == nil && strings.TrimSpace(req.WhereClause) != "" {
+		rule, err = syncfilter.ParseExpr(req.WhereClause)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+			return
+		}
+	}
+	rc, err := syncfilter.BuildRunContext(time.Now().UTC(), req.Timezone, req.BizDate, -1)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	cols := findTableCols(conn, tmp.SourceSchema, tmp.SourceTable)
+	cursorField := ""
+	watermark := ""
+	if strings.EqualFold(strings.TrimSpace(req.PreviewMode), "effective") {
+		cursorField = strings.TrimSpace(req.CursorField)
+		watermark = strings.TrimSpace(req.Watermark)
+	}
+	res, err := direct.PreviewFilteredTableWithWatermark(r.Context(), conn, s.cfg.DataDir, tmp.SourceSchema, tmp.SourceTable, cols, rule, rc, cursorField, watermark, req.Limit)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "preview_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"columns":     res.Columns,
+		"rows":        res.Rows,
+		"maskedSql":   res.MaskedSQL,
+		"rowCount":    res.RowCount,
+		"limit":       res.Limit,
+		"elapsedMs":   res.ElapsedMs,
+		"runContext":  rc,
+		"previewMode": map[bool]string{true: "effective", false: "filter_only"}[cursorField != "" && watermark != ""],
+	})
+}
+
+func (s *Server) handleConfirmLegacySyncFilter(w http.ResponseWriter, r *http.Request) {
+	ws := workspaceFrom(r)
+	jobID := chi.URLParam(r, "jobId")
+	job, err := s.store.GetSyncJob(r.Context(), ws.ID, jobID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "同步任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	var req struct {
+		Action string `json:"action"` // enable | discard
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 非法: "+err.Error())
+		return
+	}
+	switch req.Action {
+	case "discard":
+		job.FilterRule = nil
+		job.FilterStatus = "none"
+		job.WhereClause = ""
+		job.WhereClauseLegacy = ""
+	case "enable":
+		expr := strings.TrimSpace(job.WhereClauseLegacy)
+		if expr == "" {
+			expr = strings.TrimSpace(job.WhereClause)
+		}
+		if expr == "" {
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", "没有待确认的旧过滤条件")
+			return
+		}
+		conn, err := s.store.GetConnection(r.Context(), ws.ID, job.ConnectionID)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", "同步任务引用的连接不存在")
+			return
+		}
+		rule, err := syncfilter.ParseExpr(expr)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", "旧过滤条件无法解析为受限规则: "+err.Error())
+			return
+		}
+		job.FilterRule = rule
+		if err := normalizeSyncFilter(&job, conn); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "validation_error", "旧过滤条件校验失败: "+err.Error())
+			return
+		}
+		job.WhereClauseLegacy = ""
+	default:
+		writeError(w, http.StatusUnprocessableEntity, "validation_error", "action 必须是 enable 或 discard")
+		return
+	}
+	saved, err := s.store.UpdateSyncJob(r.Context(), job)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	s.audit(ws.ID, "sync", "warn", principalFrom(r).Actor, "confirm_legacy_filter", saved.Name, 0, "旧过滤条件处理: "+req.Action)
+	writeJSON(w, http.StatusOK, saved)
 }

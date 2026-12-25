@@ -1,5 +1,17 @@
 # 工作台待办
 
+## 换机后优先处理 · 2026-12-25 复审
+
+先读 [当前交接](CURRENT_HANDOFF.md) 和 [八项验收与复现](DAGSTER_ACCEPTANCE.md)。本节优先于下方历史勾选。场景 03 保留回归，场景 06 仍未通过。
+
+- [ ] **P0 · 已派发未确认**。在 Dagster 创建 Run 后、Studio 保存链接前重启，原 Run 已成功，同键重发两次仍 422。用 scripts/dagster_review/dispatch.py 复现。补齐 orchestrator.go 的 ReconcileAll 与 LaunchManualRun 对 launching 请求的恢复。按工作空间、请求键及分组找回原 Run，原子恢复链接和响应；确认同键复用、异参 409、零重复写入，不能简单删除占位重新派发。
+- [ ] **P0 · 场景 06**。同一最终构建按专项规程逐项实测。同步和模型的 BeforeCommitHook 只覆盖发布前，补 DuckLake 实际写入中断和 dbt 子进程执行中断。丢响应必须走真实 Dagster Run，禁止直接调用内部执行接口并用 execKey 充当 Run ID。重启后重发同键。分别查真实提交、尝试链、账本、资产版本、水位和数据，禁止写死次数。发布故障留真实 UI 与后续计划点证据。
+- [ ] **P1 · 小时试跑**。FlowPage.executeUnifiedTrial 与 api.trialTask 只发日期，小时任务 422。接入 PeriodPicker；internal/api/tasks.go 的试跑需全组校验并将 logicalPeriod 传到 RunDAGTrial 执行与数据窗口，不能只在响应补字段。用 trial.py 对照，再在页面验证两个小时输入不同且不改变正式版本。
+- [ ] **P1 · 发布对账**。ReconcileAll 不应在 Schedule 状态核对前清除错误。缺失、查询异常、启停失败都要保留 pending，加载版本及所有启停状态一致才显示生效。验证单发、批发、对账和真实首触发。
+- [ ] **P1 · 暂停与追赶**。统一 Schedule、Sensor、计划页的历史暂停窗口和超窗策略。两次暂停分别跨真实计划点，中间正常运行，再重启。核对漏点、取消、补跑和去重，覆盖 23:59、24:00、24:01、跨两天及业务区午夜。
+- [ ] **P1 · 补齐其余签收**。按同一构建重走 01、02、04、05、07、08。特别补双流程共享、多候选、错时暂停跨计划点、删边与并发、真实试跑、同游标与固定旧版 MCP。全部回填后才更新完成状态。
+- [x] 已复核冷启动 11 个独立项目、D1–D8、R01–R04、日周期基础链路及 TestCloseout。场景 03 六个真实调度 Tick、绑定和迟到结果已核对。不要删除现有回归断言。
+
 ## 原型已覆盖
 
 - [x] 分组导航、工作台快速入口、工作空间设置、明暗主题和本地字体。
@@ -52,3 +64,7 @@
 - [ ] 工具模板、工具集变更对比、AI 上下文辅助生成 SQL 和 DAG。
 - [ ] Parquet、JSON 导入及 S3 定期扫描，分区替换、条件分支、通知与告警。
 - [ ] PostgreSQL 控制面、独立执行器、可观测性及外部调度和 BI 适配。
+- [x] 工作流与同步 P0 加固（A1–A7）：草稿/发布快照分离、`/schedule` 独立更新、发布冻结定义、分触发类型与精确分钟 UTC 幂等、持久化 `bizDateOffsetDays`、增量空批次 `noNewVersion` / 全量零行阻断、过滤变更水位策略、含水位预览与轻量版影响分析接口 `GET /impact`（已通过 VM Go 全测 + PostgreSQL/MariaDB 实库样本）。
+- [x] 工作流与同步 P1（B1–B3 + Unified Final 收尾）：迁移 `0013`–`0015`（`0015_p1_final.sql` 新增 `task_instances.is_shadow`、`batch_publish_receipts` 幂等回执与影子索引）；U1–U7（`unified_review_test.go`）连续两轮通过，F1–F7 连续两轮通过（`p1_boundary_test.go` 的 `offset` 按交接要求改为核对 03:15/03:30 共用 03:00 上游且无幻影半点实例，并保留 04:00 lookahead 断言；`TestF2OffsetAndSharedConsumers` 通过），R1–R3、N1–N6、T37–T41 后端测试、`go test ./...`、`go vet ./...`、前端 `pnpm build` 与 SQL 工具测试全部通过；统一任务身份/草稿/发布/批量发布幂等/运行预览/隔离试跑/切流审计与回滚共享上游保护完成；T09 模型下线与字段变更接入 `ImpactDialog`；T36 最终轮真实 PG→`dlt`→DuckLake→错时双 `dbt` 两周期验证（V1=2/300、延迟消费者仍绑 V1、V2=4/1200、两批同步）与 1280×900 生产模式浏览器验收通过（详见 [CURRENT_HANDOFF.md](CURRENT_HANDOFF.md)）。
+- [ ] 段 B 正式上线前迁移 PostgreSQL：Studio 与 Dagster（`dagster-postgres`）分库分账号演练、SQLite 历史迁移/归档核对、生产密钥与数据卷备份恢复检查、多输出 `multi_asset` 实库样本及 SQL Server 实库复测。
+- [ ] 工作流与同步 P2（轻量范围）：多日补数区间并发与显式转正式、指定下游范围重跑、过滤范围扩大后的历史回补、通知与统计扩展；继续暂缓 SLA 基线、调度资源组、字段级血缘与独立治理页。

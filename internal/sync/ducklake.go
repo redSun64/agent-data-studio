@@ -52,7 +52,7 @@ func syncDefinitionHash(job model.SyncJob) string {
 		"jobId": job.ID, "connectionId": job.ConnectionID, "sourceSchema": job.SourceSchema,
 		"sourceTable": job.SourceTable, "targetTable": job.TargetTable, "primaryKey": job.PrimaryKey,
 		"cursorField": job.CursorField, "mode": job.Mode, "storageMode": job.StorageMode,
-		"columnMappings": job.ColumnMappings,
+		"columnMappings": job.ColumnMappings, "filterStatus": job.FilterStatus, "filterRule": job.FilterRule,
 	})
 	return sha256String(string(b))
 }
@@ -250,7 +250,7 @@ func (r *Runner) publishStagedDuckLake(ctx context.Context, ws model.Workspace, 
 			ExpectedPrevWatermark:   freshJob.ConfirmedWatermark, ExpectedPrevBatchID: freshJob.ConfirmedBatchID,
 			ExpectedPrevBatchKey: freshJob.ConfirmedBatchKey, ExpectedParentAssetID: freshJob.CurrentAssetID,
 			WatermarkStart: batch.WatermarkStart, WatermarkEnd: batch.WatermarkEnd,
-			RawRowCount: batch.RowCount, Mode: job.Mode, PrimaryKey: effPK,
+			RawRowCount: batch.RowCount, Mode: job.Mode, PrimaryKey: effPK, LogicalPeriod: r.LogicalPeriod,
 			Description: description, Folder: folder, Entries: []model.DuckLakePublicationEntry{entry},
 			Status: "pending",
 		}
@@ -280,6 +280,9 @@ func (r *Runner) publishStagedDuckLake(ctx context.Context, ws model.Workspace, 
 		}
 	}
 	_ = reused
+	if r.BeforeCommitHook != nil {
+		r.BeforeCommitHook("sync_writing")
+	}
 	confirmed, err := r.DuckLake.PublishSyncPublication(ctx, ws, pub, r.TestCrashPoint)
 	if err != nil {
 		if b, lerr := r.Store.GetSyncBatchByRunKey(ctx, job.ID, runKey); lerr == nil {

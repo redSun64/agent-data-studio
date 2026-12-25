@@ -27,7 +27,7 @@ func dependencyLicenses() []licenseEntry {
 		{Name: "go-duckdb", Module: "github.com/marcboeker/go-duckdb/v2", License: "MIT", Role: "DuckDB Go driver"},
 		{Name: "DuckDB", Module: "duckdb", License: "MIT", Role: "analytics engine"},
 		{Name: "MCP Go SDK", Module: "github.com/modelcontextprotocol/go-sdk", License: "MIT", Role: "MCP server/client"},
-		{Name: "go-workflows", Module: "github.com/cschleiden/go-workflows", License: "MIT", Role: "durable workflow execution"},
+		{Name: "Dagster OSS", Module: "dagster==1.13.35", License: "Apache-2.0", Role: "production DAG orchestration and asset scheduling"},
 		{Name: "robfig/cron", Module: "github.com/robfig/cron/v3", License: "MIT", Role: "cron schedule calculation"},
 		{Name: "yaml.v3", Module: "gopkg.in/yaml.v3", License: "MIT/Apache-2.0", Role: "ads.io/v1 YAML parsing"},
 		{Name: "aws-sdk-go-v2", Module: "github.com/aws/aws-sdk-go-v2", License: "Apache-2.0", Role: "S3 compatible storage"},

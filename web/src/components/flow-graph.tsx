@@ -193,6 +193,8 @@ export function Graph({
   active,
   select,
   change,
+  onConnectEdge,
+  onDisconnectEdge,
   results,
 }: {
   steps: Step[];
@@ -200,18 +202,34 @@ export function Graph({
   active?: string;
   select?: (key: string) => void;
   change?: (s: Step[]) => void;
+  onConnectEdge?: (source: string, target: string) => void;
+  onDisconnectEdge?: (source: string, target: string) => void;
   results?: StepResult[];
 }) {
-  const connectable = Boolean(change);
+  const connectable = Boolean(change || onConnectEdge || onDisconnectEdge);
   const draggingRef = useRef(false);
+  const skipFitRef = useRef(false);
+  const sigRef = useRef("");
+  const rfRef = useRef<{ fitView: (opts?: { padding?: number; maxZoom?: number }) => unknown } | null>(null);
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>(
     buildNodes(steps, slug, active, results, connectable),
   );
 
-  // Sync external updates (auto-layout, add/remove node, selection, results) without interrupting drag
+  // Sync external updates (auto-layout, add/remove node, selection, results) without interrupting drag.
+  // Refit the viewport when layout positions/topology change so 3+ node flows fit inside the
+  // center column at 1280×900 without being clipped behind the right inspector panel.
   useEffect(() => {
     if (draggingRef.current) return;
     setNodes(buildNodes(steps, slug, active, results, connectable));
+    const sig = steps.map((s) => `${s.id}:${s.x}:${s.y}`).join("|");
+    const changed = sig !== sigRef.current;
+    sigRef.current = sig;
+    if (changed && !skipFitRef.current) {
+      requestAnimationFrame(() => {
+        rfRef.current?.fitView({ padding: 0.08, maxZoom: 1.05 });
+      });
+    }
+    skipFitRef.current = false;
   }, [steps, slug, active, results, connectable, setNodes]);
 
   const edges = useMemo(() => {
@@ -264,9 +282,12 @@ export function Graph({
         nodes={nodes}
         edges={edges}
         fitView
-        fitViewOptions={{ padding: 0.28, maxZoom: 1.05 }}
+        fitViewOptions={{ padding: 0.08, maxZoom: 1.05 }}
         minZoom={0.25}
         maxZoom={1.6}
+        onInit={(inst) => {
+          rfRef.current = inst as unknown as { fitView: (opts?: { padding?: number; maxZoom?: number }) => unknown };
+        }}
         snapToGrid
         snapGrid={[12, 12]}
         nodesDraggable={connectable}
@@ -280,6 +301,7 @@ export function Graph({
         }}
         onNodeDragStop={(_, node) => {
           draggingRef.current = false;
+          skipFitRef.current = true;
           change?.(
             steps.map((s) =>
               s.id === node.id ? { ...s, x: Math.round(node.position.x), y: Math.round(node.position.y) } : s,
@@ -288,19 +310,27 @@ export function Graph({
         }}
         onConnect={({ source, target }) => {
           if (!source || !target || source === target) return;
+          if (onConnectEdge) {
+            onConnectEdge(source, target);
+            return;
+          }
           change?.(
             steps.map((s) =>
               s.id === target ? { ...s, parents: [...new Set([...s.parents, source])] } : s,
             ),
           );
         }}
-        onEdgeDoubleClick={(_, e) =>
+        onEdgeDoubleClick={(_, e) => {
+          if (onDisconnectEdge) {
+            onDisconnectEdge(e.source, e.target);
+            return;
+          }
           change?.(
             steps.map((s) =>
               s.id === e.target ? { ...s, parents: s.parents.filter((p) => p !== e.source) } : s,
             ),
-          )
-        }
+          );
+        }}
       >
         <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="var(--border)" />
         <Controls showInteractive={false} />
