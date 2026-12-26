@@ -1,5 +1,5 @@
 """Reconcile scenario 06 evidence summaries. Does not inject faults or authenticate logs."""
-import csv, json, sys
+import argparse, csv, json, sys
 from pathlib import Path
 from datetime import datetime
 
@@ -22,10 +22,136 @@ def stamp(s):
     need(d.tzinfo is not None,"timezone missing")
     return d
 
-def verify(path):
+def read_json(path):
+    value = json.loads(path.read_text(encoding="utf-8"))
+    need(isinstance(value, dict) and value, f"empty or invalid JSON object: {path.name}")
+    return value
+
+
+def check_ui(path, row):
+    case = row["case_id"]
+    expected = "unchanged" if case == "candidate" else "pending"
+    ui = read_json(path)
+    need(ui["case"] == case and ui["state"] == expected and ui["text"].strip()
+         and ui["url"].startswith(("http://", "https://")), case + " / browser state mismatch")
+    text = ui["text"]
+    need(row["active_after"] in text, case + " / active release not visible")
+    if case == "candidate":
+        need(row["target_release"] not in text and "待同步" not in text, "failed candidate visible")
+    else:
+        need("待同步" in text and "尚未完全生效" in text, "pending state not visible")
+        need("目标版本 " + row["target_release"] in text and "已加载 " + row["loaded_at_fault"] in text
+             and "生效版本 " + row["target_release"] not in text, "pending version labeled as active")
+    need(ui["screenshot"] == "ui.png", case + " / missing screenshot reference")
+    image = (path.parent / "ui.png").read_bytes()
+    need(image.startswith(bytes.fromhex("89504e470d0a1a0a")) and b"IEND" in image,
+         case + " / invalid screenshot")
+
+
+def check_model(case, data, execution):
+    table, answer = {
+        "candidate": ("fault_cand_base", 41), "final": ("fault_final_base", 40),
+        "model": ("fault_model_task", 42), "dispatch": ("fault_dispatch_task", 46),
+        "same": ("fault_same_task", 44), "conflict": ("fault_conflict_task", 45),
+    }[case]
+    q = data["query"]
+    need(data["table"] == table and q["inputs"] == [execution["outputAssetId"]]
+         and q["rows"] == [{"answer": answer}], case + " / expected a query of the actual output asset")
+
+
+def check_publish(r, evidence):
+    case = r["case_id"]
+    candidate = case == "candidate"
+    before, target = r["before_release"], r["target_release"]
+    fault, api = evidence["fault_ref"], evidence["api_ref"]
+    state = evidence["state_ref"]["state"]
+    expected = before if candidate else target
+    need(fault["target"] == target and fault["before"] == before and fault["status"] == evidence["state_ref"]
+         and state["activeReleaseId"] == expected and state["loadedReleaseId"] == r["loaded_at_fault"] == before,
+         case + " / wrong release at failure")
+    if candidate:
+        need(fault["http"] == 422 and fault["response"]["error"]["code"] == "candidate_load_failed"
+             and r["ui_at_fault"] == "failed", "candidate failure missing")
+    else:
+        need(fault["http"] in (200, 201) and fault["response"]["releaseId"] == target
+             and fault["response"]["dagsterSyncStatus"] == "sync_pending" and state["lastSyncError"]
+             and r["ui_at_fault"] == "pending", "final pending failure missing")
+    after = api["status"]["state"]
+    need(after["activeReleaseId"] == after["loadedReleaseId"] == expected and not after.get("lastSyncError")
+         and any(x["releaseId"] == target and x["status"] == ("failed" if candidate else "active")
+                 for x in api["releases"]), case + " / recovery not proven")
+    run = evidence["dagster_ref"]["old_active_run" if candidate else "scheduled_run"]
+    need(run["triggerKind"] == "schedule" and run["status"] == "success" and run["releaseId"] == expected
+         and any(x["dagsterRunId"] == run["dagsterRunId"] and x["outputVersionId"] == run["outputVersionId"]
+                 and x["status"] == "success" for x in evidence["ledger_ref"]["executions"]),
+         case + " / missing real scheduled execution")
+    check_model(case, evidence["data_ref"], run)
+
+
+def check_execution(r, evidence, ids):
+    case = r["case_id"]
+    ledger, data = evidence["ledger_ref"], evidence["data_ref"]
+    attempts, versions = ledger["attempts"], ledger["versions"]
+    successes = [x for x in ledger["executions"] if x["status"] == "success"]
+    need(len(successes) == int(r["ledger_successes"]) == 1 and
+         len(versions) == int(r["commits"]) == 1, case + " / expected one ledger success and version")
+    run = successes[0]
+    need(run["execKey"] == r["exec_key"] and run["taskId"] == r["task_id"]
+         and run["logicalPeriod"] == r["period"] and run["releaseId"] == r["before_release"]
+         and run["outputVersionId"] == versions[0]["id"] == r["output_version"]
+         and run["outputAssetId"] == versions[0]["assetId"]
+         and run["dagsterRunId"] == (ids[0] if case == "drop" else r["success_run"]),
+         case + " / ledger and asset identity mismatch")
+    need(len(attempts) == int(r["attempts"]) == len(ids)
+         and {x["dagsterRunId"] for x in attempts} == set(ids)
+         and all(x["execKey"] == r["exec_key"] and x["taskId"] == r["task_id"] for x in attempts)
+         and any(x["dagsterRunId"] == r["success_run"] and x["status"] == "success"
+                 and x["outputVersionId"] == r["output_version"] for x in attempts),
+         case + " / raw attempts mismatch")
+    dag = evidence["dagster_ref"]
+    api = evidence["api_ref"]
+    if case in ("sync", "model", "drop"):
+        need(len(ids) == 2 and dag["run_ids"] == ids and dag["failed"]["dagsterRunId"] == ids[0]
+             and dag["failed"]["status"] == "failed" and api["submit"]["dagsterRunId"] == ids[0]
+             and api["retry"] == r["success_run"] == ids[1], case + " / failed run or retry missing")
+        result = dag["success"]
+    else:
+        result = dag["run"]
+        if case == "dispatch":
+            need(len(api["replies"]) == 2 and all(code in (200, 201) and reply["dagsterRunId"] == ids[0]
+                                                    for code, reply in api["replies"]), "dispatch replay mismatch")
+    need(result["dagsterRunId"] == run["dagsterRunId"] and result["outputVersionId"] == r["output_version"]
+         and result["status"] == "success", case + " / wrong result")
+    if case in ("sync", "drop"):
+        q = data["query"]
+        need((q["c"], q["d"], q["s"]) == (2, 2, 300) and int(r["actual_rows"]) == 2
+             and (data["before"].get("confirmedWatermark") or "EMPTY") == r["watermark_before"] == "EMPTY"
+             and data["after"]["confirmedWatermark"] == r["watermark_after"] == "2026-01-01 11:00:00+08",
+             case + " / output rows or watermark mismatch")
+    else:
+        need(int(r["actual_rows"]) == 1, case + " / expected one model row")
+        check_model(case, data, run)
+
+
+def check_engine(runs, key, release, success, ids):
+    observed = {}
+    for run in runs:
+        tags = {t["key"]: t["value"] for t in run["tags"]}
+        if tags.get("ads/exec_key") != key:
+            continue
+        need(tags["ads/release_id"] == release, key + " / wrong Dagster release")
+        need(run["runId"] not in observed, key + " / duplicate Run record")
+        observed[run["runId"]] = run["status"]
+    expected = {rid: "SUCCESS" if rid == success else "FAILURE" for rid in ids}
+    need(observed == expected, key + " / actual Dagster Runs mismatch: " + str(observed))
+
+
+def verify(path, backend_only=False):
     with path.open(encoding="utf-8-sig",newline="") as f:
         rows=list(csv.DictReader(f))
     need(len(rows)==len(PHASES) and {r["case_id"] for r in rows}==set(PHASES),"need all eight distinct fault cases")
+    engine = read_json(path.parent / "engine.json")["data"]["runsOrError"]["results"]
+    need(len(engine) < 100, "Dagster evidence may be truncated")
     for r in rows:
         k=r["case_id"]
         def check(ok, why):
@@ -34,10 +160,8 @@ def verify(path):
         check(stamp(r["observed_at"])<=stamp(r["fault_at"])<stamp(r["verified_at"]),"timeline")
         refs=["fault_ref","dagster_ref","ledger_ref","data_ref","api_ref"]
         if k in ("candidate","final"):
-            refs+=["ui_ref"]
-        for key in refs:
-            p=path.parent/r[key]
-            check(r[key] and p.is_file() and p.stat().st_size>0,"missing "+key)
+            refs.append("state_ref")
+        evidence = {key: read_json(path.parent / r[key]) for key in refs}
         check(r["before_release"] and r["loaded_after"]==r["active_after"] and r["active_after"],"not reconciled")
         check(r["watermark_before"] and r["watermark_after"] and r["expected_watermark"]==r["watermark_after"],"watermark mismatch")
         if k in ("candidate","final"):
@@ -45,6 +169,15 @@ def verify(path):
             expected=r["before_release"] if k=="candidate" else r["target_release"]
             check(r["active_after"]==expected and r["ui_at_fault"] in ("failed","pending") and r["loaded_at_fault"]!=r["target_release"],"false activation")
             check(int(r["commits"])==0 and r["watermark_before"]==r["watermark_after"],"unexpected production write")
+            check_publish(r, evidence)
+            auto = evidence["dagster_ref"]["old_active_run" if k == "candidate" else "scheduled_run"]
+            check_engine(engine, auto["execKey"], expected, auto["dagsterRunId"], [auto["dagsterRunId"]])
+            window = evidence["ledger_ref"]["fault_window"]
+            check(window["task_id"] == r["task_id"] and window["executions"] == []
+                  and stamp(r["fault_at"]) <= stamp(window["at"]) <= stamp(r["verified_at"]),
+                  "unexpected execution in publication fault window")
+            if not backend_only:
+                check_ui(path.parent / r["ui_ref"], r)
             continue
         check(r["active_after"]==r["before_release"],"unexpected release change")
         ids=[x.strip() for x in r["run_ids"].split("|") if x.strip()]
@@ -63,28 +196,10 @@ def verify(path):
             check(r["reply_a"]==r["success_run"] and r["reply_b"]=="409","different content not rejected")
         if k=="drop":
             check(r["reused"]=="true","lost response must reuse committed result")
-        # Stronger evidence checks: the CSV is a ledger, not proof by itself.
-        # Read the raw JSON attachments and require the real fault/Run facts.
-        def jload(key):
-            p=path.parent/r[key]
-            try:
-                return json.loads(p.read_text(encoding="utf-8"))
-            except Exception as e:
-                check(False,key+" is not valid JSON: "+str(e))
-                return {}
-        fault=jload("fault_ref")
-        if k=="candidate":
-            check(fault.get("target")==r["target_release"],"candidate target evidence mismatch")
-            ui=jload("ui_ref")
-            check((ui.get("state") or {}).get("activeReleaseId")==r["before_release"],
-                  "candidate UI/state still shows a different active release")
-        elif k=="final":
-            ui=jload("ui_ref")
-            check((ui.get("state") or {}).get("activeReleaseId")==r["target_release"] and
-                  (ui.get("state") or {}).get("loadedReleaseId")!=r["target_release"],
-                  "final UI evidence does not show pending target")
-            check((ui.get("state") or {}).get("lastSyncError"),"final UI evidence lacks pending error")
-        elif k=="sync":
+        check_execution(r, evidence, ids)
+        check_engine(engine, r["exec_key"], r["active_after"], r["success_run"], ids)
+        fault = evidence["fault_ref"]
+        if k=="sync":
             marker=fault.get("marker") or {}
             check(marker.get("stage")=="sync_writing" and marker.get("pid"),
                   "sync evidence did not hit sync_writing")
@@ -115,15 +230,15 @@ def verify(path):
         elif k=="conflict":
             check(fault.get("http")==409 and r["reply_b"]=="409",
                   "conflict evidence does not show the real 409 rejection")
-        if k not in ("candidate","final"):
-            dagster_text=(path.parent/r["dagster_ref"]).read_text(encoding="utf-8")
-            ledger_text=(path.parent/r["ledger_ref"]).read_text(encoding="utf-8")
-            check(r["success_run"] in dagster_text,"dagster evidence does not name success_run")
-            check(r["exec_key"] in ledger_text,"ledger evidence does not name exec_key")
-            check(r["success_run"] in ledger_text,"ledger evidence does not name success_run")
+
 if __name__=="__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--backend-only", action="store_true", help="exclude browser evidence; partial result only")
+    args = parser.parse_args()
     try:
-        verify(Path(sys.argv[1]))
-    except (ValueError,IndexError,KeyError,TypeError,OSError) as e:
+        verify(args.path, args.backend_only)
+    except (ValueError, IndexError, KeyError, TypeError, OSError, AttributeError) as e:
         sys.exit("FAIL 06: "+str(e))
-    print("PASS 06 summary only; compare raw Dagster, ledger, UI, watermark and data evidence")
+    print("PARTIAL 06 backend only; browser NOT checked" if args.backend_only else
+          "PASS 06 evidence consistency; review screenshots and raw logs separately")

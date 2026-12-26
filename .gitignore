@@ -22,4 +22,4 @@ coverage/
 *.key
 .browser-tmp/
 data/
-
+__pycache__/

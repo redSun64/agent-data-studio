@@ -1,0 +1,72 @@
+# Isolated override for Strict Scenario 03 (controlled Dagster clock + real PG source DB).
+# Studio and DuckLake ALWAYS run with unaltered real UTC wall clock.
+# NEVER used in production docker-compose.yml!
+services:
+  studio:
+    environment:
+      ADS_ENABLE_TEST_FAULTS: "1"
+  dagster-code:
+    command:
+      - python3
+      - /opt/ads-clock/run_with_clock.py
+      - code
+      - code-server
+      - start
+      - -h
+      - 0.0.0.0
+      - -p
+      - "4000"
+      - -f
+      - /app/definitions.py
+      - --location-name
+      - ads_orchestrator
+    environment:
+      ADS_CLOCK_FILE: "/clock/now.txt"
+    volumes:
+      - ./clock:/clock:ro
+      - ./run_with_clock.py:/opt/ads-clock/run_with_clock.py:ro
+  dagster-webserver:
+    command:
+      - python3
+      - /opt/ads-clock/run_with_clock.py
+      - webserver
+      - -h
+      - 0.0.0.0
+      - -p
+      - "3000"
+      - -w
+      - /app/workspace.yaml
+    ports:
+      - "127.0.0.1::3000"
+    environment:
+      ADS_CLOCK_FILE: "/clock/now.txt"
+    volumes:
+      - ./clock:/clock:ro
+      - ./run_with_clock.py:/opt/ads-clock/run_with_clock.py:ro
+  dagster-daemon:
+    command:
+      - python3
+      - /opt/ads-clock/run_with_clock.py
+      - daemon
+      - run
+      - -w
+      - /app/workspace.yaml
+    environment:
+      ADS_CLOCK_FILE: "/clock/now.txt"
+    volumes:
+      - ./clock:/clock:ro
+      - ./run_with_clock.py:/opt/ads-clock/run_with_clock.py:ro
+  e2e-pg:
+    image: postgres:18-alpine
+    restart: "no"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${TEST_DB_PASS}"
+      POSTGRES_DB: orders_src
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d orders_src"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks:
+      - ads_net

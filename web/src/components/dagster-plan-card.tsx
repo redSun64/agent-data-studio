@@ -203,7 +203,10 @@ export function DagsterPlanCard({ wsId, bizDate }: { wsId: string; bizDate?: str
           </Badge>
           {status.state?.activeReleaseId && (
             <span className="font-mono text-[11px] text-muted-foreground">
-              生效版本 {status.state.activeReleaseId}
+              {syncPending ? "目标版本" : "生效版本"} {status.state.activeReleaseId}
+              {syncPending && status.state.loadedReleaseId && (
+                <> · 已加载 {status.state.loadedReleaseId}</>
+              )}
             </span>
           )}
           {syncPending && (

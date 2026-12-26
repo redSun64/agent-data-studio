@@ -6,7 +6,8 @@ WORKDIR /src/web
 RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
-COPY web/ ./
+COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/src ./src
 RUN pnpm build
 
 # ---- Go build (CGO for DuckDB, fixed Go 1.25) ----
@@ -16,12 +17,16 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
+# Resolve only the target platform's dependencies during go build.
+COPY cmd ./cmd
+COPY internal ./internal
+COPY web/*.go ./web/
 COPY --from=web /src/web/dist ./web/dist
 ARG ADS_VERSION=0.1.0
 ARG ADS_BUILD_COMMIT=dev
-RUN CGO_ENABLED=1 go build -trimpath -tags embedweb \
+RUN --mount=type=cache,id=ads-go-build,target=/root/.cache/go-build \
+    --mount=type=cache,id=ads-go-mod,target=/go/pkg/mod \
+    CGO_ENABLED=1 go build -mod=readonly -trimpath -tags embedweb \
     -ldflags "-s -w -X main.buildVersion=${ADS_VERSION} -X main.buildCommit=${ADS_BUILD_COMMIT}" \
     -o /out/ads ./cmd/ads
 

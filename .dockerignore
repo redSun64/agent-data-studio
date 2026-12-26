@@ -19,3 +19,11 @@
 .env.*
 !.env.example
 /coverage
+.browser-tmp
+**/__pycache__
+**/*.pyc
+**/*.tsbuildinfo
+**/.pnpm-store
+**/*.pem
+**/*.key
+**/*.sqlite*

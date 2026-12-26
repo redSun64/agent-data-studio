@@ -239,6 +239,55 @@ def wait_due_task(t, due, label, seconds=260):
 today = ""
 
 
+def capture_ui(case, status):
+    save_json(f"{case}/state.json", status)
+    if os.environ.get("ADS_UI_CAPTURE"):
+        subprocess.run([os.environ["ADS_UI_CAPTURE"], base.split("/api/")[0], case,
+                        str((out / case / "ui.json").resolve())], check=True, timeout=50)
+    else:
+        print("BACKEND ONLY: no ADS_UI_CAPTURE, browser evidence missing for", case, flush=True)
+
+
+def collect_result(case, success, executions, attempts=None):
+    """Fresh test assets must have exactly one published version, even after retry."""
+    asset = success["outputAssetId"]
+    versions = api(f"assets/{asset}/versions")["versions"] or []
+    if attempts is None:
+        attempts = api("dagster/attempts?execKey=" + quote(success["execKey"], safe=""))["attempts"] or []
+    successes = [x for x in executions if x["status"] == "success"]
+    save_json(f"{case}/ledger.json", dict(executions=executions, attempts=attempts, versions=versions))
+    check(case + "_one_version",
+          len(successes) == 1 and len(versions) == 1 and versions[0]["id"] == success["outputVersionId"],
+          dict(attempts=len(attempts), successes=len(successes), versions=len(versions)))
+    return dict(attempts=str(len(attempts)), ledger_successes=str(len(successes)), commits=str(len(versions)))
+
+
+def model_result(case, table, expected):
+    query = api("query", {"sql": f"select answer from {table}"})
+    rows = query["rows"]
+    answers = [int(r["answer"] if isinstance(r, dict) else r[0]) for r in rows]
+    check(case + "_actual_output", answers == [expected], answers)
+    save_json(f"{case}/data.json", dict(table=table, query=query))
+    return dict(actual_rows=str(len(rows)), duplicate_rows=str(len(rows) - len(set(answers))))
+
+
+# Query the isolated Dagster webserver directly, independently of Studio's
+# executions/attempts API. No extra host port or credentials are required.
+ENGINE_QUERY = """
+import json,urllib.request
+query = "{ runsOrError(limit:100){ ... on Runs { results {runId status tags{key value}}}}}"
+req = urllib.request.Request("http://127.0.0.1:3000/graphql", data=json.dumps({"query":query}).encode(),headers={"Content-Type":"application/json"})
+print(json.dumps(json.load(urllib.request.urlopen(req,timeout=10))))
+"""
+
+
+def collect_engine_runs():
+    raw = json.loads(compose("exec", "-T", "dagster-webserver", "python", "-c", ENGINE_QUERY))
+    save_json("engine.json", raw)
+    runs = raw["data"]["runsOrError"]["results"]
+    return runs and all(run["status"] in ("SUCCESS", "FAILURE", "CANCELED") for run in runs)
+
+
 def run():
     global base, today
     wait(ready)
@@ -282,27 +331,28 @@ def run():
           dict(http=c, active=st["state"]["activeReleaseId"], target=cand_target))
     save_json("candidate/publish.json", dict(before=release0, response=cr, http=c,
                                              target=cand_target, status=st, at=fault_at))
-    save_json("candidate/ui.json", st)
+    fault_window = dict(task_id=cand_new["id"], at=now_iso(), executions=records(cand_new))
+    check("candidate_no_target_execution", not fault_window["executions"], fault_window)
+    capture_ui("candidate", st)
     auto1 = wait_due_task(cand_base, due1, "candidate-old-active")
     verified = now_iso()
     save_json("candidate/dagster.json", dict(initial_release=release0, failed_candidate=cand_target,
                                              old_active_run=auto1, at=verified))
-    save_json("candidate/ledger.json", dict(executions=records(cand_base)))
-    save_json("candidate/data.json", dict(query=api("query", {"sql": "select 41 as answer"}),
-                                          assets=api("assets")["assets"]))
+    save_json("candidate/ledger.json", dict(fault_window=fault_window, executions=records(cand_base)))
+    model_result("candidate", "fault_cand_base", 41)
     save_json("candidate/api.json", dict(status=api("dagster/status"), releases=release_list()))
     candidate_row = dict(
         case_id="candidate", phase="candidate_load_failed", observed_at=t0, fault_at=fault_at,
         verified_at=verified, before_release=release0, target_release=cand_target,
         loaded_at_fault=release0, ui_at_fault="failed", active_after=release0, loaded_after=release0,
         task_id=cand_new["id"], period="NA", exec_key="NA", run_ids="NA", success_run="NA",
-        attempts="NA", ledger_successes="0", commits="0", output_version="NA", outcome="failed",
+        attempts="NA", ledger_successes=str(len(fault_window["executions"])), commits=str(len(fault_window["executions"])), output_version="NA", outcome="failed",
         expected_rows="NA", actual_rows="NA", duplicate_rows="NA",
         watermark_before="NA", expected_watermark="NA", watermark_after="NA",
         reply_a="NA", reply_b="NA", reused="false",
         fault_ref="candidate/publish.json", dagster_ref="candidate/dagster.json",
         ledger_ref="candidate/ledger.json", data_ref="candidate/data.json",
-        api_ref="candidate/api.json", ui_ref="candidate/ui.json",
+        api_ref="candidate/api.json", state_ref="candidate/state.json", ui_ref="candidate/ui.json",
     )
 
     # ---------------- final reload failure ----------------
@@ -320,7 +370,9 @@ def run():
           dict(http=c, resp=fr, state=st["state"]))
     save_json("final/publish.json", dict(before=release0, response=fr, http=c, target=final_target,
                                          status=st, at=fault_at))
-    save_json("final/ui.json", st)
+    fault_window = dict(task_id=final_extra["id"], at=now_iso(), executions=records(final_extra))
+    check("final_no_target_execution", not fault_window["executions"], fault_window)
+    capture_ui("final", st)
     api("dagster/reconcile", {})
     reconciled = api("dagster/status")
     check("final_reconciled_target",
@@ -332,23 +384,23 @@ def run():
     verified = now_iso()
     save_json("final/dagster.json", dict(target_release=final_target, reconciled=reconciled,
                                          scheduled_run=auto2, at=verified))
-    save_json("final/ledger.json", dict(executions=records(final_base)))
-    save_json("final/data.json", dict(query=api("query", {"sql": "select 40 as answer"}),
-                                      assets=api("assets")["assets"]))
+    save_json("final/ledger.json", dict(fault_window=fault_window, executions=records(final_base)))
+    actual = model_result("final", "fault_final_base", 40)
     save_json("final/api.json", dict(status=api("dagster/status"), releases=release_list()))
     final_row = dict(
         case_id="final", phase="sync_pending", observed_at=t0, fault_at=fault_at,
         verified_at=verified, before_release=release0, target_release=final_target,
         loaded_at_fault=release0, ui_at_fault="pending", active_after=final_target,
         loaded_after=final_target, task_id=final_extra["id"], period="NA", exec_key="NA",
-        run_ids=auto2["dagsterRunId"], success_run=auto2["dagsterRunId"], attempts="1",
-        ledger_successes="1", commits="0", output_version=auto2.get("outputVersionId", "NA"),
-        outcome="success", expected_rows="1", actual_rows="1", duplicate_rows="0",
+        run_ids=auto2["dagsterRunId"], success_run=auto2["dagsterRunId"], attempts=str(auto2["attempt"]),
+        ledger_successes=str(sum(x["status"] == "success" for x in records(final_base))),
+        commits=str(len(fault_window["executions"])), output_version=auto2["outputVersionId"],
+        outcome="success", expected_rows="1", **actual,
         watermark_before="NA", expected_watermark="NA", watermark_after="NA",
         reply_a="NA", reply_b="NA", reused="false",
         fault_ref="final/publish.json", dagster_ref="final/dagster.json",
         ledger_ref="final/ledger.json", data_ref="final/data.json",
-        api_ref="final/api.json", ui_ref="final/ui.json",
+        api_ref="final/api.json", state_ref="final/state.json", ui_ref="final/ui.json",
     )
 
     # Publish all execution-fault tasks in one release after the real final tick.
@@ -382,7 +434,6 @@ def run():
 
     # ---------------- sync writing interruption ----------------
     before = api("sync-jobs/" + job["id"])
-    before_assets = api("assets")["assets"]
     t0 = now_iso()
     c, sr = submit(sync_task, "fault-sync-1", "hold_sync_writing", period)
     sync_run = sr["dagsterRunId"]
@@ -431,7 +482,7 @@ def run():
           dict(rows=actual_rows, distinct=distinct_rows, amount=amount, beforeWM=before.get("confirmedWatermark"),
                afterWM=after.get("confirmedWatermark"), executions=all_execs, attempts=attempts))
     save_json("sync/dagster.json", dict(run_ids=[sync_run, retry], failed=failed, success=sync_success))
-    save_json("sync/ledger.json", dict(executions=all_execs, attempts=attempts))
+    counts = collect_result("sync", sync_success, all_execs, attempts)
     save_json("sync/data.json", dict(query=data, before=before, after=after, batches=batches))
     save_json("sync/api.json", dict(submit=sr, retry=retry))
     rows.append(dict(
@@ -440,11 +491,10 @@ def run():
         loaded_at_fault=exec_release, ui_at_fault="", active_after=exec_release,
         loaded_after=exec_release, task_id=sync_task["id"], period=period,
         exec_key=sync_success["execKey"], run_ids=f"{sync_run}|{retry}",
-        success_run=retry, attempts=str(max(2, len(attempts))), ledger_successes=str(success_count),
-        commits=str(success_count), output_version=sync_success.get("outputVersionId", ""),
+        success_run=retry, **counts, output_version=sync_success.get("outputVersionId", ""),
         outcome="success", expected_rows="2", actual_rows=str(actual_rows), duplicate_rows=str(actual_rows - distinct_rows),
         watermark_before=before.get("confirmedWatermark") or "EMPTY",
-        expected_watermark=after.get("confirmedWatermark") or "EMPTY",
+        expected_watermark="2026-01-01 11:00:00+08",
         watermark_after=after.get("confirmedWatermark") or "EMPTY",
         reply_a="NA", reply_b="NA", reused="false",
         fault_ref="sync/fault.json", dagster_ref="sync/dagster.json",
@@ -482,8 +532,8 @@ def run():
           answer == 42 and success_count == 1 and len(attempts) >= 2 and model_success.get("outputVersionId"),
           dict(answer=answer, success_count=success_count, attempts=attempts))
     save_json("model/dagster.json", dict(run_ids=[model_run, retry], failed=failed, success=model_success))
-    save_json("model/ledger.json", dict(executions=all_execs, attempts=attempts))
-    save_json("model/data.json", dict(answer=answer, assets=api("assets")["assets"]))
+    counts = collect_result("model", model_success, all_execs, attempts)
+    measured = model_result("model", "fault_model_task", 42)
     save_json("model/api.json", dict(submit=mr, retry=retry))
     rows.append(dict(
         case_id="model", phase="dbt_executing", observed_at=observed, fault_at=fault_at,
@@ -491,9 +541,8 @@ def run():
         loaded_at_fault=exec_release, ui_at_fault="", active_after=exec_release,
         loaded_after=exec_release, task_id=model_task["id"], period=period,
         exec_key=model_success["execKey"], run_ids=f"{model_run}|{retry}",
-        success_run=retry, attempts=str(max(2, len(attempts))), ledger_successes=str(success_count),
-        commits=str(success_count), output_version=model_success.get("outputVersionId", ""),
-        outcome="success", expected_rows="1", actual_rows="1", duplicate_rows="0",
+        success_run=retry, **counts, output_version=model_success.get("outputVersionId", ""),
+        outcome="success", expected_rows="1", **measured,
         watermark_before="NA", expected_watermark="NA", watermark_after="NA",
         reply_a="NA", reply_b="NA", reused="false",
         fault_ref="model/fault.json", dagster_ref="model/dagster.json",
@@ -536,8 +585,8 @@ def run():
           len(records(dispatch_task)) == len(before_replay),
           dict(replies=[(c, o.get("dagsterRunId")) for c, o in replies], before=before_replay, after=records(dispatch_task)))
     save_json("dispatch/dagster.json", dict(run=dispatch_success, replies=replies))
-    save_json("dispatch/ledger.json", dict(executions=records(dispatch_task)))
-    save_json("dispatch/data.json", dict(query=api("query", {"sql": "select 46 as answer"})))
+    counts = collect_result("dispatch", dispatch_success, records(dispatch_task))
+    measured = model_result("dispatch", "fault_dispatch_task", 46)
     save_json("dispatch/api.json", dict(first=first_holder, replies=replies, reconcile=api("dagster/status")))
     rows.append(dict(
         case_id="dispatch", phase="launched_unacknowledged", observed_at=observed, fault_at=fault_at,
@@ -545,9 +594,9 @@ def run():
         loaded_at_fault=exec_release, ui_at_fault="", active_after=exec_release,
         loaded_after=exec_release, task_id=dispatch_task["id"], period=period,
         exec_key=dispatch_success["execKey"], run_ids=dispatch_run,
-        success_run=dispatch_run, attempts="1", ledger_successes="1", commits="1",
+        success_run=dispatch_run, **counts,
         output_version=dispatch_success.get("outputVersionId", ""), outcome="success",
-        expected_rows="1", actual_rows="1", duplicate_rows="0",
+        expected_rows="1", **measured,
         watermark_before="NA", expected_watermark="NA", watermark_after="NA",
         reply_a=dispatch_run, reply_b=dispatch_run, reused="true",
         fault_ref="dispatch/fault.json", dagster_ref="dispatch/dagster.json",
@@ -594,7 +643,7 @@ def run():
     save_json("drop/fault.json", dict(failed=drop_failed, replay=replay, replay_code=replay_code,
                                       retry_run=drop_retry, at=observed))
     save_json("drop/dagster.json", dict(run_ids=[drop_run, drop_retry], failed=drop_failed, success=drop_success))
-    save_json("drop/ledger.json", dict(executions=all_execs, attempts=attempts))
+    counts = collect_result("drop", drop_success, all_execs, attempts)
     save_json("drop/data.json", dict(query=data, before=drop_before, after=drop_after,
                                      assets=api("assets")["assets"]))
     save_json("drop/api.json", dict(submit=dr, replay=replay, retry=drop_retry))
@@ -604,12 +653,11 @@ def run():
         loaded_at_fault=exec_release, ui_at_fault="", active_after=exec_release,
         loaded_after=exec_release, task_id=drop_task["id"], period=period,
         exec_key=drop_success["execKey"], run_ids=f"{drop_run}|{drop_retry}",
-        success_run=drop_retry, attempts=str(max(2, len(attempts))), ledger_successes=str(success_count),
-        commits=str(success_count), output_version=drop_success.get("outputVersionId", ""),
+        success_run=drop_retry, **counts, output_version=drop_success.get("outputVersionId", ""),
         outcome="success", expected_rows="2", actual_rows=str(drop_rows),
         duplicate_rows=str(drop_rows - drop_distinct),
         watermark_before=drop_before.get("confirmedWatermark") or "EMPTY",
-        expected_watermark=drop_after.get("confirmedWatermark") or "EMPTY",
+        expected_watermark="2026-01-01 11:00:00+08",
         watermark_after=drop_after.get("confirmedWatermark") or "EMPTY",
         reply_a=drop_run, reply_b=drop_retry, reused="true",
         fault_ref="drop/fault.json", dagster_ref="drop/dagster.json",
@@ -638,8 +686,8 @@ def run():
           dict(replies=replies, executions=all_execs))
     save_json("same/fault.json", dict(replies=replies, at=observed if 'observed' in globals() else verified))
     save_json("same/dagster.json", dict(run=same_success))
-    save_json("same/ledger.json", dict(executions=all_execs))
-    save_json("same/data.json", dict(query=api("query", {"sql": "select 44 as answer"})))
+    counts = collect_result("same", same_success, all_execs)
+    measured = model_result("same", "fault_same_task", 44)
     save_json("same/api.json", dict(replies=replies))
     rows.append(dict(
         case_id="same", phase="concurrent_same_key", observed_at=t0, fault_at=t0,
@@ -647,9 +695,9 @@ def run():
         loaded_at_fault=exec_release, ui_at_fault="", active_after=exec_release,
         loaded_after=exec_release, task_id=same_task["id"], period=period,
         exec_key=same_success["execKey"], run_ids=same_run, success_run=same_run,
-        attempts="1", ledger_successes="1", commits="1",
+        **counts,
         output_version=same_success.get("outputVersionId", ""), outcome="success",
-        expected_rows="1", actual_rows="1", duplicate_rows="0",
+        expected_rows="1", **measured,
         watermark_before="NA", expected_watermark="NA", watermark_after="NA",
         reply_a=same_run, reply_b=same_run, reused="true",
         fault_ref="same/fault.json", dagster_ref="same/dagster.json",
@@ -672,8 +720,8 @@ def run():
           dict(http=c, response=cr, executions=all_execs))
     save_json("conflict/fault.json", dict(first=first, second=cr, http=c))
     save_json("conflict/dagster.json", dict(run=conflict_success))
-    save_json("conflict/ledger.json", dict(executions=all_execs))
-    save_json("conflict/data.json", dict(query=api("query", {"sql": "select 45 as answer"})))
+    counts = collect_result("conflict", conflict_success, all_execs)
+    measured = model_result("conflict", "fault_conflict_task", 45)
     save_json("conflict/api.json", dict(first=first, second=cr, http=c))
     rows.append(dict(
         case_id="conflict", phase="same_key_changed_payload", observed_at=t0, fault_at=fault_at,
@@ -681,9 +729,9 @@ def run():
         loaded_at_fault=exec_release, ui_at_fault="", active_after=exec_release,
         loaded_after=exec_release, task_id=conflict_task["id"], period=period,
         exec_key=conflict_success["execKey"], run_ids=conflict_run, success_run=conflict_run,
-        attempts="1", ledger_successes="1", commits="1",
+        **counts,
         output_version=conflict_success.get("outputVersionId", ""), outcome="success",
-        expected_rows="1", actual_rows="1", duplicate_rows="0",
+        expected_rows="1", **measured,
         watermark_before="NA", expected_watermark="NA", watermark_after="NA",
         reply_a=conflict_run, reply_b="409", reused="false",
         fault_ref="conflict/fault.json", dagster_ref="conflict/dagster.json",
@@ -691,13 +739,14 @@ def run():
         api_ref="conflict/api.json", ui_ref="",
     ))
 
+    wait(collect_engine_runs, seconds=60)
     columns = ["case_id", "phase", "observed_at", "fault_at", "verified_at", "before_release",
                "target_release", "loaded_at_fault", "ui_at_fault", "active_after", "loaded_after",
                "task_id", "period", "exec_key", "run_ids", "success_run", "attempts",
                "ledger_successes", "commits", "output_version", "outcome", "expected_rows",
                "actual_rows", "duplicate_rows", "watermark_before", "expected_watermark",
                "watermark_after", "reply_a", "reply_b", "reused", "fault_ref", "dagster_ref",
-               "ledger_ref", "data_ref", "api_ref", "ui_ref"]
+               "ledger_ref", "data_ref", "api_ref", "state_ref", "ui_ref"]
     with (out / "faults.csv").open("w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
         w.writeheader()

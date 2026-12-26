@@ -99,7 +99,7 @@ type Orchestrator struct {
 
 	mu              sync.Mutex
 	wsWriteMu       map[string]*sync.Mutex
-	manualReqMu     map[string]*sync.Mutex
+	manualReqMu     map[string]*manualLock
 	ctx             context.Context
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
@@ -150,19 +150,34 @@ type manualRequestPlan struct {
 	Groups    []manualGroupPlan `json:"groups"`
 }
 
-func (o *Orchestrator) manualRequestLock(wsID, reqID string) *sync.Mutex {
+type manualLock struct {
+	mu   sync.Mutex
+	refs int // owner and waiters, guarded by Orchestrator.mu
+}
+
+func (o *Orchestrator) lockManualRequest(wsID, reqID string) func() {
 	key := wsID + "\x00" + reqID
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.manualReqMu == nil {
-		o.manualReqMu = map[string]*sync.Mutex{}
+		o.manualReqMu = map[string]*manualLock{}
 	}
-	m, ok := o.manualReqMu[key]
-	if !ok {
-		m = &sync.Mutex{}
+	m := o.manualReqMu[key]
+	if m == nil {
+		m = &manualLock{}
 		o.manualReqMu[key] = m
 	}
-	return m
+	m.refs++
+	o.mu.Unlock()
+	m.mu.Lock()
+	return func() {
+		m.mu.Unlock()
+		o.mu.Lock()
+		m.refs--
+		if m.refs == 0 {
+			delete(o.manualReqMu, key)
+		}
+		o.mu.Unlock()
+	}
 }
 
 func (o *Orchestrator) ArmTestHook(spec TestHookSpec) string {
@@ -2335,9 +2350,8 @@ func (o *Orchestrator) LaunchManualRun(ctx context.Context, wsID string, taskIDs
 	// Serialize every request with the same workspace/key. A losing concurrent
 	// caller waits for the winner (or for recovery) instead of spinning 15s and
 	// then returning a permanent 422.
-	reqLock := o.manualRequestLock(wsID, reqID)
-	reqLock.Lock()
-	defer reqLock.Unlock()
+	unlock := o.lockManualRequest(wsID, reqID)
+	defer unlock()
 
 	reserved, won, rerr := o.Store.ReserveDagsterManualRequest(ctx, wsID, reqID, reqHash)
 	if rerr != nil {
@@ -2530,8 +2544,7 @@ func (o *Orchestrator) findOrLaunchManualGroup(ctx context.Context, ws model.Wor
 		return "", rerr
 	}
 	if len(runs) > 0 {
-		_ = o.saveManualRunLink(ctx, ws.ID, plan, g, runs[0].RunID, "recovered")
-		return runs[0].RunID, nil
+		return runs[0].RunID, o.saveManualRunLink(ctx, ws.ID, plan, g, runs[0].RunID, "recovered")
 	}
 	runID, launchErr := o.Client.LaunchRun(ctx, LaunchRunInput{
 		JobName:   g.JobName,
@@ -2543,8 +2556,7 @@ func (o *Orchestrator) findOrLaunchManualGroup(ctx context.Context, ws model.Wor
 		// the exact immutable tags before declaring failure; never blindly retry.
 		time.Sleep(350 * time.Millisecond)
 		if recovered, qerr := findRuns(); qerr == nil && len(recovered) > 0 {
-			_ = o.saveManualRunLink(ctx, ws.ID, plan, g, recovered[0].RunID, "recovered")
-			return recovered[0].RunID, nil
+			return recovered[0].RunID, o.saveManualRunLink(ctx, ws.ID, plan, g, recovered[0].RunID, "recovered")
 		}
 		return "", launchErr
 	}
@@ -2556,8 +2568,7 @@ func (o *Orchestrator) findOrLaunchManualGroup(ctx context.Context, ws model.Wor
 			"execKey": plan.ExecKey,
 		})
 	}
-	_ = o.saveManualRunLink(ctx, ws.ID, plan, g, runID, "queued")
-	return runID, nil
+	return runID, o.saveManualRunLink(ctx, ws.ID, plan, g, runID, "queued")
 }
 
 func (o *Orchestrator) launchManualRequestLocked(ctx context.Context, ws model.Workspace, rec store.DagsterManualRequest, plan manualRequestPlan, testFault string) (map[string]any, error) {
@@ -2587,8 +2598,12 @@ func (o *Orchestrator) launchManualRequestLocked(ctx context.Context, ws model.W
 		"mode":          plan.Mode,
 		"reused":        false,
 	}
-	if respBytes, err := json.Marshal(resp); err == nil {
-		_ = o.Store.CompleteDagsterManualRequest(ctx, ws.ID, rec.IdempotencyKey, runIDs, string(respBytes))
+	respBytes, err := json.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	if err := o.Store.CompleteDagsterManualRequest(ctx, ws.ID, rec.IdempotencyKey, runIDs, string(respBytes)); err != nil {
+		return nil, err
 	}
 	return resp, nil
 }
@@ -2669,11 +2684,13 @@ func (o *Orchestrator) recoverLegacyManualRequestLocked(ctx context.Context, ws 
 		if taskID == "" && len(taskIDs) > 0 {
 			taskID = taskIDs[0]
 		}
-		_ = o.Store.SaveDagsterRunLink(ctx, store.DagsterRunLink{
+		if err := o.Store.SaveDagsterRunLink(ctx, store.DagsterRunLink{
 			DagsterRunID: run.RunID, WorkspaceID: ws.ID, ReleaseID: releaseID, TaskID: taskID,
 			TaskIDs: taskIDs, ExecKey: execKey, LogicalPeriod: period, BizDate: biz,
 			TriggerKind: "manual", ManualMode: mode, RequestID: rec.IdempotencyKey, Status: "recovered",
-		})
+		}); err != nil {
+			return nil, err
+		}
 	}
 	taskIDs := make([]string, 0, len(taskSet))
 	for id := range taskSet {
@@ -2685,8 +2702,12 @@ func (o *Orchestrator) recoverLegacyManualRequestLocked(ctx context.Context, ws 
 		"execKey": execKey, "releaseId": runs[0].Tags["ads/release_id"], "executedTasks": taskIDs,
 		"warnings": []string{}, "mode": runs[0].Tags["ads/manual_mode"], "reused": false,
 	}
-	if respBytes, merr := json.Marshal(resp); merr == nil {
-		_ = o.Store.CompleteDagsterManualRequest(ctx, rec.WorkspaceID, rec.IdempotencyKey, runIDs, string(respBytes))
+	respBytes, err := json.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	if err := o.Store.CompleteDagsterManualRequest(ctx, rec.WorkspaceID, rec.IdempotencyKey, runIDs, string(respBytes)); err != nil {
+		return nil, err
 	}
 	return resp, nil
 }
@@ -2702,15 +2723,14 @@ func (o *Orchestrator) recoverLaunchingManualRequests(ctx context.Context) {
 		return
 	}
 	for _, rec := range list {
-		lock := o.manualRequestLock(rec.WorkspaceID, rec.IdempotencyKey)
-		lock.Lock()
+		unlock := o.lockManualRequest(rec.WorkspaceID, rec.IdempotencyKey)
 		cur, gerr := o.Store.GetDagsterManualRequest(ctx, rec.WorkspaceID, rec.IdempotencyKey)
 		if gerr == nil && cur.Status == "launching" {
 			if _, rerr := o.recoverLaunchingManualRequestLocked(ctx, cur); rerr != nil {
 				slog.Warn("dagster manual request recovery failed", "workspace", rec.WorkspaceID, "request", rec.IdempotencyKey, "err", rerr)
 			}
 		}
-		lock.Unlock()
+		unlock()
 	}
 }
 

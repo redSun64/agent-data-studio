@@ -139,3 +139,27 @@ R01–R04 由 review_p1_live.py 在一个新项目内串联，使用 Order 源�
 - 执行类填 task_id、period、exec_key、run_ids（用 | 分隔不同 Run，含重试）、success_run、attempts、ledger_successes、commits、output_version、outcome=success。记录 expected_rows、actual_rows、duplicate_rows，使用有数据的固定样本，同步与丢响应使用能推进水位的新批次。same 和 conflict 的 reply_a、reply_b 填实际 Run ID 或 409，drop 的 reused 填 true 并留复用证据。
 - 所有行填 watermark_before、expected_watermark、watermark_after。不涉及水位的模型可填 NA，需附上游水位未被更改的对照。每行必填 fault_ref、dagster_ref、ledger_ref、data_ref、api_ref，发布另填 ui_ref。无 Run 的预期结果也要提交明确时间窗内的查询及空结果。
 - 运行 python3 check_06.py faults.csv。人工核对注入位置、服务中断与恢复、Run 链、实际写入次数、资产版本、内容、主键、水位、发布提示与最终生效。若当前实现无法到达某个故障窗口，先补可观测性和受控故障点，不能删行。
+## 并发复测
+
+在本地 Linux Docker 测试机的仓库根目录运行，使用 BuildKit、Docker Compose v2、Python 3、bash 和 openssl。先确保本机已有 `postgres:18-alpine`。运行 faults 时默认调用 capture_ui.py，需预备本机镜像 `browserless/chrome:latest`，也可通过 `ADS_CHROME_IMAGE` 指定兼容镜像或通过 `ADS_UI_CAPTURE` 提供自定义可执行脚本。场景 03 需要本机目录挂载，请勿通过远程 Docker Context 运行。
+
+```bash
+# 默认并行构建 Studio、Dagster，各构建一次，随后并行跑七组隔离测试。
+python3 scripts/review_parallel.py
+
+# 针对故障恢复和跨周期调度做快速复测。
+python3 scripts/review_parallel.py --suites faults strict03
+
+# 只有测试脚本或校验器变动时，可显式复用事先构建好的 :local 镜像。
+python3 scripts/review_parallel.py --reuse --suites review_dagster review_p1_live
+```
+
+默认最多同时跑两组，资源不足可加 `--jobs 1`。脚本为本轮镜像分配独立标签，退出时移除这些标签。默认构建不会替换现有 `:local`，后续 `--reuse` 使用的是本机 `:local`，请确认其来源。各测试沿用原随机项目名、独立卷及动态端口，测试阶段禁用构建和拉取。
+
+终端输出证据目录，也可用 `--out` 指定一个不存在的新目录。查看 `summary.json` 的镜像 ID、耗时和退出码，以及各组日志。场景 03 的原始附件目录见 `strict03.log` 首行。任一组失败时总退出码非零。此命令覆盖 D1–D8、R01–R04、dispatch、trial、daily、strict03 和 faults（含 check_06），不包含冷启动压力测试、Go 全量测试和完整浏览器验收。
+
+### 严格验收附件与失败判定
+
+- 场景 03 可用 `bash scripts/dagster_review/strict03.sh` 单独运行，使用本地镜像。仅测试容器注入受控 Dagster 时钟，Studio 与数据提交使用真实时间。每次独立启动 PG 和空工作区，保存两周期的 Tick、全部 Run、执行绑定、锁等待、原始 SQL 和 MCP 结果。调度与账本不同 ID、相同执行键多个 Run、C1 覆盖 C2 均失败。脚本依赖当前 Dagster 的时钟接口，升级时需重测。
+- 场景 06 必须保留 `engine.json`（Dagster GraphQL）、各用例原始证据、发布故障时的 `state.json`、`ui.json` 和 `ui.png`。校验执行尝试、业务资产版本数、实际目标表结果和水位。执行用例的 commits 指提交的资产版本数，不是底层事务日志计数。发布用例单独检查故障窗口新任务执行为空和自动任务的真实产出。缺少浏览器时 `--backend-only` 只做部分诊断，不可签收。
+- 本地快速反例测试用 `python3 -m unittest discover -s scripts/dagster_review -p 'test_check*.py'`。安装 Dagster 依赖后去掉 `-p` 参数，可再验证 Sensor 交接条件。复核历史附件时使用对应提交的校验器，旧附件缺失新增证据时须重跑。

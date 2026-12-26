@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -115,5 +116,25 @@ func storeRunLink(wsID string, plan manualRequestPlan, g manualGroupPlan, runID 
 		LogicalPeriod: g.LogicalPeriod, BizDate: g.BizDate, TriggerKind: "manual",
 		ManualMode: plan.Mode, RequestID: plan.RequestID, LaunchKey: g.LaunchKey,
 		JobName: g.JobName, Status: "queued",
+	}
+}
+
+func TestManualRequestLockReclaimsOnlyIdleKeys(t *testing.T) {
+	var o Orchestrator
+	var active atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Go(func() {
+			unlock := o.lockManualRequest("ws", "same")
+			defer unlock()
+			if active.Add(1) != 1 {
+				t.Error("overlapping manual requests")
+			}
+			active.Add(-1)
+		})
+	}
+	wg.Wait()
+	if len(o.manualReqMu) != 0 {
+		t.Fatal("idle request locks retained")
 	}
 }

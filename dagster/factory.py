@@ -113,6 +113,28 @@ def cron_matches(parsed: Tuple[set[int], set[int], set[int], set[int], set[int]]
     )
 
 
+DEPENDENCY_WAIT = "等待同周期正式上游成功产出（分区 "
+
+
+def dependency_skips(instance, state, now_utc):
+    """A terminal dependency skip hands this firing from Schedule to Sensor.
+
+    Run keys deduplicate within an instigator only. In particular an empty
+    runs query cannot distinguish a pending Schedule tick from a skipped one.
+    """
+    if not state or not state.is_running:
+        return set()
+    ticks = instance.get_ticks(
+        state.instigator_origin_id, state.selector_id,
+        after=(now_utc - timedelta(hours=24)).timestamp() - 1,
+    )
+    return {
+        tick.timestamp for tick in ticks
+        if tick.status.value == "SKIPPED" and not tick.run_ids
+        and (tick.skip_reason or "").startswith(DEPENDENCY_WAIT)
+    }
+
+
 def recent_cron_firings(
     expr: str,
     tz_name: str,
@@ -854,7 +876,7 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                                 if entry is None:
                                     missing.append(up_name)
                             if missing:
-                                return SkipReason(f"等待同周期正式上游成功产出（分区 {pk}）：{', '.join(missing)}")
+                                return SkipReason(f"{DEPENDENCY_WAIT}{pk}）：{', '.join(missing)}")
                         return RunRequest(
                             run_key=exec_key,
                             partition_key=pk or None,
@@ -890,6 +912,7 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                 t_job: dg.JobDefinition,
                 g_tasks: List[Dict[str, Any]],
                 pk_by_task: Dict[str, AssetKey],
+                schedule_prefix: str = f"sched_{sanitize_ident(ws_slug)}_",
             ):
                 @sensor(
                     name=s_name,
@@ -903,6 +926,7 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                     if live_map is None:
                         return SkipReason("无法获取 Studio 实时启停状态，安全跳过本轮自动派发")
                     now_utc = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+                    states = {st.name: st for st in context.instance.all_instigator_state()}
                     emitted = 0
                     for t in g_tasks:
                         tid = t["taskId"]
@@ -914,6 +938,11 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                             if not d.get("ignored") and d.get("depType") == "same_cycle" and d.get("upstreamTaskId") in pk_by_task
                         ]
                         if not up_deps:
+                            continue
+                        skipped = dependency_skips(
+                            context.instance, states.get(schedule_prefix + sanitize_ident(tid)), now_utc
+                        )
+                        if not skipped:
                             continue
                         fp_dt = None
                         fp = t.get("firstPlannedAt") or ""
@@ -933,6 +962,8 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                         except Exception:
                             continue
                         for firing_utc in firings:
+                            if firing_utc.timestamp() not in skipped:
+                                continue
                             # R09: Never auto-catchup firing points that fell inside a pause interval!
                             if is_task_paused_at(live_map, ws_id_val, tid, firing_utc):
                                 continue
