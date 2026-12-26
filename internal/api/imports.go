@@ -432,38 +432,21 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 	resp["lastSuccessVersionId"] = asset.CurrentVersionID
 	if len(execs) > 0 {
 		resp["lastExecution"] = execs[0]
-		for _, ex := range execs {
-			if ex.Status == "success" {
-				resp["latestCompletedExecution"] = ex
-				if ex.OutputVersionID == asset.CurrentVersionID {
-					resp["lastSuccessAt"] = ex.FinishedAt
-					resp["lastSuccessRowCount"] = ex.RowCount
-					resp["lastDagsterRunId"] = ex.DagsterRunID
-					resp["lastReleaseId"] = ex.ReleaseID
-					break
-				}
-			}
+		if latest, ok, err := s.store.SuccessfulAssetExecution(r.Context(), ws.ID, asset.ID, ""); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		} else if ok {
+			resp["latestCompletedExecution"] = latest
 		}
-		if _, ok := resp["lastSuccessAt"]; !ok {
-			for _, ex := range execs {
-				if ex.Status == "success" && !ex.IsHistorical {
-					resp["lastSuccessAt"] = ex.FinishedAt
-					resp["lastSuccessRowCount"] = ex.RowCount
-					resp["lastDagsterRunId"] = ex.DagsterRunID
-					resp["lastReleaseId"] = ex.ReleaseID
-					break
-				}
-			}
-		}
-		if _, ok := resp["lastSuccessAt"]; !ok {
-			for _, ex := range execs {
-				if ex.Status == "success" {
-					resp["lastSuccessAt"] = ex.FinishedAt
-					resp["lastSuccessRowCount"] = ex.RowCount
-					resp["lastDagsterRunId"] = ex.DagsterRunID
-					resp["lastReleaseId"] = ex.ReleaseID
-					break
-				}
+		if asset.CurrentVersionID != "" {
+			if current, ok, err := s.store.SuccessfulAssetExecution(r.Context(), ws.ID, asset.ID, asset.CurrentVersionID); err != nil {
+				writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+				return
+			} else if ok {
+				resp["lastSuccessAt"] = current.FinishedAt
+				resp["lastSuccessRowCount"] = current.RowCount
+				resp["lastDagsterRunId"] = current.DagsterRunID
+				resp["lastReleaseId"] = current.ReleaseID
 			}
 		}
 	}

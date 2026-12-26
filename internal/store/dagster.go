@@ -847,3 +847,19 @@ func (s *Store) ListDagsterExecutionAttempts(ctx context.Context, execKey string
 	}
 	return out, rows.Err()
 }
+
+// SuccessfulAssetExecution selects by completion time, independent of the
+// recent log page. Pass a version to locate the actual producer of a pointer.
+func (s *Store) SuccessfulAssetExecution(ctx context.Context, wsID, assetID, versionID string) (DagsterExecution, bool, error) {
+	q := "SELECT " + dagsterExecCols + " FROM dagster_executions WHERE workspace_id=? AND output_asset_id=? AND status='success'"
+	args := []any{wsID, assetID}
+	if versionID != "" {
+		q += " AND output_version_id=? AND no_new_version=0"
+		args = append(args, versionID)
+	}
+	e, err := scanDagsterExecution(s.db.QueryRowContext(ctx, q+" ORDER BY finished_at DESC, rowid DESC LIMIT 1", args...))
+	if errors.Is(err, sql.ErrNoRows) {
+		return DagsterExecution{}, false, nil
+	}
+	return e, err == nil, err
+}

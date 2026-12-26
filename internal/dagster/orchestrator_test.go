@@ -182,6 +182,12 @@ func TestPublishReleaseValidationsAndRollback(t *testing.T) {
 		}},
 	})
 	curA, _ = st.SaveTaskDraft(ctx, wsID, taskA.ID, cycleDraft, curA.ScheduleRevision)
+	for _, ids := range [][]string{{taskA.ID}, {taskA.ID, taskB.ID}} {
+		preview, err := orch.PreviewPublish(ctx, scheduler.PublishRequest{WorkspaceID: wsID, TaskIDs: ids})
+		if err != nil || preview["canPublish"] != false {
+			t.Fatalf("cycle allowed in preview: %v %#v", err, preview)
+		}
+	}
 	if _, err := orch.PublishRelease(ctx, PublishOptions{
 		PublishRequest: scheduler.PublishRequest{
 			WorkspaceID:               wsID,

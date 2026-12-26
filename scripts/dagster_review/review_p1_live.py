@@ -172,6 +172,11 @@ def run():
     plans=api("dagster/plan?lookbackHours=24&lookaheadHours=24")["plans"]
     slots=[x for x in plans if x["logicalPeriod"]==pk and x["taskId"]==c["id"]]
     check("R02",any(x["status"]=="waiting_time" and x.get("triggerKind")!="manual" for x in slots),slots)
+    # Pin the manual snapshot before the scheduler reads the next source row.
+    tool = api("tools", dict(name="review_pinned", description="fixed report", sourceMode="warehouse",
+                             kind="sql", content="select order_cnt,total_amount from review_c", params=[]))
+    api("endpoints", dict(slug="fixed", name="Fixed", authMode="none", toolIds=[tool["id"]]))
+    api("releases", dict(summary="Pin 4/1200 before the automatic chain"))
     sql_pg("insert into orders values(6,600,'paid','2026-01-01 05:00+00')")
     if now()>=due:
         raise RuntimeError("BLOCKED: fixture missed firing window, increase lead time and rerun")
@@ -184,6 +189,37 @@ def run():
     check("R04",not current(paused)["enabled"] and not rows(paused,"schedule")
           and all(len(rows(t,"schedule"))==1 for t in (a,b,c)),
           {t["name"]:trace(rows(t,"schedule")) for t in tasks})
+    request = Request(base.split("/api/")[0]+"/mcp/default/fixed", data=json.dumps({
+        "jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"review_pinned","arguments":{}}
+    }).encode(), headers={"Content-Type":"application/json","Accept":"application/json, text/event-stream"})
+    with urlopen(request, timeout=30) as response:
+        result = json.load(response)["result"]["structuredContent"]
+    check("08-fixed-MCP",result["rows"]==[dict(order_cnt=4,total_amount=1200)] and report()==[5,1800], result)
+    # The new source row ties the high watermark. The other equal-time row is filtered out.
+    sql_pg("insert into orders values(7,700,'paid','2026-01-01 05:00+00'),(8,888,'unpaid','2026-01-01 05:00+00')")
+    ab=api("tasks/batch-run",dict(taskIds=[a["id"],b["id"]],mode="with_upstream",
+             logicalPeriod=pk,bizDate=pk[:10],idempotencyKey="manual-ab"))
+    def ab_pair():
+        grouped=[[x for x in rows(t,"manual") if x["dagsterRunId"] in ab["runIds"]] for t in (a,b)]
+        if all(len(g)==1 and g[0]["status"]=="success" for g in grouped):
+            return [g[0] for g in grouped]
+    pair=wait(ab_pair)
+    check("07-AB",bound(pair) and all(len(rows(t,"manual"))==2 for t in (a,b)),trace(pair))
+    query={"sql":"select count(*) n,count(distinct id) d,sum(amount) s from review_a"}
+    actual=api("query",query)["rows"]
+    check("08-tied-cursor",actual==[dict(n=6,d=6,s=2500)],actual)
+    # A cursor >= watermark re-reads the tied rows. Keep this replay
+    # and verify no duplication before exercising a genuine zero-row batch.
+    replay=done(a,submit(a,pk,"cursor-replay"))
+    check("08-replay",api("query",query)["rows"]==actual,trace([replay]))
+    def state():
+        sync=next(j for j in api("sync-jobs")["syncJobs"] if j["id"]==job["id"])
+        asset=api("assets/"+pair[0]["outputAssetId"])
+        return sync["confirmedWatermark"],asset["currentVersionId"]
+    prior=state()
+    sql_pg("update orders set status='unpaid' where updated_at >= '2026-01-01 05:00+00'")
+    empty=done(a,submit(a,pk,"empty"))
+    check("08-empty",empty.get("noNewVersion") and not empty.get("outputVersionId") and state()==prior and api("query",query)["rows"]==actual,(prior,state(),trace([empty])))
     print("FAILED:",sorted(failures))
     return int(bool(failures))
 
@@ -211,6 +247,9 @@ if __name__ == "__main__":
         try:
             compose("up", "--no-build", "--pull", "never", "-d")
             base = "http://" + compose("port", "studio", "8080") + "/api/workspaces/default/"
+            if "--validation" in sys.argv:
+                import period_validation
+                sys.exit(period_validation.run(sys.modules[__name__]))
             sys.exit(run())
         finally:
             compose("down", "-v", "--timeout", "5")

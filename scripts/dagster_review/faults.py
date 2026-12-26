@@ -288,6 +288,44 @@ def collect_engine_runs():
     return runs and all(run["status"] in ("SUCCESS", "FAILURE", "CANCELED") for run in runs)
 
 
+def publish_matrix():
+    wait(ready)
+    seed = model("initial", "select 1 as n")
+    publish([seed["id"]], {seed["id"]:seed["scheduleRevision"]}, "seed")
+    for mode in ("single", "batch"):
+        for i, flag in enumerate(("testFailFinalReload","testReturnStaleLoaded","testFailScheduleToggle")):
+            name = f"{mode}_{i}"
+            tasks = [model("pub_"+name, "select 1 as n")]
+            if mode=="batch":
+                tasks.append(model("extra_"+name, "select 2 as n"))
+            before = current_release()
+            body = dict(idempotencyKey=name, **{flag: True})
+            if mode=="single":
+                endpoint = path(tasks[0])+"/publish"
+                body.update(expectedScheduleRevision=tasks[0]["scheduleRevision"])
+            else:
+                endpoint = "tasks/batch-publish"
+                body.update(taskIds=[t["id"] for t in tasks],expectedScheduleRevisions={t["id"]:t["scheduleRevision"] for t in tasks})
+            reply=api(endpoint,body)
+            state=api("dagster/status")
+            save_json(name+"/response.json",reply)
+            save_json(name+"/state.json",state)
+            rid=reply["releaseId"]
+            assert rid!=before and reply.get("dagsterSyncStatus")=="sync_pending",reply
+            if os.environ.get("ADS_UI_CAPTURE"):
+                subprocess.run([os.environ["ADS_UI_CAPTURE"],base.split("/api/")[0],"final",
+                                str((out/name/"ui.json").resolve())],check=True,timeout=50)
+            else:
+                raise RuntimeError("browser evidence required")
+            api("dagster/reconcile",{})
+            after=api("dagster/status")["state"]
+            save_json(name+"/after.json",after)
+            assert after["activeReleaseId"]==after["loadedReleaseId"]==rid and not after.get("lastSyncError")
+            api(endpoint,body)
+            assert current_release()==rid and len([r for r in release_list() if r["releaseId"]==rid])==1
+            print("PASS",mode,flag,rid,flush=True)
+    return 0
+
 def run():
     global base, today
     wait(ready)
@@ -762,6 +800,7 @@ def run():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
+    ap.add_argument("--publish-matrix", action="store_true")
     args = ap.parse_args()
     if not (root / "docker-compose.yml").is_file() or not (root / "dagster/factory.py").exists():
         sys.exit("Run in the Agent Data Studio repository root")
@@ -789,6 +828,6 @@ if __name__ == "__main__":
         try:
             compose("up", "--no-build", "--pull", "never", "-d")
             base = "http://" + compose("port", "studio", "8080") + "/api/workspaces/default/"
-            sys.exit(run())
+            sys.exit(publish_matrix() if args.publish_matrix else run())
         finally:
             compose("down", "-v", "--timeout", "5")

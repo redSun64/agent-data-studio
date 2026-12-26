@@ -59,6 +59,8 @@ services:
       - ads_orchestrator
     environment:
       DAGSTER_HOME: "/opt/dagster/dagster_home"
+      # Avoid repeated c-ares DNS timeouts for Compose service names.
+      GRPC_DNS_RESOLVER: native
       ADS_STUDIO_INTERNAL_URL: "http://studio:8080"
       ADS_DAGSTER_INTERNAL_TOKEN: "${ADS_DAGSTER_INTERNAL_TOKEN:?set ADS_DAGSTER_INTERNAL_TOKEN}"
       TZ: "${TZ:-Asia/Shanghai}"
@@ -93,6 +95,8 @@ services:
       - "3000"
     environment:
       DAGSTER_HOME: "/opt/dagster/dagster_home"
+      # Avoid repeated c-ares DNS timeouts for Compose service names.
+      GRPC_DNS_RESOLVER: native
       ADS_STUDIO_INTERNAL_URL: "http://studio:8080"
       ADS_DAGSTER_INTERNAL_TOKEN: "${ADS_DAGSTER_INTERNAL_TOKEN:?set ADS_DAGSTER_INTERNAL_TOKEN}"
       TZ: "${TZ:-Asia/Shanghai}"
@@ -122,6 +126,8 @@ services:
       - /app/workspace.yaml
     environment:
       DAGSTER_HOME: "/opt/dagster/dagster_home"
+      # Avoid repeated c-ares DNS timeouts for Compose service names.
+      GRPC_DNS_RESOLVER: native
       ADS_STUDIO_INTERNAL_URL: "http://studio:8080"
       ADS_DAGSTER_INTERNAL_TOKEN: "${ADS_DAGSTER_INTERNAL_TOKEN:?set ADS_DAGSTER_INTERNAL_TOKEN}"
       TZ: "${TZ:-Asia/Shanghai}"

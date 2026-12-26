@@ -116,7 +116,7 @@ def cron_matches(parsed: Tuple[set[int], set[int], set[int], set[int], set[int]]
 DEPENDENCY_WAIT = "等待同周期正式上游成功产出（分区 "
 
 
-def dependency_skips(instance, state, now_utc):
+def dependency_skips(instance, state, now_utc, task=None, windows=()):
     """A terminal dependency skip hands this firing from Schedule to Sensor.
 
     Run keys deduplicate within an instigator only. In particular an empty
@@ -128,11 +128,38 @@ def dependency_skips(instance, state, now_utc):
         state.instigator_origin_id, state.selector_id,
         after=(now_utc - timedelta(hours=24)).timestamp() - 1,
     )
-    return {
+    delegated = {
         tick.timestamp for tick in ticks
         if tick.status.value == "SKIPPED" and not tick.run_ids
         and (tick.skip_reason or "").startswith(DEPENDENCY_WAIT)
     }
+    if task is None:
+        return delegated
+
+    # Dagster can coalesce several missed instants into the newest tick.
+    # A completed later tick is the high-water mark: never race an in-flight
+    # or as-yet unevaluated schedule. On resume, Dagster resets its start
+    # timestamp and will never revisit instants before that timestamp.
+    start = getattr(state.instigator_data, "start_timestamp", None)
+    if not start:
+        return delegated
+    lower = start
+    for window in windows or ():
+        if window.get("resumedAt"):
+            lower = min(lower, datetime.fromisoformat(
+                window["pausedAt"].replace("Z", "+00:00")).timestamp())
+    cutoff = max([start] + [t.timestamp for t in ticks if t.is_completed])
+    if cutoff <= lower:
+        return delegated
+    recorded = {t.timestamp for t in ticks}
+    for fire in recent_cron_firings(
+        task["cron"], task.get("timezone") or "Asia/Shanghai", now_utc,
+        lookback_hours=24, first_planned_utc=datetime.fromtimestamp(lower, timezone.utc)
+    ):
+        instant = fire.timestamp()
+        if lower <= instant < cutoff and instant not in recorded:
+            delegated.add(instant)
+    return delegated
 
 
 def recent_cron_firings(
@@ -823,8 +850,7 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                 # deferring start_timestamp to the next minute boundary (:00.001) and skipping the first firing.
                 default_status = DefaultScheduleStatus.STOPPED
                 up_keys = [(d["upstreamTaskId"], primary_key_by_task[d["upstreamTaskId"]], d.get("upstreamOutputName") or d["upstreamTaskId"]) for d in same_cycle_deps]
-                if same_cycle_deps:
-                    dep_gated_by_group.setdefault(gkey, []).append(t)
+                dep_gated_by_group.setdefault(gkey, []).append(t)
 
                 def _make_schedule(
                     ws_id_val: str,
@@ -848,6 +874,8 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                         if sched_dt.tzinfo is None:
                             sched_dt = sched_dt.replace(tzinfo=timezone.utc)
                         firing_utc = sched_dt.astimezone(timezone.utc).replace(second=0, microsecond=0)
+                        if datetime.now(timezone.utc).replace(second=0, microsecond=0) - firing_utc > timedelta(hours=24):
+                            return SkipReason("Outside the 24-hour catch-up window; backfill manually")
                         fp = task_obj.get("firstPlannedAt") or ""
                         if fp:
                             try:
@@ -937,10 +965,9 @@ def build_definitions(releases: Union[List[Dict[str, Any]], Dict[str, Any]]) -> 
                             d for d in (t.get("dependencies") or [])
                             if not d.get("ignored") and d.get("depType") == "same_cycle" and d.get("upstreamTaskId") in pk_by_task
                         ]
-                        if not up_deps:
-                            continue
                         skipped = dependency_skips(
-                            context.instance, states.get(schedule_prefix + sanitize_ident(tid)), now_utc
+                            context.instance, states.get(schedule_prefix + sanitize_ident(tid)), now_utc,
+                            t, live_map[ws_id_val][tid].get("pauseWindows"),
                         )
                         if not skipped:
                             continue

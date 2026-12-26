@@ -21,6 +21,8 @@ interface AssetProvenance {
     enabled: boolean;
     publishedRevision: number;
   };
+  latestCompletedExecution?: NonNullable<AssetProvenance["recentExecutions"]>[number];
+  currentLogicalPeriod?: string;
   lastSuccessAt?: string;
   lastSuccessRowCount?: number;
   lastSuccessVersionId?: string;
@@ -64,6 +66,8 @@ export function AssetProvenanceBar({
 
   useEffect(() => {
     let cancelled = false;
+    setProv(null);
+    setLogExec(null);
     void api
       .getAssetDetail(wsId, assetId)
       .then((res) => {
@@ -94,7 +98,8 @@ export function AssetProvenanceBar({
           )}
           {prov.lastSuccessVersionId && (
             <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-              版本 {prov.lastSuccessVersionId.slice(0, 16)} · {(prov.lastSuccessRowCount ?? 0).toLocaleString()} 行
+              当前正式 {prov.currentLogicalPeriod} · {prov.lastSuccessVersionId}
+              {prov.lastSuccessRowCount != null && <> · {prov.lastSuccessRowCount.toLocaleString()} 行</>}
             </span>
           )}
           {prov.lastSuccessAt && (
@@ -121,6 +126,15 @@ export function AssetProvenanceBar({
           )}
         </div>
       </div>
+      {prov.latestCompletedExecution && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <span>最近完成</span>
+          <span className="font-mono">{prov.latestCompletedExecution.logicalPeriod} · {prov.latestCompletedExecution.outputVersionId || "未生成新版本"}</span>
+          {prov.latestCompletedExecution.outputVersionId && prov.latestCompletedExecution.outputVersionId !== prov.lastSuccessVersionId && (
+            <Badge variant="outline">历史版本</Badge>
+          )}
+        </div>
+      )}
       {((prov.directUpstreams?.length ?? 0) > 0 || (prov.directDownstreams?.length ?? 0) > 0) && (
         <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
           {(prov.directUpstreams?.length ?? 0) > 0 && (

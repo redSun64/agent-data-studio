@@ -163,3 +163,27 @@ python3 scripts/review_parallel.py --reuse --suites review_dagster review_p1_liv
 - 场景 03 可用 `bash scripts/dagster_review/strict03.sh` 单独运行，使用本地镜像。仅测试容器注入受控 Dagster 时钟，Studio 与数据提交使用真实时间。每次独立启动 PG 和空工作区，保存两周期的 Tick、全部 Run、执行绑定、锁等待、原始 SQL 和 MCP 结果。调度与账本不同 ID、相同执行键多个 Run、C1 覆盖 C2 均失败。脚本依赖当前 Dagster 的时钟接口，升级时需重测。
 - 场景 06 必须保留 `engine.json`（Dagster GraphQL）、各用例原始证据、发布故障时的 `state.json`、`ui.json` 和 `ui.png`。校验执行尝试、业务资产版本数、实际目标表结果和水位。执行用例的 commits 指提交的资产版本数，不是底层事务日志计数。发布用例单独检查故障窗口新任务执行为空和自动任务的真实产出。缺少浏览器时 `--backend-only` 只做部分诊断，不可签收。
 - 本地快速反例测试用 `python3 -m unittest discover -s scripts/dagster_review -p 'test_check*.py'`。安装 Dagster 依赖后去掉 `-p` 参数，可再验证 Sensor 交接条件。复核历史附件时使用对应提交的校验器，旧附件缺失新增证据时须重跑。
+
+### 补充矩阵的实机命令
+
+以下命令在仓库根目录运行。测试使用 Compose 中指定的镜像、随机项目、独立空卷及回环端口。先核对镜像 ID。使用 Linux 主机上的 Bash、Python、Docker 和 Compose v2，预备 PostgreSQL 18 Alpine 和 browserless/chrome 镜像。每条命令独立运行，不要在运行期间替换脚本。
+
+```bash
+bash scripts/dagster_review/strict03.sh
+bash scripts/dagster_review/strict03.sh history
+bash scripts/dagster_review/strict03.sh midnight
+bash scripts/dagster_review/strict03.sh recovery
+python3 scripts/dagster_review/review_p1_live.py --validation
+python3 scripts/dagster_review/review_p1_live.py
+OUT=$(mktemp -d)
+export ADS_UI_CAPTURE="$PWD/scripts/dagster_review/capture_ui.py"
+python3 scripts/dagster_review/faults.py "$OUT/publish" --publish-matrix
+python3 scripts/dagster_review/faults.py "$OUT/faults"
+python3 scripts/dagster_review/check_06.py "$OUT/faults/faults.csv"
+python3 scripts/dagster_review/cold_start.py "$OUT/cold" --serial 2 --pairs 1
+```
+
+- history 使用 Dagster 的 runless asset event 测试夹具，A1 后写入 60 个同分区手动物化事件和一个相邻分区事件，检查 Go 预览与自动 B1 的实际绑定。另有 Go 测试覆盖 60 条手动账本。夹具并未创建 60 个运行任务。
+- midnight 使用上海本地零点前后两个时间点，检查四个真实 Run、Tick、日期、输入绑定和查询结果。recovery 在隔离的 PostgreSQL 临时重命名源表，待 A 正式失败且 B 阻塞后暂停 C，再修复并重试 A。
+- 运行 review_p1_live.py 时，在该轮 B 首次成功后可对其 Studio 回环地址执行 `docker run --rm --network host -i --entrypoint node browserless/chrome:latest - "$STUDIO_URL" < scripts/dagster_review/asset_browser.cjs`。页面脚本检查模型 B 的版本、字段、血缘、日志、模型和调度实例跳转。
+- --publish-matrix 逐一对单发和批发注入三种失败。检查待同步 UI、对账和幂等重发。任一失败均保留对应响应与状态，不可用 API 截图替代浏览器。

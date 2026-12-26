@@ -787,6 +787,177 @@ type PublishOptions struct {
 	TestFailScheduleToggle bool
 }
 
+// candidateGraph keeps the preview and the CAS publication on the same validation
+// path. Preview may omit revisions, but a supplied stale revision is still an error.
+func candidateGraph(allTasks []model.ScheduledTask, taskIDs []string, seen map[string]bool, req scheduler.PublishRequest, preview bool) (map[string]model.ScheduledTask, map[string]model.ScheduledTask, map[string]int, []scheduler.PublishConflict) {
+	expectedDraftRevs := map[string]int{}
+	liveByID := map[string]model.ScheduledTask{}
+	for _, tk := range allTasks {
+		liveByID[tk.ID] = tk
+	}
+	candTasks := map[string]model.ScheduledTask{}
+	for id, live := range liveByID {
+		if seen[id] {
+			expectedDraftRevs[id] = live.DraftRevision
+		}
+		if !seen[id] {
+			candTasks[id] = live
+			continue
+		}
+		cand := scheduler.ApplyDraftToTask(live)
+		cand.Dependencies = append([]model.TaskDependency(nil), cand.Dependencies...)
+		cand.OutputName = strings.TrimSpace(cand.OutputName)
+		if cand.ScheduleMode == "" {
+			cand.ScheduleMode = "cron"
+		}
+		if cand.Timezone == "" {
+			cand.Timezone = "Asia/Shanghai"
+		}
+		if cand.EmptyPolicy == "" {
+			cand.EmptyPolicy = "block"
+		}
+		if cand.RetryIntervalSec <= 0 {
+			cand.RetryIntervalSec = 30
+		}
+		if cand.MaxConcurrent <= 0 {
+			cand.MaxConcurrent = 1
+		}
+		cand.PublishedRevision = live.PublishedRevision + 1
+		cand.PublishedAt = model.NowISO()
+		cand.HasUnpublishedDraft = false
+		cand.DraftDef = nil
+		if cand.ScheduleMode == "cron" && live.PublishedRevision == 0 {
+			cand.Enabled = true
+		}
+		if cand.Dependencies == nil {
+			cand.Dependencies = []model.TaskDependency{}
+		}
+		// Normalize dependency task IDs
+		for i := range cand.Dependencies {
+			d := &cand.Dependencies[i]
+			if d.Ignored || d.DepType != "same_cycle" {
+				continue
+			}
+			if d.UpstreamTaskID == "" && d.UpstreamOutputName != "" {
+				for _, x := range liveByID {
+					if strings.EqualFold(x.OutputName, d.UpstreamOutputName) {
+						d.UpstreamTaskID = x.ID
+						break
+					}
+				}
+			}
+		}
+		candTasks[id] = cand
+	}
+
+	// Sync outputName across candidate map (handles renames in same batch)
+	candByOut := map[string]model.ScheduledTask{}
+	for _, tk := range candTasks {
+		candByOut[strings.ToLower(strings.TrimSpace(tk.OutputName))] = tk
+	}
+	for _, id := range taskIDs {
+		cand, ok := candTasks[id]
+		if !ok {
+			continue
+		}
+		for i := range cand.Dependencies {
+			d := &cand.Dependencies[i]
+			if d.Ignored || d.DepType != "same_cycle" {
+				continue
+			}
+			if d.UpstreamTaskID != "" {
+				if up, uok := candTasks[d.UpstreamTaskID]; uok {
+					d.UpstreamOutputName = up.OutputName
+				}
+			} else if d.UpstreamOutputName != "" {
+				if up, uok := candByOut[strings.ToLower(strings.TrimSpace(d.UpstreamOutputName))]; uok {
+					d.UpstreamTaskID = up.ID
+					d.UpstreamOutputName = up.OutputName
+				}
+			}
+		}
+		candTasks[id] = cand
+	}
+
+	conflicts := []scheduler.PublishConflict{}
+
+	for _, id := range taskIDs {
+		live, ok := liveByID[id]
+		if !ok {
+			conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, Code: "not_found", Message: "任务不存在"})
+			continue
+		}
+		expSched := req.ExpectedScheduleRevisions[id]
+		if expSched <= 0 && !preview {
+			conflicts = append(conflicts, scheduler.PublishConflict{
+				TaskID: id, TaskName: live.Name, Code: "revision_required",
+				Message: fmt.Sprintf("任务「%s」缺少确认的修订号 expectedScheduleRevision，请刷新预览后重新确认", live.Name),
+			})
+		} else if expSched > 0 && live.ScheduleRevision != expSched {
+			conflicts = append(conflicts, scheduler.PublishConflict{
+				TaskID: id, TaskName: live.Name, Code: "revision_conflict",
+				Message: fmt.Sprintf("任务「%s」修订已变化（期望 %d，当前 %d），请刷新后重试", live.Name, expSched, live.ScheduleRevision),
+			})
+		}
+		if expDraft := req.ExpectedDraftRevisions[id]; expDraft > 0 && live.DraftRevision != expDraft {
+			conflicts = append(conflicts, scheduler.PublishConflict{
+				TaskID: id, TaskName: live.Name, Code: "draft_conflict",
+				Message: fmt.Sprintf("任务「%s」草稿修订已变化（期望 %d，当前 %d），请刷新后重试", live.Name, expDraft, live.DraftRevision),
+			})
+		}
+		cand := candTasks[id]
+		if verr := scheduler.ValidateTaskCandidate(cand, candTasks); verr != nil {
+			conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "publish_conflict", Message: verr.Error()})
+		}
+		for _, d := range cand.Dependencies {
+			if d.Ignored || d.DepType != "same_cycle" || d.UpstreamTaskID == "" {
+				continue
+			}
+			up, uok := candTasks[d.UpstreamTaskID]
+			if !uok {
+				conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "publish_conflict", Message: fmt.Sprintf("上游任务 %s 不存在", d.UpstreamOutputName)})
+				continue
+			}
+			if up.PublishedRevision == 0 && !seen[up.ID] {
+				conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "publish_conflict", Message: fmt.Sprintf("上游任务「%s」尚未发布，请先发布上游或一并选中", up.Name)})
+			}
+			if oerr := ValidateSameCycleOrder(up, cand); oerr != nil {
+				conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "upstream_later_than_downstream", Message: oerr.Error()})
+			}
+		}
+	}
+
+	// Check unselected live downstream compatibility (frequency, timezone, AND D5 upstream <= downstream order!)
+	for _, other := range liveByID {
+		if seen[other.ID] || other.PublishedRevision <= 0 {
+			continue
+		}
+		for _, d := range other.Dependencies {
+			if d.Ignored || d.DepType != "same_cycle" || d.UpstreamTaskID == "" || !seen[d.UpstreamTaskID] {
+				continue
+			}
+			upCand := candTasks[d.UpstreamTaskID]
+			if other.ScheduleMode == "cron" && upCand.ScheduleMode == "manual" {
+				conflicts = append(conflicts, scheduler.PublishConflict{
+					TaskID: upCand.ID, TaskName: upCand.Name, Code: "publish_conflict",
+					Message: fmt.Sprintf("未选中的正式下游任务「%s」为定时同周期消费，不能将上游「%s」改为仅手动", other.Name, upCand.Name),
+				})
+				continue
+			}
+			if other.ScheduleMode == "cron" && upCand.ScheduleMode == "cron" {
+				if oerr := ValidateSameCycleOrder(upCand, other); oerr != nil {
+					conflicts = append(conflicts, scheduler.PublishConflict{
+						TaskID: upCand.ID, TaskName: upCand.Name, Code: "upstream_later_than_downstream",
+						Message: fmt.Sprintf("未选中的正式下游任务「%s」不兼容：%s", other.Name, oerr.Error()),
+					})
+				}
+			}
+		}
+	}
+
+	return liveByID, candTasks, expectedDraftRevs, conflicts
+}
+
 // PublishRelease implements Rule 3:
 // 1. Validate full candidate graph (single or batch) in Studio.
 // 2. Persist immutable candidate release snapshot (status=candidate).
@@ -872,170 +1043,10 @@ func (o *Orchestrator) PublishRelease(ctx context.Context, opts PublishOptions) 
 		if err != nil {
 			return err
 		}
-		liveByID := map[string]model.ScheduledTask{}
-		for _, tk := range allTasks {
-			liveByID[tk.ID] = tk
-		}
-		candTasks = map[string]model.ScheduledTask{}
-		for id, live := range liveByID {
-			if seen[id] {
-				expectedDraftRevs[id] = live.DraftRevision
-			}
-			if !seen[id] {
-				candTasks[id] = live
-				continue
-			}
-			cand := scheduler.ApplyDraftToTask(live)
-			cand.OutputName = strings.TrimSpace(cand.OutputName)
-			if cand.ScheduleMode == "" {
-				cand.ScheduleMode = "cron"
-			}
-			if cand.Timezone == "" {
-				cand.Timezone = "Asia/Shanghai"
-			}
-			if cand.EmptyPolicy == "" {
-				cand.EmptyPolicy = "block"
-			}
-			if cand.RetryIntervalSec <= 0 {
-				cand.RetryIntervalSec = 30
-			}
-			if cand.MaxConcurrent <= 0 {
-				cand.MaxConcurrent = 1
-			}
-			cand.PublishedRevision = live.PublishedRevision + 1
-			cand.PublishedAt = model.NowISO()
-			cand.HasUnpublishedDraft = false
-			cand.DraftDef = nil
-			if cand.ScheduleMode == "cron" && live.PublishedRevision == 0 {
-				cand.Enabled = true
-			}
-			if cand.Dependencies == nil {
-				cand.Dependencies = []model.TaskDependency{}
-			}
-			// Normalize dependency task IDs
-			for i := range cand.Dependencies {
-				d := &cand.Dependencies[i]
-				if d.Ignored || d.DepType != "same_cycle" {
-					continue
-				}
-				if d.UpstreamTaskID == "" && d.UpstreamOutputName != "" {
-					for _, x := range liveByID {
-						if strings.EqualFold(x.OutputName, d.UpstreamOutputName) {
-							d.UpstreamTaskID = x.ID
-							break
-						}
-					}
-				}
-			}
-			candTasks[id] = cand
-		}
-
-		// Sync outputName across candidate map (handles renames in same batch)
-		candByOut := map[string]model.ScheduledTask{}
-		for _, tk := range candTasks {
-			candByOut[strings.ToLower(strings.TrimSpace(tk.OutputName))] = tk
-		}
-		for _, id := range taskIDs {
-			cand, ok := candTasks[id]
-			if !ok {
-				continue
-			}
-			for i := range cand.Dependencies {
-				d := &cand.Dependencies[i]
-				if d.Ignored || d.DepType != "same_cycle" {
-					continue
-				}
-				if d.UpstreamTaskID != "" {
-					if up, uok := candTasks[d.UpstreamTaskID]; uok {
-						d.UpstreamOutputName = up.OutputName
-					}
-				} else if d.UpstreamOutputName != "" {
-					if up, uok := candByOut[strings.ToLower(strings.TrimSpace(d.UpstreamOutputName))]; uok {
-						d.UpstreamTaskID = up.ID
-						d.UpstreamOutputName = up.OutputName
-					}
-				}
-			}
-			candTasks[id] = cand
-		}
-
-		conflicts := []scheduler.PublishConflict{}
+		var conflicts []scheduler.PublishConflict
+		_, candTasks, expectedDraftRevs, conflicts = candidateGraph(allTasks, taskIDs, seen, req, false)
 		releaseTasks := []ReleaseTask{}
 		seenOutputs := map[string]string{}
-		for _, id := range taskIDs {
-			live, ok := liveByID[id]
-			if !ok {
-				conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, Code: "not_found", Message: "任务不存在"})
-				continue
-			}
-			expSched := req.ExpectedScheduleRevisions[id]
-			if expSched <= 0 {
-				conflicts = append(conflicts, scheduler.PublishConflict{
-					TaskID: id, TaskName: live.Name, Code: "revision_required",
-					Message: fmt.Sprintf("任务「%s」缺少确认的修订号 expectedScheduleRevision，请刷新预览后重新确认", live.Name),
-				})
-			} else if live.ScheduleRevision != expSched {
-				conflicts = append(conflicts, scheduler.PublishConflict{
-					TaskID: id, TaskName: live.Name, Code: "revision_conflict",
-					Message: fmt.Sprintf("任务「%s」修订已变化（期望 %d，当前 %d），请刷新后重试", live.Name, expSched, live.ScheduleRevision),
-				})
-			}
-			if expDraft := req.ExpectedDraftRevisions[id]; expDraft > 0 && live.DraftRevision != expDraft {
-				conflicts = append(conflicts, scheduler.PublishConflict{
-					TaskID: id, TaskName: live.Name, Code: "draft_conflict",
-					Message: fmt.Sprintf("任务「%s」草稿修订已变化（期望 %d，当前 %d），请刷新后重试", live.Name, expDraft, live.DraftRevision),
-				})
-			}
-			cand := candTasks[id]
-			if verr := scheduler.ValidateTaskCandidate(cand, candTasks); verr != nil {
-				conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "publish_conflict", Message: verr.Error()})
-			}
-			for _, d := range cand.Dependencies {
-				if d.Ignored || d.DepType != "same_cycle" || d.UpstreamTaskID == "" {
-					continue
-				}
-				up, uok := candTasks[d.UpstreamTaskID]
-				if !uok {
-					conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "publish_conflict", Message: fmt.Sprintf("上游任务 %s 不存在", d.UpstreamOutputName)})
-					continue
-				}
-				if up.PublishedRevision == 0 && !seen[up.ID] {
-					conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "publish_conflict", Message: fmt.Sprintf("上游任务「%s」尚未发布，请先发布上游或一并选中", up.Name)})
-				}
-				if oerr := ValidateSameCycleOrder(up, cand); oerr != nil {
-					conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, TaskName: live.Name, Code: "upstream_later_than_downstream", Message: oerr.Error()})
-				}
-			}
-		}
-
-		// Check unselected live downstream compatibility (frequency, timezone, AND D5 upstream <= downstream order!)
-		for _, other := range liveByID {
-			if seen[other.ID] || other.PublishedRevision <= 0 {
-				continue
-			}
-			for _, d := range other.Dependencies {
-				if d.Ignored || d.DepType != "same_cycle" || d.UpstreamTaskID == "" || !seen[d.UpstreamTaskID] {
-					continue
-				}
-				upCand := candTasks[d.UpstreamTaskID]
-				if other.ScheduleMode == "cron" && upCand.ScheduleMode == "manual" {
-					conflicts = append(conflicts, scheduler.PublishConflict{
-						TaskID: upCand.ID, TaskName: upCand.Name, Code: "publish_conflict",
-						Message: fmt.Sprintf("未选中的正式下游任务「%s」为定时同周期消费，不能将上游「%s」改为仅手动", other.Name, upCand.Name),
-					})
-					continue
-				}
-				if other.ScheduleMode == "cron" && upCand.ScheduleMode == "cron" {
-					if oerr := ValidateSameCycleOrder(upCand, other); oerr != nil {
-						conflicts = append(conflicts, scheduler.PublishConflict{
-							TaskID: upCand.ID, TaskName: upCand.Name, Code: "upstream_later_than_downstream",
-							Message: fmt.Sprintf("未选中的正式下游任务「%s」不兼容：%s", other.Name, oerr.Error()),
-						})
-					}
-				}
-			}
-		}
-
 		if len(conflicts) > 0 {
 			code := "publish_conflict"
 			for _, c := range conflicts {
@@ -1103,6 +1114,23 @@ func (o *Orchestrator) PublishRelease(ctx context.Context, opts PublishOptions) 
 		return nil, prepErr
 	}
 	if reusedResp != nil {
+		// The receipt is written before the final reload. Re-read the persisted
+		// state on replay so a pending release cannot appear active.
+		if o.Enabled() {
+			state, err := o.Store.GetDagsterState(ctx, ws.ID)
+			if err != nil {
+				return nil, err
+			}
+			reusedResp["dagsterLoadedReleaseId"] = state.LoadedReleaseID
+			reusedResp["dagsterSyncStatus"] = "synced"
+			if state.ActiveReleaseID != reusedResp["releaseId"] {
+				reusedResp["dagsterSyncStatus"] = "superseded"
+				reusedResp["dagsterSyncError"] = "该版本已被后续发布替代"
+			} else if state.LoadedReleaseID != state.ActiveReleaseID || state.LastSyncError != "" {
+				reusedResp["dagsterSyncStatus"] = "sync_pending"
+				reusedResp["dagsterSyncError"] = state.LastSyncError
+			}
+		}
 		return reusedResp, nil
 	}
 
@@ -2007,6 +2035,25 @@ func ResolveLogicalPeriod(task model.ScheduledTask, bizDate, logicalPeriod strin
 	return pk, bd, freq, tzName, "", "", nil
 }
 
+// The manual API carries one logicalPeriod for the whole selection. Never
+// infer a daily and hourly partition independently when the period is empty.
+func validateManualSelection(byID map[string]model.ScheduledTask, inSet map[string]bool) error {
+	var hourly, daily bool
+	for id := range inSet {
+		t := byID[id]
+		switch InferFrequency(t.ScheduleMode, t.Cron) {
+		case "hourly":
+			hourly = true
+		case "daily":
+			daily = true
+		}
+	}
+	if hourly && daily {
+		return &scheduler.PublishError{HTTPStatus: http.StatusUnprocessableEntity, Code: "mixed_frequency", Message: "日任务和小时任务的分区不同，请分别运行"}
+	}
+	return nil
+}
+
 // PreviewManualRun computes a Dagster-consistent manual run preview (R05/R07),
 // sharing the exact logicalPeriod validation, deduplication, and upstream binding warnings as LaunchManualRun.
 func (o *Orchestrator) PreviewManualRun(ctx context.Context, wsID string, taskIDs []string, bizDate, logicalPeriod, mode string) (map[string]any, error) {
@@ -2065,6 +2112,9 @@ func (o *Orchestrator) PreviewManualRun(ctx context.Context, wsID string, taskID
 		return nil, fmt.Errorf("taskIds 不能为空")
 	}
 
+	if err := validateManualSelection(byID, inSet); err != nil {
+		return nil, err
+	}
 	now := time.Now()
 	firstTask := byID[order[0]]
 	pk, bd, freq, tzName, plannedUTC, plannedLocal, rerr := ResolveLogicalPeriod(firstTask, bizDate, logicalPeriod, now)
@@ -2167,67 +2217,14 @@ func (o *Orchestrator) PreviewPublish(ctx context.Context, req scheduler.Publish
 	if len(taskIDs) == 0 {
 		return nil, &scheduler.PublishError{HTTPStatus: http.StatusBadRequest, Code: "bad_request", Message: "需要至少选择一个任务 taskIds"}
 	}
-	liveByID := map[string]model.ScheduledTask{}
-	candByID := map[string]model.ScheduledTask{}
-	for _, t := range allTasks {
-		liveByID[t.ID] = t
-		if seen[t.ID] {
-			c := scheduler.ApplyDraftToTask(t)
-			if c.ScheduleMode == "" {
-				c.ScheduleMode = "cron"
-			}
-			if c.Timezone == "" {
-				c.Timezone = "Asia/Shanghai"
-			}
-			candByID[t.ID] = c
-		} else {
-			candByID[t.ID] = t
-		}
-	}
-	conflicts := []scheduler.PublishConflict{}
+	liveByID, candByID, _, conflicts := candidateGraph(allTasks, taskIDs, seen, req, true)
 	items := []map[string]any{}
 	for _, id := range taskIDs {
 		live, ok := liveByID[id]
 		if !ok {
-			conflicts = append(conflicts, scheduler.PublishConflict{TaskID: id, Code: "not_found", Message: "任务不存在"})
 			continue
 		}
 		cand := candByID[id]
-		for _, d := range cand.Dependencies {
-			if d.Ignored || d.DepType != "same_cycle" || d.UpstreamTaskID == "" {
-				continue
-			}
-			up, uok := candByID[d.UpstreamTaskID]
-			if !uok || (up.PublishedRevision == 0 && !seen[up.ID]) {
-				conflicts = append(conflicts, scheduler.PublishConflict{
-					TaskID: id, TaskName: cand.Name, Code: "unpublished_upstream",
-					Message: fmt.Sprintf("上游任务「%s」尚未发布，请一并勾选发布", d.UpstreamOutputName),
-				})
-				continue
-			}
-			if oerr := ValidateSameCycleOrder(up, cand); oerr != nil {
-				conflicts = append(conflicts, scheduler.PublishConflict{
-					TaskID: id, TaskName: cand.Name, Code: "upstream_later_than_downstream", Message: oerr.Error(),
-				})
-			}
-		}
-		// Check unselected downstream consumers
-		for otherID, other := range liveByID {
-			if seen[otherID] || other.PublishedRevision <= 0 || !other.Enabled {
-				continue
-			}
-			for _, d := range other.Dependencies {
-				if d.Ignored || d.DepType != "same_cycle" || d.UpstreamTaskID != id {
-					continue
-				}
-				if oerr := ValidateSameCycleOrder(cand, other); oerr != nil {
-					conflicts = append(conflicts, scheduler.PublishConflict{
-						TaskID: id, TaskName: cand.Name, Code: "upstream_later_than_downstream",
-						Message: fmt.Sprintf("未选中的正式下游任务「%s」不兼容：%s", other.Name, oerr.Error()),
-					})
-				}
-			}
-		}
 		baselineLabel := fmt.Sprintf("线上 r%d", live.PublishedRevision)
 		if live.PublishedRevision == 0 {
 			baselineLabel = "首次发布（未上线）"
@@ -2396,6 +2393,9 @@ func (o *Orchestrator) LaunchManualRun(ctx context.Context, wsID string, taskIDs
 // buildManualRequestPlan validates every selected/expanded task and every job
 // group up front. No Dagster mutation happens before this returns success.
 func (o *Orchestrator) buildManualRequestPlan(ctx context.Context, ws model.Workspace, st store.DagsterState, byID map[string]model.ScheduledTask, inSet map[string]bool, bizDate, logicalPeriod, mode, reqID, execKey, testFault string) (manualRequestPlan, error) {
+	if err := validateManualSelection(byID, inSet); err != nil {
+		return manualRequestPlan{}, err
+	}
 	groups := map[string][]model.ScheduledTask{}
 	for id := range inSet {
 		tk := byID[id]

@@ -1,5 +1,7 @@
 # Agent Data Studio
 
+[调度复测与并发命令](docs/DAGSTER_ACCEPTANCE.md#并发复测) · [验收进度与缺口](docs/CURRENT_HANDOFF.md)
+
 面向 **数据开发团队** 的轻量级、可扩展、Agent-First 一体化数据工作台。
 
 **Docker Compose 一键启动**（`dagster-init` + `studio` + `dagster-code` + `dagster-webserver` + `dagster-daemon`）：集成 **数据源连接 → 离线/增量入仓（DuckLake） → dbt-duckdb 建模 → Dagster OSS 轻量 DAG 调度 → 参数化 SQL 工具 → 双面隔离 MCP 服务**，开发阶段使用 SQLite，正式上线前可切换 PostgreSQL。详见 [DAGSTER_ARCHITECTURE.md](docs/DAGSTER_ARCHITECTURE.md)。

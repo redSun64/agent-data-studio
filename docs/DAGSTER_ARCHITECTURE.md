@@ -85,3 +85,9 @@ ADS_DAGSTER_INTERNAL_TOKEN=... E2E_PG_CONTAINER=... python3 scripts/verify_dagst
 ```
 
 详细两轮空卷回归记录、八场景实测证据、镜像摘要、版本/行数/水位记录与上线前待办见 [docs/CURRENT_HANDOFF.md](docs/CURRENT_HANDOFF.md) 和 [docs/TODO.md](docs/TODO.md)。
+
+### 同周期补触发和资产版本
+
+Schedule 保留当前触发点的首发权。Sensor 仅接管明确因依赖跳过的时点，以及在已完成的后续 Tick 或恢复边界之前确实没有 Tick 的窗口内漏点。检查暂停历史和已存在的执行键，避免把取消或失败的运行自动复活。超过 24 小时的点交给按周期补跑。调度时间按分钟比较。
+
+资产详情分别按完成时间和当前版本 ID 查询成功执行。迟到的历史实例可以更新最近完成信息，不能替换当前正式版本及其生产 Run。查询不依赖最近 30 条日志是否覆盖该版本。

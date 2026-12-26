@@ -138,6 +138,72 @@ def get_sched_ticks(sched_name: str) -> Any:
     return gql('{ schedulesOrError(repositorySelector:{repositoryLocationName:"ads_orchestrator",repositoryName:"__repository__"}) { ... on Schedules { results { name cronSchedule scheduleState { status ticks(limit:30) { timestamp status runIds skipReason } } } } } }')
 
 
+def recovery(a, b, c, start, period):
+    root = f"/api/workspaces/{WS}/"
+    def task(t):
+        return root+"tasks/"+t["id"]
+    def current(t):
+        return api("GET",task(t))[1]["task"]
+    def records(t):
+        result=api("GET",root+"dagster/executions?taskId="+t["id"])[1]
+        return [x for x in result.get("executions") or [] if x["logicalPeriod"]==period]
+    def poll(fn):
+        end=time.monotonic()+180
+        while time.monotonic()<end:
+            value=fn()
+            if value:
+                return value
+            time.sleep(1)
+        raise TimeoutError(str([records(t) for t in (a,b,c)])[:500])
+    def runs():
+        return gql("{runsOrError(limit:60){...on Runs{results{runId status tags{key value}}}}}")["data"]["runsOrError"]["results"]
+    def tagged(t):
+        return [r for r in runs() if any(v["key"]=="ads/task_id" and v["value"]==t["id"] for v in r["tags"])]
+    def toggle(action):
+        api("POST", task(c)+"/"+action, {"expectedScheduleRevision":current(c)["scheduleRevision"]})
+    exec_pg("ALTER TABLE s03_orders RENAME TO unavailable_orders")
+    set_clock(start+dt.timedelta(seconds=5),"automatic A fails")
+    failed=poll(lambda: next((x for x in records(a) if x["status"]=="failed"),None))
+    poll(lambda: any(r["status"]=="FAILURE" for r in tagged(a)))
+    set_clock(start+dt.timedelta(minutes=15,seconds=5),"B blocked")
+    def blocked():
+        return any(t["status"]=="SKIPPED" and "同周期" in (t.get("skipReason") or "")
+                   for s in get_sched_ticks("")["data"]["schedulesOrError"]["results"]
+                   for t in s["scheduleState"]["ticks"])
+    poll(blocked)
+    save("blocked.json",dict(failed=failed, ticks=get_sched_ticks(""),runs=runs()))
+    assert not records(b) and not records(c)
+    toggle("pause")
+    api("PATCH",task(c),dict(cron="35 * * * *",expectedScheduleRevision=current(c)["scheduleRevision"]))
+    draft=current(c)
+    assert not draft["enabled"]
+    exec_pg("ALTER TABLE unavailable_orders RENAME TO s03_orders")
+    retry=api("POST",root+"dagster/runs/"+failed["dagsterRunId"]+"/retry",{})[1]
+    ar=wait_sched_success(a["id"],period)
+    br=wait_sched_success(b["id"],period)
+    assert br["boundInputs"][ar["outputAssetId"]]==ar["outputVersionId"]
+    assert ar["dagsterRunId"]==retry["dagsterRunId"]
+    set_clock(start+dt.timedelta(minutes=30,seconds=5),"C paused across firing")
+    time.sleep(22)
+    sensors=gql('{sensorsOrError(repositorySelector:{repositoryLocationName:"ads_orchestrator",repositoryName:"__repository__"}){...on Sensors{results{name sensorState{ticks(limit:40){timestamp status runIds}}}}}}')
+    save("paused.json",dict(a=ar,b=br,draft=draft,runs=runs(),sensors=sensors))
+    assert not tagged(c) and not records(c)
+    assert any(t["timestamp"]>=(start+dt.timedelta(minutes=30)).timestamp() for s in sensors["data"]["sensorsOrError"]["results"] for t in s["sensorState"]["ticks"])
+    toggle("resume")
+    time.sleep(12)
+    assert not tagged(c)
+    payload=dict(logicalPeriod=period,bizDate=period[:10],mode="default",idempotencyKey="resume-once")
+    rid=api("POST",task(c)+"/run",payload)[1]["dagsterRunId"]
+    cr=poll(lambda:next((r for r in records(c) if r["status"]=="success"),None))
+    assert cr["dagsterRunId"]==rid
+    poll(lambda:any(r["status"]=="SUCCESS" for r in tagged(c)))
+    assert len(tagged(c))==len(tagged(b))==1
+    after=current(c)
+    save("resumed.json",dict(c=cr,after=after,runs=runs()))
+    assert after["enabled"] and "35 * * * *" in json.dumps(after) and after["publishedRevision"]==draft["publishedRevision"]
+    print("PASS 04 automatic failure, same-period retry, pause and explicit recovery")
+    return 0
+
 def main() -> int:
     print("=== STRICT SCENARIO 03 (2 consecutive auto hourly cycles + late C1 hold) ===", flush=True)
     # Pick H1 and H2 cleanly in the recent past so real UTC committed_at >= planned_at ALWAYS holds naturally!
@@ -201,12 +267,14 @@ def main() -> int:
         "dependencies": [{"upstreamTaskId": tb["id"], "upstreamOutputName": tb["outputName"], "depType": "same_cycle", "source": "manual"}],
     })
     # Arm hold_before_write_lock on C1 ONLY (zero manual /run!)
-    hold_key = api("POST", "/internal/dagster/test/arm-hook", {"target": "hold_before_write_lock", "taskId": tc["id"], "logicalPeriod": p1, "releaseAfter": 300}, internal=True)[1]["key"]
+    hold_key = None if "--recovery" in sys.argv else api("POST", "/internal/dagster/test/arm-hook", {"target": "hold_before_write_lock", "taskId": tc["id"], "logicalPeriod": p1, "releaseAfter": 300}, internal=True)[1]["key"]
     _, pub = api("POST", f"/api/workspaces/{WS}/tasks/batch-publish", {
         "taskIds": [ta["id"], tb["id"], tc["id"]],
         "expectedScheduleRevisions": {t["id"]: t["scheduleRevision"] for t in (ta, tb, tc)},
         "idempotencyKey": "s03-single-pub",
     })
+    if "--recovery" in sys.argv:
+        return recovery(ta,tb,tc,h1,p1)
     rel_id = pub["releaseId"]
     print(f"Published ONCE: rel={rel_id} hold_key={hold_key}", flush=True)
 
@@ -214,6 +282,28 @@ def main() -> int:
     save("ev03/source_h1.txt", subprocess.check_output(["docker", "exec", PG_CTR, "psql", "-U", "postgres", "-d", "orders_src", "-c", "SELECT * FROM s03_orders ORDER BY id;"], text=True))
     set_clock(h1 + dt.timedelta(seconds=5), "H1:00 fire A1")
     a1 = wait_sched_success(ta["id"], p1, 180)
+    if "--history" in sys.argv:
+        fixture = """
+import sys,dagster as dg
+from factory import latest_materialization_for_partition as lookup,make_asset_key
+out,pk,other,formal,asset=sys.argv[1:]
+key=make_asset_key("default",out)
+with dg.DagsterInstance.get() as inst:
+    assert lookup(inst,key,pk,required_trigger_kind="schedule").run_id==formal
+    for i in range(61):
+        inst.report_runless_asset_event(dg.AssetMaterialization(asset_key=key,
+            partition=pk if i<60 else other,metadata={"ads_trigger_kind":"manual",
+            "ads_asset_id":asset,"ads_ducklake_version_id":"manual-"+str(i)}))
+    assert lookup(inst,key,other,required_trigger_kind="schedule") is None
+    assert lookup(inst,key,pk,prefer_run_id=formal,page_size=15).run_id==formal
+    print("60 newer manual materializations, adjacent manual only, preferred Run", formal)
+"""
+        result=subprocess.check_output(["docker","exec",os.environ["CODE_CONTAINER"],"python","-c",fixture,
+                    a1["outputs"][0]["outputId"],p1,p2,a1["dagsterRunId"],a1["outputAssetId"]],text=True)
+        save("ev03/history.txt",result)
+        preview=api("GET",f"/api/workspaces/{WS}/tasks/run-preview?taskIds={tb['id']}&logicalPeriod={p1}&mode=default")[1]
+        save("ev03/preview.json",preview)
+        assert preview["items"][0]["boundVersionId"]==a1["outputVersionId"]
     wm1 = sync_wm("s03_raw_a")
     print(f"A1 auto done: {a1['dagsterRunId']} ver={a1['outputVersionId']} wm={wm1}", flush=True)
 
