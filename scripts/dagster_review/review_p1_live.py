@@ -247,6 +247,9 @@ if __name__ == "__main__":
         try:
             compose("up", "--no-build", "--pull", "never", "-d")
             base = "http://" + compose("port", "studio", "8080") + "/api/workspaces/default/"
+            if "--retry-hours" in sys.argv:
+                import period_validation
+                sys.exit(period_validation.retry_hours(sys.modules[__name__]))
             if "--validation" in sys.argv:
                 import period_validation
                 sys.exit(period_validation.run(sys.modules[__name__]))

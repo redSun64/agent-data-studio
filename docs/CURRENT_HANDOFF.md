@@ -1,5 +1,15 @@
 # Agent Data Studio 当前状态与模型交接
 
+## 换机接手入口 · 2026-12-26 最后更新
+
+**P0/P1 未签收。** 本节覆盖下方旧结论。GitHub origin/main，应用改动截至 8d4d320，本次追加 R05 复现测试。不要直接推默认跟踪的 GitLab。
+
+1. **先修 R05 立即重试 422。** 在已构建镜像的 Linux Docker 主机仓库根运行 `python3 scripts/dagster_review/review_p1_live.py --retry-hours`，使用独立 Compose 项目和 PostgreSQL。脚本重命名源表制造失败，见 Studio 失败后立即恢复源表并重试。首次 08:00 失败，最新一次 08:00 成功但 00:00 失败，Run 7717eaee-8e61-4a8b-8db0-6de1238613f8。Dagster 返回 Cannot reexecute from failure a run that is not failed or canceled。当前 Client.RetryRun 仍直接发起重执行。检查 internal/dagster/client.go 和 internal/api 下 dagster.go、tasks.go、workflows.go。建议有界等候原 Run 终态，禁止盲重发 mutation。补并发、取消、超时及原 Run 已成功测试。不要给验收脚本加固定等待掩盖竞态。
+2. **重试验收** 要求 08 和 00 两次均成功，execKey 保持，attempt 加一，新 Run 和唯一输出。08 默认及指定版本金额 300，后到 00 是历史版本，指定版本 700，默认仍 300。最新一轮尚未验证到历史金额。
+3. **复测顺序** 按下表尚缺证据和 [原始验收标准](DAGSTER_ACCEPTANCE.md) 执行。先补 R06、R09、R10、N07 和场景 04/06 的真实阻塞与恢复，再补 01/02/R07 浏览器、05 发布并发、07/08 历史输入和影响分析。N05 首次待同步截图缺失仍需解释。修复后同一构建重跑 D1–D8、R01–R11、N01–N07 与八场景，归档镜像 ID、原始事件、账本、查询和截图。03 必须迟到逆序，06 必须全八故障。禁止用局部结果签收。
+4. **最后复测边界** 应用镜像 5b111e773bcc，调度镜像 c9c11fc235a2。Go 全量测试通过，03 严格脚本退出 0，06 本次复跑未在交接时确认终态。下表另列前次镜像结果。原始日志、测试库、凭证及镜像未入 Git。继续暂缓 SLA、资源组、字段级血缘与独立治理页。
+
+
 ## 2026-12-26 · 实机复审更新
 
 以本节优先。不能签收全部八项。最终应用镜像 `b95d8e81f44d`、Dagster `c9c11fc235a2`，通过复用本机运行时层、编译新 Go 与嵌入前端、替换调度工厂生成。原始干净构建在依赖下载阶段中止。证据索引见 [复测说明](DAGSTER_ACCEPTANCE.md#补充矩阵的实机命令)。
